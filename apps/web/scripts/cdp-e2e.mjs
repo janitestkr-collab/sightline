@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Sightline v1.5 Real Headless CDP Browser Regression Suite (34 Checks)
+ * Sightline v1.6 Real Headless CDP Browser Regression Suite (40 Checks)
  *
  * Uses Node 22+ native WebSocket & HTTP fetch directly against local Edge/Chrome
  * DevTools Protocol (zero external Playwright/Puppeteer dependencies).
@@ -583,6 +583,25 @@ function buildUrlWithParam(baseUrl, key, value) {
   return u.toString();
 }
 
+function extractRootLinkHeaderFromDistHeaders(distHeadersPath) {
+  if (!fs.existsSync(distHeadersPath)) return null;
+  const lines = fs.readFileSync(distHeadersPath, 'utf8').split(/\r?\n/);
+  let inRootBlock = false;
+  const links = [];
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (!/^\s/.test(rawLine)) {
+      inRootBlock = trimmed === '/';
+      continue;
+    }
+    if (inRootBlock && /^link\s*:/i.test(trimmed)) {
+      links.push(trimmed.replace(/^link\s*:\s*/i, '').trim());
+    }
+  }
+  return links.length > 0 ? links.join(', ') : null;
+}
+
 async function runSuite(opts) {
   const browserBin = findBrowserBinary(opts.browser);
   const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sightline-cdp-'));
@@ -606,7 +625,10 @@ async function runSuite(opts) {
 
   let allowExpected404Deck = false;
   let holdSessionPost = false;
+  let delaySessionPostMs = 0;
+  let delayedSessionPostsSeen = 0;
   const heldSessionRequestIds = [];
+  const pendingDelayTimers = new Set();
   let interceptedApiMutations = 0;
 
   const record = (name, passed, detail) => {
@@ -829,6 +851,28 @@ async function runSuite(opts) {
     }
   };
 
+  const selectDesktopExhibit = async (labelRegexSource, waitExpr, label) => {
+    await cdp.eval(`(() => {
+      const trigger = document.querySelector('.exhibit-library-trigger');
+      if (!trigger) throw new Error('Exhibit library trigger not found');
+      if (!document.querySelector('#exhibit-library-popover')) {
+        trigger.click();
+      }
+    })()`);
+    await cdp.waitFor(`Boolean(document.querySelector('#exhibit-library-popover'))`, {
+      timeoutMs: 5000,
+      label: '#exhibit-library-popover',
+    });
+    await cdp.eval(`(() => {
+      const re = new RegExp(${JSON.stringify(labelRegexSource)}, 'i');
+      const items = Array.from(document.querySelectorAll('#exhibit-library-popover button[role="menuitemradio"]'));
+      const match = items.find((b) => re.test(b.textContent || ''));
+      if (!match) throw new Error('Exhibit menu item not found for ' + ${JSON.stringify(label)});
+      match.click();
+    })()`);
+    await cdp.waitFor(waitExpr, { timeoutMs: 5000, label });
+  };
+
   const measureLayoutAndPins = async () =>
     cdp.eval(`(() => {
       const overflowPx = Math.max(0, document.documentElement.scrollWidth - window.innerWidth);
@@ -907,6 +951,20 @@ async function runSuite(opts) {
           if (reqUrl.includes('/api/realtime/session')) {
             if (holdSessionPost) {
               heldSessionRequestIds.push(ev.requestId);
+              return;
+            }
+            if (delaySessionPostMs > 0) {
+              delayedSessionPostsSeen += 1;
+              const reqId = ev.requestId;
+              const delayMs = delaySessionPostMs;
+              const timer = setTimeout(() => {
+                pendingDelayTimers.delete(timer);
+                void fulfillJson(reqId, 200, {
+                  ok: false,
+                  cdpZeroCreditMock: true,
+                }).catch(() => {});
+              }, delayMs);
+              pendingDelayTimers.add(timer);
               return;
             }
             await fulfillJson(ev.requestId, 200, {
@@ -1309,7 +1367,9 @@ async function runSuite(opts) {
 
     // =========================================================================
     // 3b-2. ALPHA MATTE TUNER elementsFromPoint AT 1440x900 & 1280x680 (v1.5 #30)
+    //       & 1280x680 ZERO-SCROLL CONTAINMENT / HITABILITY CHECK (v1.6 #36)
     // =========================================================================
+    let recorded1280AlphaNoScroll = false;
     try {
       const probeAlphaTunerSubnavClearance = async (width, height) => {
         await cdp.setViewport(width, height, false);
@@ -1419,8 +1479,96 @@ async function runSuite(opts) {
         Boolean(alpha1440.ok && alpha1440.pass && alpha1280.ok && alpha1280.pass),
         `1440x900=${JSON.stringify(alpha1440)}, 1280x680=${JSON.stringify(alpha1280)}`,
       );
+
+      // (36) desktop_1280_alpha_tuner_no_scroll_clip
+      const alpha1280NoScroll = await cdp.eval(`(() => {
+        const pop = document.querySelector('#avatar-controls-popover')
+          || document.querySelector('.stage-controls-popover');
+        const panel = document.querySelector('[data-testid="alpha-tuner-panel"]');
+        if (!pop || !panel) return { ok: false, reason: 'missing popover or alpha-tuner-panel' };
+        const buttons = Array.from(pop.querySelectorAll('button'));
+        const dragBtn = buttons.find((b) => /Drag Avatar/i.test(b.textContent || ''));
+        const stopBtn = buttons.find((b) => /Stop Signing/i.test(b.textContent || ''));
+        if (!dragBtn || !stopBtn) {
+          return { ok: false, reason: 'missing Drag Avatar or Stop Signing button' };
+        }
+        const popRect = pop.getBoundingClientRect();
+        const stopRect = stopBtn.getBoundingClientRect();
+        const popoverScrollHeight = pop.scrollHeight;
+        const popoverClientHeight = pop.clientHeight;
+        const stopSigningVisibleWithoutScroll =
+          pop.scrollTop === 0 &&
+          stopRect.width > 0 &&
+          stopRect.height > 0 &&
+          stopRect.top >= popRect.top - 0.5 &&
+          stopRect.bottom <= popRect.bottom + 0.5 &&
+          stopRect.top >= 0 &&
+          stopRect.bottom <= window.innerHeight;
+
+        const toolbarBtns = Array.from(
+          document.querySelectorAll('.stage-floating-controls > button.stage-pill-control'),
+        );
+        const pinStudioBtn = toolbarBtns.find((b) => /Pin Studio/i.test(b.textContent || ''));
+        const studyBtn = toolbarBtns.find((b) => /\\bStudy\\b/i.test(b.textContent || ''));
+        const rectOverlaps = (a, b) => {
+          if (!a || !b) return false;
+          const w = Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left));
+          const h = Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
+          return w > 0.5 && h > 0.5;
+        };
+        const overlapsPinStudioBtn = rectOverlaps(popRect, pinStudioBtn?.getBoundingClientRect());
+        const overlapsStudyBtn = rectOverlaps(popRect, studyBtn?.getBoundingClientRect());
+
+        const hitButton = (btn) => {
+          const r = btn.getBoundingClientRect();
+          const cx = r.left + r.width / 2;
+          const cy = r.top + r.height / 2;
+          if (cx < 0 || cy < 0 || cx > window.innerWidth || cy > window.innerHeight) {
+            return { hit: false, topTag: 'out-of-viewport' };
+          }
+          const topEl = document.elementsFromPoint(cx, cy)[0] ?? null;
+          const hit = Boolean(topEl && (topEl === btn || btn.contains(topEl) || topEl.closest('button') === btn));
+          const topTag = topEl
+            ? topEl.tagName.toLowerCase() +
+              (typeof topEl.className === 'string' && topEl.className.trim()
+                ? '.' + topEl.className.trim().split(/\\s+/).slice(0, 2).join('.')
+                : '')
+            : 'none';
+          return { hit, topTag };
+        };
+        const dragHit = hitButton(dragBtn);
+        const stopHit = hitButton(stopBtn);
+
+        const pass =
+          popoverScrollHeight <= popoverClientHeight &&
+          stopSigningVisibleWithoutScroll === true &&
+          overlapsPinStudioBtn === false &&
+          dragHit.hit === true &&
+          stopHit.hit === true;
+        return {
+          ok: true,
+          pass,
+          popoverScrollHeight,
+          popoverClientHeight,
+          stopSigningVisibleWithoutScroll,
+          overlapsPinStudioBtn,
+          overlapsStudyBtn,
+          dragHit,
+          stopHit,
+        };
+      })()`);
+
+      recorded1280AlphaNoScroll = true;
+      record(
+        'desktop_1280_alpha_tuner_no_scroll_clip',
+        Boolean(alpha1280NoScroll.ok && alpha1280NoScroll.pass),
+        JSON.stringify(alpha1280NoScroll),
+      );
     } catch (err) {
       record('desktop_1440_1280_alpha_tuner_elements_from_point', false, err.message);
+      if (!recorded1280AlphaNoScroll) {
+        record('desktop_1280_alpha_tuner_no_scroll_clip', false, err.message);
+      }
     } finally {
       await cdp.pressShortcut({ key: 'Escape', code: 'Escape', keyCode: 27 }).catch(() => {});
       await sleep(120);
@@ -1439,28 +1587,6 @@ async function runSuite(opts) {
     // 3c. NOAA -> JWST -> DNA TETHER FLUSH TO CARD BORDER <= 4PX (v1.4 #24)
     // =========================================================================
     try {
-      const selectDesktopExhibit = async (labelRegexSource, waitExpr, label) => {
-        await cdp.eval(`(() => {
-          const trigger = document.querySelector('.exhibit-library-trigger');
-          if (!trigger) throw new Error('Exhibit library trigger not found');
-          if (!document.querySelector('#exhibit-library-popover')) {
-            trigger.click();
-          }
-        })()`);
-        await cdp.waitFor(`Boolean(document.querySelector('#exhibit-library-popover'))`, {
-          timeoutMs: 5000,
-          label: '#exhibit-library-popover',
-        });
-        await cdp.eval(`(() => {
-          const re = new RegExp(${JSON.stringify(labelRegexSource)}, 'i');
-          const items = Array.from(document.querySelectorAll('#exhibit-library-popover button[role="menuitemradio"]'));
-          const match = items.find((b) => re.test(b.textContent || ''));
-          if (!match) throw new Error('Exhibit menu item not found for ' + ${JSON.stringify(label)});
-          match.click();
-        })()`);
-        await cdp.waitFor(waitExpr, { timeoutMs: 5000, label });
-      };
-
       const measureLiveCardTether = async () =>
         cdp.eval(`(() => {
           const svg = document.querySelector('.exhibit-svg-root');
@@ -1541,27 +1667,211 @@ async function runSuite(opts) {
         tetherPass,
         `jwstGap=${jwstGap.nearestEdgeGapPx}px (v=${jwstGap.verticalAligned}), dnaGap=${dnaGap.nearestEdgeGapPx}px (v=${dnaGap.verticalAligned})`,
       );
-
-      // Return to NOAA Physics Pin 2 so downstream export & glossary checks run on NOAA
-      await selectDesktopExhibit(
-        'NOAA Physics',
-        `Boolean(document.querySelector('[data-pin-group="noaa-leader"]'))`,
-        'NOAA Physics return',
-      );
-      await sleep(220);
-      const noaaPin2 = await cdp.eval(`(() => {
-        const pin = document.querySelector('[data-pin-group="noaa-leader"]');
-        if (!pin) return null;
-        if (pin.getAttribute('data-active') === 'true') return { alreadyActive: true };
-        const r = pin.getBoundingClientRect();
-        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-      })()`);
-      if (noaaPin2 && !noaaPin2.alreadyActive) {
-        await cdp.clickPoint(noaaPin2.x, noaaPin2.y);
-        await sleep(180);
-      }
     } catch (err) {
       record('desktop_1440_dna_jwst_tether_flush', false, err.message);
+    }
+
+    // =========================================================================
+    // 3d. JWST & DNA CARD CONTAINED AT 1440x900 & 1280x680 ALL PINS (v1.6 #35)
+    // =========================================================================
+    try {
+      const viewports = [
+        { width: 1440, height: 900, label: '1440x900' },
+        { width: 1280, height: 680, label: '1280x680' },
+      ];
+      const liveExhibits = [
+        { label: 'JWST Optics', id: 'jwst-optics' },
+        { label: 'DNA Replication', id: 'dna-replication' },
+      ];
+      const failures = [];
+      let totalPinChecks = 0;
+      let maxGapPx = 0;
+
+      for (const vp of viewports) {
+        await cdp.setViewport(vp.width, vp.height, false);
+        await sleep(220);
+
+        for (const ex of liveExhibits) {
+          const alreadyActive = await cdp.eval(
+            `Boolean(document.querySelector('[data-exhibit="' + ${JSON.stringify(ex.id)} + '"] .avatar-live-first-card'))`,
+          );
+          if (!alreadyActive) {
+            await selectDesktopExhibit(
+              ex.label,
+              `(() => {
+                const card = document.querySelector('[data-exhibit="' + ${JSON.stringify(ex.id)} + '"] .avatar-live-first-card');
+                return Boolean(card && card.getBoundingClientRect().width > 50);
+              })()`,
+              `${ex.label} (${vp.label})`,
+            );
+          }
+          await sleep(260);
+
+          const pinIds = await cdp.eval(
+            `Array.from(document.querySelectorAll('[data-pin-group]')).map((el) => el.getAttribute('data-pin-group')).filter(Boolean)`,
+          );
+          if (!Array.isArray(pinIds) || pinIds.length < 4) {
+            failures.push({ viewport: vp.label, exhibit: ex.id, reason: `expected >=4 pins, got ${pinIds?.length ?? 0}` });
+            continue;
+          }
+
+          for (let pinIdx = 0; pinIdx < pinIds.length; pinIdx += 1) {
+            const pinId = pinIds[pinIdx];
+            const pinIdLit = JSON.stringify(pinId);
+            const isPinActive = await cdp.eval(
+              `document.querySelector('[data-pin-group="' + ${pinIdLit} + '"]')?.getAttribute('data-active') === 'true'`,
+            );
+            if (!isPinActive) {
+              await cdp.eval(`(() => {
+                const pills = Array.from(document.querySelectorAll('.tour-chapter-pill'));
+                if (pills[${pinIdx}]) {
+                  pills[${pinIdx}].click();
+                  return true;
+                }
+                const pin = document.querySelector('[data-pin-group="' + ${pinIdLit} + '"]');
+                if (pin) {
+                  pin.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+                  return true;
+                }
+                return false;
+              })()`);
+              await cdp.waitFor(
+                `document.querySelector('[data-pin-group="' + ${pinIdLit} + '"]')?.getAttribute('data-active') === 'true'`,
+                { timeoutMs: 3000, label: `${vp.label} ${ex.id} ${pinId}` },
+              );
+              await sleep(180);
+            } else {
+              await sleep(100);
+            }
+
+            const probe = await cdp.eval(`(() => {
+              const stageDark = document.querySelector('.stage-dark');
+              const stageViewport = document.querySelector('.stage-viewport');
+              const card = document.querySelector('.avatar-live-first-card');
+              const svg = document.querySelector('.exhibit-svg-root');
+              if (!stageDark || !card || !svg) {
+                return { ok: false, reason: 'missing stage, card, or svg' };
+              }
+              const startBtn =
+                card.querySelector('.avatar-play-btn') ||
+                Array.from(card.querySelectorAll('button')).find((b) =>
+                  /Start Live Session/i.test(b.textContent || ''),
+                );
+              if (!startBtn) {
+                return { ok: false, reason: 'missing Start Live Session button' };
+              }
+              const sd = stageDark.getBoundingClientRect();
+              const sv = stageViewport ? stageViewport.getBoundingClientRect() : sd;
+              const stageTop = Math.max(sd.top, sv.top);
+              const stageBottom = Math.min(sd.bottom, sv.bottom);
+              const cr = card.getBoundingClientRect();
+              const sbr = startBtn.getBoundingClientRect();
+              const callout = svg.querySelector('.exhibit-pin-label-bg');
+              const cal = callout ? callout.getBoundingClientRect() : null;
+              const ovW = cal ? Math.max(0, Math.min(cr.right, cal.right) - Math.max(cr.left, cal.left)) : 0;
+              const ovH = cal ? Math.max(0, Math.min(cr.bottom, cal.bottom) - Math.max(cr.top, cal.top)) : 0;
+              const cardOverlapsCallout = ovW > 0.5 && ovH > 0.5;
+
+              const path =
+                svg.querySelector('[data-testid="exhibit-tether-line"]') ||
+                svg.querySelector('.exhibit-tether');
+              const dot =
+                svg.querySelector('[data-testid="exhibit-tether-dot"]') ||
+                svg.querySelector('.exhibit-tether + circle');
+              let dotX = null;
+              let dotY = null;
+              if (dot) {
+                const dr = dot.getBoundingClientRect();
+                if (dr.width > 0 && dr.height > 0) {
+                  dotX = dr.left + dr.width / 2;
+                  dotY = dr.top + dr.height / 2;
+                }
+              }
+              if ((dotX === null || dotY === null) && path) {
+                const dAttr = path.getAttribute('d') || '';
+                const nums = dAttr.match(/-?\\d+(?:\\.\\d+)?/g);
+                const ctm = typeof svg.getScreenCTM === 'function' ? svg.getScreenCTM() : null;
+                if (nums && nums.length >= 2 && ctm) {
+                  const pt = new DOMPoint(
+                    Number(nums[nums.length - 2]),
+                    Number(nums[nums.length - 1]),
+                  ).matrixTransform(ctm);
+                  dotX = pt.x;
+                  dotY = pt.y;
+                }
+              }
+              if (dotX === null || dotY === null) {
+                return { ok: false, reason: 'unable to measure tether endpoint' };
+              }
+              const gapToEdgePx = Math.round(Math.min(Math.abs(dotX - cr.left), Math.abs(dotX - cr.right)) * 10) / 10;
+              const verticalAligned = dotY >= cr.top - 4 && dotY <= cr.bottom + 4;
+              const cardBottom = Math.round(cr.bottom * 10) / 10;
+              const startBtnBottom = Math.round(sbr.bottom * 10) / 10;
+              const stageBottomR = Math.round(stageBottom * 10) / 10;
+              const pass =
+                cr.top >= stageTop - 0.5 &&
+                cr.bottom <= stageBottom &&
+                sbr.bottom <= stageBottom &&
+                cardOverlapsCallout === false &&
+                gapToEdgePx <= 2 &&
+                verticalAligned;
+              return {
+                ok: true,
+                pass,
+                cardBottom,
+                startBtnBottom,
+                stageBottom: stageBottomR,
+                cardOverlapsCallout,
+                gapToEdgePx,
+                verticalAligned,
+              };
+            })()`);
+
+            totalPinChecks += 1;
+            if (probe?.ok && typeof probe.gapToEdgePx === 'number') {
+              maxGapPx = Math.max(maxGapPx, probe.gapToEdgePx);
+            }
+            if (!probe?.ok || !probe.pass) {
+              failures.push({ viewport: vp.label, exhibit: ex.id, pinId, ...probe });
+            }
+          }
+        }
+      }
+
+      record(
+        'desktop_1440_1280_jwst_dna_card_contained',
+        totalPinChecks >= 16 && failures.length === 0,
+        failures.length === 0
+          ? `checked=${totalPinChecks} pins across JWST & DNA at 1440x900 & 1280x680, maxGap=${maxGapPx}px, failures=0`
+          : `checked=${totalPinChecks}, failures=${failures.length}: ${JSON.stringify(failures.slice(0, 4))}`,
+      );
+    } catch (err) {
+      record('desktop_1440_1280_jwst_dna_card_contained', false, err.message);
+    } finally {
+      await cdp.setViewport(1440, 900, false).catch(() => {});
+      await sleep(180);
+      // Return to NOAA Physics Pin 2 so downstream export & glossary checks run on NOAA
+      try {
+        await selectDesktopExhibit(
+          'NOAA Physics',
+          `Boolean(document.querySelector('[data-pin-group="noaa-leader"]'))`,
+          'NOAA Physics return',
+        );
+        await sleep(220);
+        const noaaPin2 = await cdp.eval(`(() => {
+          const pin = document.querySelector('[data-pin-group="noaa-leader"]');
+          if (!pin) return null;
+          if (pin.getAttribute('data-active') === 'true') return { alreadyActive: true };
+          const r = pin.getBoundingClientRect();
+          return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+        })()`);
+        if (noaaPin2 && !noaaPin2.alreadyActive) {
+          await cdp.clickPoint(noaaPin2.x, noaaPin2.y);
+          await sleep(180);
+        }
+      } catch {
+        // Downstream check will surface if NOAA restore failed
+      }
     }
 
     // =========================================================================
@@ -2180,8 +2490,118 @@ async function runSuite(opts) {
     }
 
     // =========================================================================
-    // 6a-3. ASK IN ASL -> BIDIRECTIONAL + CONSENT SHEET ROUNDTRIP (v1.5 #29)
+    // 6a-2b. CANCEL DURING 1,200ms DELAYED SESSION MINT — ZERO ZOMBIE RESURRECTION (v1.6 #38)
     // =========================================================================
+    try {
+      // Ensure desktop CTA is idle before testing delayed Cancel race
+      const initiallyLive = await cdp.eval(
+        `document.querySelector('button.btn-outline-pill.subnav-desktop-only')?.getAttribute('data-live') === 'true'`,
+      );
+      if (initiallyLive) {
+        await cdp.eval(`document.querySelector('button.btn-outline-pill.subnav-desktop-only')?.click()`);
+        await sleep(220);
+        await cdp.pressShortcut({ key: 'Escape', code: 'Escape', keyCode: 27 });
+        await sleep(120);
+        await cdp.eval(`document.querySelector('[data-testid="session-receipt-modal"]')?.close?.()`);
+        await sleep(120);
+      }
+
+      delayedSessionPostsSeen = 0;
+      delaySessionPostMs = 1200;
+
+      await cdp.eval(`(() => {
+        const btn = document.querySelector('button.btn-outline-pill.subnav-desktop-only');
+        if (!btn) throw new Error('Start Live Session CTA button not found');
+        btn.click();
+      })()`);
+
+      await cdp.waitFor(
+        `(() => {
+          const dlg = document.querySelector('[data-testid="session-connecting-modal"]');
+          return Boolean(dlg && dlg.hasAttribute('open'));
+        })()`,
+        { timeoutMs: 4000, label: 'Connecting modal open for delayed cancel test' },
+      );
+
+      // Confirm POST /api/realtime/session entered CDP Fetch delay before clicking Cancel
+      const reqWaitDeadline = Date.now() + 500;
+      while (delayedSessionPostsSeen === 0 && Date.now() < reqWaitDeadline) {
+        await sleep(25);
+      }
+
+      await cdp.eval(`(() => {
+        const dlg = document.querySelector('[data-testid="session-connecting-modal"]');
+        const cancelBtn = Array.from(dlg?.querySelectorAll('button') ?? []).find((b) =>
+          /^Cancel$/i.test((b.textContent || '').trim()),
+        );
+        if (!cancelBtn) throw new Error('Cancel button not found in Connecting modal');
+        cancelBtn.click();
+      })()`);
+
+      await cdp.waitFor(
+        `!document.querySelector('[data-testid="session-connecting-modal"]')`,
+        { timeoutMs: 3500, label: 'Connecting modal closed after immediate Cancel' },
+      );
+
+      // Wait 1,600ms (past the 1,200ms delayed POST response) and assert zero zombie resurrection
+      await sleep(1600);
+
+      const postCancelState = await cdp.eval(`(() => {
+        const cta = document.querySelector('button.btn-outline-pill.subnav-desktop-only');
+        const ctaText = (cta?.textContent || '').trim();
+        const dataLive = cta?.getAttribute('data-live') ?? null;
+        const badgeText = (document.querySelector('.status-badge-dark')?.textContent || '').trim();
+        const connectingOpen = Boolean(document.querySelector('[data-testid="session-connecting-modal"]'));
+        const receiptOpen = Boolean(document.querySelector('[data-testid="session-receipt-modal"]'));
+        const hasEndLabel = /\\bEnd (?:Preview|Session)\\b/i.test(ctaText);
+        const isStartIdle = /\\bStart Live Session\\b/i.test(ctaText) && dataLive === 'false';
+        const hasLiveCanvas = Boolean(document.querySelector('canvas.avatar-canvas'));
+        return {
+          ctaText,
+          dataLive,
+          badgeText,
+          connectingOpen,
+          receiptOpen,
+          hasEndLabel,
+          isStartIdle,
+          hasLiveCanvas,
+        };
+      })()`);
+
+      record(
+        'desktop_1440_cancel_connecting_no_resurrection',
+        Boolean(
+          delayedSessionPostsSeen >= 1 &&
+            !postCancelState.hasEndLabel &&
+            postCancelState.isStartIdle &&
+            !postCancelState.connectingOpen &&
+            !postCancelState.receiptOpen &&
+            !postCancelState.hasLiveCanvas,
+        ),
+        `delayedPosts=${delayedSessionPostsSeen}, state=${JSON.stringify(postCancelState)}`,
+      );
+    } catch (err) {
+      record('desktop_1440_cancel_connecting_no_resurrection', false, err.message);
+    } finally {
+      delaySessionPostMs = 0;
+      const zombieActive = await cdp
+        .eval(`document.querySelector('button.btn-outline-pill.subnav-desktop-only')?.getAttribute('data-live') === 'true'`)
+        .catch(() => false);
+      if (zombieActive) {
+        await cdp.eval(`document.querySelector('button.btn-outline-pill.subnav-desktop-only')?.click()`).catch(() => {});
+        await sleep(220);
+        await cdp.pressShortcut({ key: 'Escape', code: 'Escape', keyCode: 27 }).catch(() => {});
+        await sleep(120);
+        await cdp.eval(`document.querySelector('[data-testid="session-receipt-modal"]')?.close?.()`).catch(() => {});
+        await sleep(120);
+      }
+    }
+
+    // =========================================================================
+    // 6a-3. ASK IN ASL -> BIDIRECTIONAL + CONSENT SHEET ROUNDTRIP (v1.5 #29)
+    //       & CLEAN SAMPLE POSTER + SINGLE BACK TO STAGE BUTTON (v1.6 #39)
+    // =========================================================================
+    let recordedBiPosterSingleBack = false;
     try {
       const pageErrorsBeforeBi = pageErrors.length;
       await cdp.eval(`(() => {
@@ -2211,6 +2631,41 @@ async function runSuite(opts) {
           stageMode: document.querySelector('.app-shell')?.getAttribute('data-stage-mode') ?? null,
         };
       })()`);
+
+      // (39) desktop_1440_bidirectional_clean_poster_single_back
+      const biPosterAndBack = await cdp.eval(`(() => {
+        const video = document.querySelector('section.bidirectional-stage video.camera-video');
+        const posterAttr = video ? (video.getAttribute('poster') || '') : '';
+        const isDarkStageDataUri = /^data:image\\/svg\\+xml/i.test(posterAttr);
+        const posterUsesSample =
+          Boolean(posterAttr) &&
+          !isDarkStageDataUri &&
+          /\\/samples\\/[^?#]*poster[^?#]*\\.webp/i.test(posterAttr);
+        const backButtons = Array.from(document.querySelectorAll('button')).filter((b) => {
+          const r = b.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) return false;
+          return /^Back to Stage$/i.test((b.textContent || '').trim());
+        });
+        return {
+          hasVideo: Boolean(video),
+          posterAttr,
+          isDarkStageDataUri,
+          posterUsesSample,
+          backToStageCount: backButtons.length,
+        };
+      })()`);
+      recordedBiPosterSingleBack = true;
+      record(
+        'desktop_1440_bidirectional_clean_poster_single_back',
+        Boolean(
+          biPosterAndBack.hasVideo &&
+            biPosterAndBack.posterUsesSample &&
+            !biPosterAndBack.isDarkStageDataUri &&
+            biPosterAndBack.backToStageCount === 1,
+        ),
+        JSON.stringify(biPosterAndBack),
+      );
+
       await captureShot('desktop-1440-bidirectional.png');
 
       // Open ConsentSheet via Webcam toggle button and verify /plates/consent-emblem.webp
@@ -2301,6 +2756,9 @@ async function runSuite(opts) {
       );
     } catch (err) {
       record('desktop_1440_ask_in_asl_bidirectional_roundtrip', false, err.message);
+      if (!recordedBiPosterSingleBack) {
+        record('desktop_1440_bidirectional_clean_poster_single_back', false, err.message);
+      }
       // Recover cleanly via cold reload if a React boundary crash unmounted the tree
       await cdp.setViewport(1440, 900, false).catch(() => {});
       await cdp.navigateCold(targetUrl).catch(() => {});
@@ -2881,6 +3339,7 @@ async function runSuite(opts) {
     const mob360Nav = await cdp.navigateCold(targetUrl, { waitForLoad: false });
     const mob360Poster = await waitForPosterReadyWithin1s(mob360Nav.domReadyAt, '360x800');
     await mob360Nav.loadPromise;
+    await waitForApiReadyState({ timeoutMs: 2500, requireDesktopCta: false });
     await sleep(150);
     const mob360Layout = await measureLayoutAndPins();
     mobileTetherProbes.push(await measureMobileTetherAndPip('360x800', mob360Poster.coldPosterImg));
@@ -2926,6 +3385,7 @@ async function runSuite(opts) {
       const mob360ShortNav = await cdp.navigateCold(targetUrl, { waitForLoad: false });
       const mob360ShortPoster = await waitForPosterReadyWithin1s(mob360ShortNav.domReadyAt, '360x640');
       await mob360ShortNav.loadPromise;
+      await waitForApiReadyState({ timeoutMs: 2500, requireDesktopCta: false });
       await sleep(150);
       mobileTetherProbes.push(
         await measureMobileTetherAndPip('360x640', mob360ShortPoster.coldPosterImg),
@@ -2973,6 +3433,168 @@ async function runSuite(opts) {
     }
 
     // =========================================================================
+    // 12b-2. MOBILE 360x640 DNA & JWST PIP EMBLEM UNCLIPPED & ZERO GLOSS OVERFLOW (v1.6 #37)
+    // =========================================================================
+    try {
+      const switchMobileExhibit = async (exhibitId) => {
+        const idLit = JSON.stringify(exhibitId);
+        await cdp.eval(`(() => {
+          const sel = document.querySelector('select.mobile-exhibit-select');
+          if (!sel) throw new Error('select.mobile-exhibit-select not found');
+          const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+          if (setter) setter.call(sel, ${idLit});
+          else sel.value = ${idLit};
+          sel.dispatchEvent(new Event('change', { bubbles: true }));
+        })()`);
+        await cdp.waitFor(
+          `(() => {
+            const pip = document.querySelector('[data-testid="mobile-portrait-pip"]');
+            const frame = pip?.querySelector('[data-exhibit="' + ${idLit} + '"]');
+            const plate = pip?.querySelector('img.avatar-live-first-plate')
+              || pip?.querySelector('img.emblem-plate-img')
+              || pip?.querySelector('img');
+            return Boolean(frame && plate && plate.complete && plate.naturalWidth > 0);
+          })()`,
+          { timeoutMs: 5000, label: `360x640 mobile PiP loaded (${exhibitId})` },
+        );
+        await sleep(160);
+      };
+
+      const measureMobileLivePip = async (exhibitId, pinLabel) => {
+        const idLit = JSON.stringify(exhibitId);
+        const pinLit = JSON.stringify(pinLabel);
+        return cdp.eval(`(() => {
+          const pip = document.querySelector('[data-testid="mobile-portrait-pip"]');
+          const frame = pip?.querySelector('[data-exhibit="' + ${idLit} + '"]');
+          const plate =
+            pip?.querySelector('img.avatar-live-first-plate') ||
+            pip?.querySelector('img.emblem-plate-img') ||
+            pip?.querySelector('img');
+          if (!pip || !frame || !plate) {
+            return {
+              ok: false,
+              exhibitId: ${idLit},
+              pinLabel: ${pinLit},
+              reason: 'missing mobile-portrait-pip, live frame, or emblem plate',
+            };
+          }
+          const pipRect = pip.getBoundingClientRect();
+          const plateRect = plate.getBoundingClientRect();
+          const plateTop = Math.round(plateRect.top * 10) / 10;
+          const plateBottom = Math.round(plateRect.bottom * 10) / 10;
+          const pipTop = Math.round(pipRect.top * 10) / 10;
+          const pipBottom = Math.round(pipRect.bottom * 10) / 10;
+          const plateUnclipped =
+            plate.complete &&
+            plate.naturalWidth > 0 &&
+            plateRect.width > 0 &&
+            plateRect.height > 0 &&
+            plateRect.top >= pipRect.top - 0.5 &&
+            plateRect.bottom <= pipRect.bottom + 0.5 &&
+            plateRect.left >= pipRect.left - 0.5 &&
+            plateRect.right <= pipRect.right + 0.5;
+          const pipOverflowY = pip.scrollHeight > pip.clientHeight + 1;
+          const pipOverflowX = pip.scrollWidth > pip.clientWidth + 1;
+
+          const clippedTextNodes = [];
+          const textEls = Array.from(
+            pip.querySelectorAll('p, span, button, div.gloss-stepper-rail, div.gloss-stepper-head'),
+          );
+          for (const el of textEls) {
+            const cs = getComputedStyle(el);
+            if (cs.display === 'none' || cs.visibility === 'hidden' || Number.parseFloat(cs.opacity || '1') === 0) {
+              continue;
+            }
+            const r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) continue;
+            const text = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+            if (!text) continue;
+            const outOfPip =
+              r.top < pipRect.top - 0.5 ||
+              r.bottom > pipRect.bottom + 0.5 ||
+              r.left < pipRect.left - 0.5 ||
+              r.right > pipRect.right + 0.5;
+            const truncatedX = el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 1;
+            const clippedY =
+              /(hidden|clip|auto|scroll)/i.test(cs.overflowY || cs.overflow || '') &&
+              el.clientHeight > 0 &&
+              el.scrollHeight > el.clientHeight + 1;
+            if (outOfPip || truncatedX || clippedY) {
+              clippedTextNodes.push({
+                cls: typeof el.className === 'string' ? el.className : '',
+                text: text.slice(0, 32),
+                outOfPip,
+                truncatedX,
+                clippedY,
+                scrollW: el.scrollWidth,
+                clientW: el.clientWidth,
+              });
+            }
+          }
+
+          const pass =
+            plateUnclipped &&
+            !pipOverflowY &&
+            !pipOverflowX &&
+            clippedTextNodes.length === 0;
+          return {
+            ok: true,
+            pass,
+            exhibitId: ${idLit},
+            pinLabel: ${pinLit},
+            pipTop,
+            pipBottom,
+            plateTop,
+            plateBottom,
+            plateUnclipped,
+            pipOverflowX,
+            pipOverflowY,
+            clippedTextNodes,
+          };
+        })()`);
+      };
+
+      const mobileLiveProbes = [];
+      await switchMobileExhibit('dna-replication');
+      mobileLiveProbes.push(await measureMobileLivePip('dna-replication', 'pin-1'));
+
+      // Also probe DNA Pin 2 (dna-leading: longest gloss cue in v1.5)
+      await cdp.eval(`(() => {
+        const pills = Array.from(document.querySelectorAll('.tour-chapter-pill'));
+        if (pills[1]) {
+          pills[1].click();
+          return;
+        }
+        const pin = document.querySelector('[data-pin-group="dna-leading"]');
+        pin?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      })()`);
+      await cdp.waitFor(
+        `document.querySelector('[data-pin-group="dna-leading"]')?.getAttribute('data-active') === 'true'`,
+        { timeoutMs: 3000, label: '360x640 DNA Pin 2 active' },
+      );
+      await sleep(160);
+      mobileLiveProbes.push(await measureMobileLivePip('dna-replication', 'dna-leading'));
+
+      await switchMobileExhibit('jwst-optics');
+      mobileLiveProbes.push(await measureMobileLivePip('jwst-optics', 'pin-1'));
+
+      const mobileLivePipPass =
+        mobileLiveProbes.length === 3 && mobileLiveProbes.every((p) => p.ok && p.pass);
+      record(
+        'mobile_360x640_dna_jwst_pip_unclipped',
+        mobileLivePipPass,
+        mobileLiveProbes
+          .map(
+            (p) =>
+              `${p.exhibitId}/${p.pinLabel}: plate=[${p.plateTop}..${p.plateBottom}] in pip=[${p.pipTop}..${p.pipBottom}] unclipped=${p.plateUnclipped} ov=(${p.pipOverflowX},${p.pipOverflowY}) clippedText=${p.clippedTextNodes?.length ?? 0}`,
+          )
+          .join(' | '),
+      );
+    } catch (err) {
+      record('mobile_360x640_dna_jwst_pip_unclipped', false, err.message);
+    }
+
+    // =========================================================================
     // 12c. MOBILE TETHER INSIDE PORTRAIT PIP & COLD PORTRAIT POSTER (v1.5 #31)
     // =========================================================================
     const mobileTetherAllPass =
@@ -2994,6 +3616,32 @@ async function runSuite(opts) {
         )
         .join(' | '),
     );
+
+    // =========================================================================
+    // 12d. PROD GET / HTTP LINK PRELOAD HEADER (v1.6 #40)
+    // =========================================================================
+    try {
+      const rootUrl = new URL('/', targetUrl).toString();
+      const rootRes = await fetch(rootUrl, { method: 'GET', cache: 'no-store' });
+      let linkHeader = rootRes.headers.get('link');
+      let source = 'http';
+      // Auto-spawned local `vite preview` does not interpret Cloudflare `public/_headers`;
+      // fall back to built `dist/_headers` ONLY when `--url` was omitted.
+      if (!linkHeader && !opts.url && previewProc) {
+        linkHeader = extractRootLinkHeaderFromDistHeaders(path.join(WEB_DIR, 'dist', '_headers'));
+        if (linkHeader) source = 'dist/_headers';
+      }
+      const hasNoaaWebp = Boolean(linkHeader && linkHeader.includes('/exhibits/noaa-lightning.webp'));
+      const hasInter400 = Boolean(linkHeader && linkHeader.includes('/fonts/inter-400.woff2'));
+      const hasRelPreload = Boolean(linkHeader && /rel=preload/i.test(linkHeader));
+      record(
+        'prod_http_link_preload_header',
+        Boolean(rootRes.ok && linkHeader && hasNoaaWebp && hasInter400 && hasRelPreload),
+        `status=${rootRes.status}, source=${source}, hasNoaaWebp=${hasNoaaWebp}, hasInter400=${hasInter400}, link=${linkHeader ? JSON.stringify(linkHeader.slice(0, 180)) : 'null'}`,
+      );
+    } catch (err) {
+      record('prod_http_link_preload_header', false, err.message);
+    }
 
     // =========================================================================
     // 13. GLOBAL CONSOLE / PAGE / HTTP ERRORS & UNIQUE SCREENSHOT SHA-256
@@ -3020,6 +3668,10 @@ async function runSuite(opts) {
       `unique=${hashToFiles.size}/${savedShots.length}, duplicates=${JSON.stringify(duplicates)}`,
     );
   } finally {
+    for (const timer of pendingDelayTimers) {
+      clearTimeout(timer);
+    }
+    pendingDelayTimers.clear();
     if (cdp) {
       await cdp.send('Browser.close', {}, 2000).catch(() => {});
       cdp.close();
