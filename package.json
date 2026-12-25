@@ -9,11 +9,14 @@
     "apps/*"
   ],
   "scripts": {
-    "typecheck": "npm run typecheck --workspace=@sightline/shared && npm run typecheck --workspace=@sightline/api",
-    "test": "npm run test --workspace=@sightline/shared && npm run test --workspace=@sightline/api",
+    "typecheck": "npm run typecheck --workspace=@sightline/shared && npm run typecheck --workspace=@sightline/api && npm run typecheck --workspace=@sightline/web",
+    "test": "npm run test --workspace=@sightline/shared && npm run test --workspace=@sightline/api && npm run test --workspace=@sightline/web",
     "test:shared": "npm run test --workspace=@sightline/shared",
     "test:api": "npm run test --workspace=@sightline/api",
-    "dev:api": "npm run dev --workspace=@sightline/api"
+    "test:web": "npm run test --workspace=@sightline/web",
+    "build": "npm run build --workspace=@sightline/web",
+    "dev:api": "npm run dev --workspace=@sightline/api",
+    "dev:web": "npm run dev --workspace=@sightline/web"
   },
   "devDependencies": {
     "typescript": "^5.9.3",

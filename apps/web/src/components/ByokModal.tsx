@@ -120,7 +120,14 @@ export function ByokModal({
         </div>
 
         <p className="dialog-body">
-          Optional Sign-Speak API key stored strictly in browser sessionStorage for this tab only. Never saved to localStorage or written to server logs.
+          Optional Sign-Speak API key stored strictly in browser sessionStorage for this tab only. Never saved to localStorage or written to server logs.{' '}
+          <strong>
+            {usageSummary.available && usageSummary.signSpeakKeyConfigured
+              ? 'Worker API connected with Sign-Speak demo pool.'
+              : usageSummary.available
+                ? 'Worker API connected (add BYOK key or server secret for live Sign-Speak calls).'
+                : 'Worker API offline (running in local preview fallback).'}
+          </strong>
         </p>
 
         <form onSubmit={handleSubmit} className="form-field">

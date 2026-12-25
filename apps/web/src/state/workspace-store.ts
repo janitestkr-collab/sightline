@@ -63,6 +63,7 @@ function persistCustomExhibits(exhibits: ExhibitAsset[]): void {
 
 const INITIAL_ENGINE_SNAPSHOT: EngineSessionSnapshot = {
   phase: 'idle',
+  sessionOrigin: 'idle',
   queuePosition: null,
   sadState: 'idle',
   slgState: 'idle',
@@ -71,6 +72,7 @@ const INITIAL_ENGINE_SNAPSHOT: EngineSessionSnapshot = {
   segments: [],
   activeKaraokeWordIndex: -1,
   isSpeakingTts: false,
+  ttsOrigin: 'idle',
   liveInputSeconds: 0,
   statusMessage: null,
   errorMessage: null,
@@ -116,9 +118,11 @@ export function useWorkspaceStore() {
   // Live Engine & Translation State
   const [engineState, setEngineState] = useState<EngineSessionSnapshot>(INITIAL_ENGINE_SNAPSHOT);
   const [translatedCaption, setTranslatedCaption] = useState<string>('');
+  const [translationOrigin, setTranslationOrigin] = useState<'idle' | 'live_api' | 'offline_fallback'>('idle');
   const [usageSummary, setUsageSummary] = useState<UsageSummary>({
     mode: byokKey ? 'byok' : 'demo',
     available: false,
+    signSpeakKeyConfigured: false,
     liveSessionSeconds: 0,
     demoWindow: { dailyCapCr: 64, dailyUsedCr: 0, ipCapCr: 10, ipUsedCr: 0, activeSessions: 0, maxSessions: 2 },
     accountRolling30d: { inputSecondsUsed: 0, inputSecondsCap: 36000, creditsUsed: 0, creditsBudget: 400 },
@@ -216,20 +220,25 @@ export function useWorkspaceStore() {
   useEffect(() => {
     if (targetLanguage === 'en' || !activeCaptionText) {
       setTranslatedCaption('');
+      setTranslationOrigin('idle');
       return;
     }
     let cancelled = false;
     const offlineHit = OFFLINE_TRANSLATIONS[activePin.id]?.[targetLanguage];
     if (offlineHit && activeCaptionText === activePin.signingScript) {
       setTranslatedCaption(offlineHit);
+      setTranslationOrigin('offline_fallback');
     }
     void getSightlineEngine()
       .translateText({ text: activeCaptionText, targetLanguage, byokKey })
-      .then((translated) => {
-        if (!cancelled && translated && translated !== activeCaptionText) {
-          setTranslatedCaption(translated);
-        } else if (!cancelled && offlineHit) {
+      .then((result) => {
+        if (cancelled) return;
+        if (result.origin === 'live_api' && result.text) {
+          setTranslatedCaption(result.text);
+          setTranslationOrigin('live_api');
+        } else if (offlineHit) {
           setTranslatedCaption(offlineHit);
+          setTranslationOrigin('offline_fallback');
         }
       });
     return () => {
@@ -604,9 +613,11 @@ export function useWorkspaceStore() {
         {
           avatar: avatarSubject,
           slgBackground: slgBacking,
+          stageBgHex: contrastMode === 'theater' ? '#000000' : '#272729',
           asrHint: activeGlossaryHint,
           videoSource: source,
           sampleVideoUrl: activeExhibit.sampleVideo,
+          sampleVideoCrop: activeExhibit.id === 'noaa-lightning' ? 'noaa' : 'center',
           webcamStream: source === 'webcam' ? webcamStreamRef.current : null,
           byokKey,
           modalities: ['slr', 'slg', 'asr'],
@@ -629,7 +640,7 @@ export function useWorkspaceStore() {
           },
         },
       );
-      setPoliteAnnouncement('Live IRIS 5 spatial session started.');
+      setPoliteAnnouncement('Spatial ASL stage session updated.');
     },
     [
       guardrail,
@@ -639,6 +650,7 @@ export function useWorkspaceStore() {
       activePin.signingScript,
       avatarSubject,
       slgBacking,
+      contrastMode,
       activeGlossaryHint,
       byokKey,
     ],
@@ -720,6 +732,7 @@ export function useWorkspaceStore() {
         gazeText: result.text,
         diffTokens,
         status: 'gaze_ready',
+        sourceOrigin: result.origin,
         segments: result.segments.length > 0 ? result.segments : pendingAnnotation.segments,
       };
 
@@ -744,7 +757,11 @@ export function useWorkspaceStore() {
         ...prev,
         segments: result.segments.length > 0 ? result.segments : prev.segments,
       }));
-      setPoliteAnnouncement('IRIS 5 Gaze refinement ready to review.');
+      setPoliteAnnouncement(
+        result.origin === 'live_api'
+          ? 'Sign-Speak IRIS 5 Gaze refinement ready to review.'
+          : 'Local offline editorial preview ready (Sign-Speak API not active).',
+      );
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         setPoliteAnnouncement('Canceled IRIS 5 Gaze refinement.');
@@ -865,11 +882,19 @@ export function useWorkspaceStore() {
       await getSightlineEngine().speakKaraoke({
         text,
         byokKey,
+        onOrigin: (origin) => {
+          setEngineState((prev) => ({ ...prev, ttsOrigin: origin }));
+        },
         onWordIndex: (idx) => {
           setEngineState((prev) => ({ ...prev, activeKaraokeWordIndex: idx }));
         },
         onEnd: () => {
-          setEngineState((prev) => ({ ...prev, isSpeakingTts: false, activeKaraokeWordIndex: -1 }));
+          setEngineState((prev) => ({
+            ...prev,
+            isSpeakingTts: false,
+            ttsOrigin: 'idle',
+            activeKaraokeWordIndex: -1,
+          }));
         },
       });
     },
@@ -878,7 +903,12 @@ export function useWorkspaceStore() {
 
   const stopKaraokeTts = useCallback(() => {
     getSightlineEngine().stopKaraoke();
-    setEngineState((prev) => ({ ...prev, isSpeakingTts: false, activeKaraokeWordIndex: -1 }));
+    setEngineState((prev) => ({
+      ...prev,
+      isSpeakingTts: false,
+      ttsOrigin: 'idle',
+      activeKaraokeWordIndex: -1,
+    }));
   }, []);
 
   // Hearing Reply -> Avatar Signing + Optional Voiceover
@@ -919,31 +949,37 @@ export function useWorkspaceStore() {
       if (!seg || !seg.feedbackEligible || (seg.source !== 'slr_realtime' && seg.source !== 'slr_batch')) {
         return false;
       }
-      const ok = await getSightlineEngine().sendFeedback({
+      const result = await getSightlineEngine().sendFeedback({
         segmentId: seg.id,
         source: seg.source,
         rating,
         correction: correction?.trim() || undefined,
         byokKey,
       });
-      if (ok) {
-        const nextText = correction?.trim() || seg.text;
-        setEngineState((prev) => ({
-          ...prev,
-          segments: prev.segments.map((s) =>
-            s.id === segmentId ? { ...s, text: nextText, feedbackSent: rating } : s,
-          ),
-        }));
-        if (correction?.trim()) {
-          updatePin(activePin.id, { signingScript: correction.trim() }, true);
-        }
+      const nextText = correction?.trim() || seg.text;
+      setEngineState((prev) => ({
+        ...prev,
+        segments: prev.segments.map((s) =>
+          s.id === segmentId
+            ? { ...s, text: nextText, feedbackSent: rating, feedbackOrigin: result.origin }
+            : s,
+        ),
+      }));
+      if (correction?.trim()) {
+        updatePin(activePin.id, { signingScript: correction.trim() }, true);
+      }
+      if (result.ok && result.origin === 'live_api') {
         setPoliteAnnouncement(
           rating === 'good'
-            ? 'Confirmed transcript accuracy with Sign-Speak.'
-            : 'Saved correction and sent feedback to Sign-Speak.',
+            ? 'Confirmed transcript accuracy via Sign-Speak feedback API.'
+            : 'Saved correction and sent feedback via Sign-Speak API.',
+        );
+      } else {
+        setPoliteAnnouncement(
+          'Saved edit locally only (Sign-Speak API offline — feedback not transmitted).',
         );
       }
-      return ok;
+      return result.ok;
     },
     [activeSegments, byokKey, activePin.id, updatePin],
   );
@@ -990,6 +1026,7 @@ export function useWorkspaceStore() {
     activeSegments,
     activeCaptionText,
     translatedCaption,
+    translationOrigin,
     activeGlossaryHint,
     guardrail,
     usageSummary,

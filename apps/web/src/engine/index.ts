@@ -8,3 +8,4 @@ export * from "./gaze-refiner";
 export * from "./karaoke-tts";
 export * from "./artifact-loader";
 export * from "./bundle-exporter";
+export * from "./live-adapter";

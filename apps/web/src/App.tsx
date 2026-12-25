@@ -31,7 +31,9 @@ export function App() {
         contrastMode={store.contrastMode}
         targetLanguage={store.targetLanguage}
         byokActive={Boolean(store.byokKey)}
+        apiAvailable={store.usageSummary.available && store.usageSummary.signSpeakKeyConfigured}
         sessionPhase={store.engineState.phase}
+        sessionOrigin={store.engineState.sessionOrigin}
         guardrailBlocked={store.guardrail.blocked}
         onSelectExhibit={store.selectExhibit}
         onUploadFile={(file) => void store.importCustomArtifact(file)}
@@ -95,8 +97,10 @@ export function App() {
         <CaptionKaraokeRail
           segments={store.activeSegments}
           translatedCaption={store.translatedCaption}
+          translationOrigin={store.translationOrigin}
           targetLanguage={store.targetLanguage}
           engineState={store.engineState}
+          apiAvailable={store.usageSummary.available && store.usageSummary.signSpeakKeyConfigured}
           politeAnnouncement={store.politeAnnouncement}
           assertiveAnnouncement={store.assertiveAnnouncement}
           onSubmitFeedback={store.submitSegmentFeedback}

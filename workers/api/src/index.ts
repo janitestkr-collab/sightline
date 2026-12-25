@@ -224,6 +224,11 @@ export default {
         return withCorsHeaders(await handleCatalog(request, env), request, env);
       }
 
+      // Single-origin fallback when optional Workers Static Assets binding is configured
+      if (!path.startsWith("/api") && env.ASSETS) {
+        return env.ASSETS.fetch(request);
+      }
+
       throw new WorkerApiError({
         status: 404,
         code: "not_found",

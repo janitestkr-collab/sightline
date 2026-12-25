@@ -9,6 +9,22 @@
     ".": {
       "types": "./src/index.ts",
       "default": "./src/index.ts"
+    },
+    "./constants": {
+      "types": "./src/constants.ts",
+      "default": "./src/constants.ts"
+    },
+    "./glossary": {
+      "types": "./src/glossary.ts",
+      "default": "./src/glossary.ts"
+    },
+    "./safety-guardrail": {
+      "types": "./src/safety-guardrail.ts",
+      "default": "./src/safety-guardrail.ts"
+    },
+    "./word-diff": {
+      "types": "./src/word-diff.ts",
+      "default": "./src/word-diff.ts"
     }
   },
   "scripts": {

@@ -7,6 +7,10 @@ export interface AppEnv extends Env {
   SIGN_SPEAK_API_KEY?: string;
   /** Secret salt for SHA-256 IP hashing provisioned via `wrangler secret put`. */
   IP_HASH_SALT?: string;
+  /** Optional static asset binding when serving SPA + API from a single Worker origin. */
+  ASSETS?: {
+    fetch(request: Request): Promise<Response>;
+  };
 }
 
 declare global {

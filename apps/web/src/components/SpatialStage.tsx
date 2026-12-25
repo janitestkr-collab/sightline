@@ -142,14 +142,54 @@ export function SpatialStage({
   }, [stageMode]);
 
   // Attach W3-B WebGL2 / Canvas2D / solid alpha compositor refs cleanly
+  // (also re-runs whenever desktop <-> mobile dockedBelowStage remounts the canvas)
+  const compactMobile = stageDims.width <= 640;
+
+  const quadrant = useMemo(
+    () =>
+      solveSafeQuadrant({
+        pinX: activePin.x,
+        pinY: activePin.y,
+        avatarScale,
+        manualAnchor: activePin.manualAvatarAnchor,
+        compactMobile,
+        stageWidthPx: stageDims.width,
+        stageHeightPx: stageDims.height,
+      }),
+    [
+      activePin.x,
+      activePin.y,
+      activePin.manualAvatarAnchor,
+      avatarScale,
+      compactMobile,
+      stageDims.width,
+      stageDims.height,
+    ],
+  );
+
   useEffect(() => {
     const stageBgHex = contrastMode === 'theater' ? '#000000' : '#272729';
     getSightlineEngine().attachAvatarElements(
       avatarVideoRef.current,
       avatarCanvasRef.current,
       stageBgHex,
+      {
+        sampleVideoUrl: exhibit.sampleVideo,
+        sampleVideoCrop: exhibit.id === 'noaa-lightning' ? 'noaa' : 'center',
+        highContrastBacking: slgBacking === 'solid',
+      },
     );
-  }, [contrastMode, slgBacking, stageMode]);
+  }, [
+    contrastMode,
+    slgBacking,
+    stageMode,
+    quadrant.dockedBelowStage,
+    engineState.compositorTier,
+    engineState.phase,
+    engineState.sessionOrigin,
+    exhibit.sampleVideo,
+    exhibit.id,
+  ]);
 
   // Bind webcam or PD sample video to Bidirectional 640x480 viewport
   useEffect(() => {
@@ -170,12 +210,15 @@ export function SpatialStage({
     }
   }, [stageMode, videoSource, webcamStream, exhibit.sampleVideo]);
 
-  const compactMobile = stageDims.width <= 640;
-
   // Prime first frame of the Public Domain ASL signer preview cleanly at t=0 without requiring HTTP Range seeks
+  const showLiveCanvas =
+    engineState.compositorTier !== 'preview' && slgBacking === 'transparent';
+  const showLiveSolidVideo =
+    engineState.sessionOrigin === 'live_api' && slgBacking === 'solid';
+
   useEffect(() => {
     const vid = samplePreviewVideoRef.current;
-    if (!vid || stageMode !== 'explore' || engineState.compositorTier !== 'preview') return;
+    if (!vid || stageMode !== 'explore' || showLiveCanvas || showLiveSolidVideo) return;
     let cancelled = false;
     const primeFrame = () => {
       if (cancelled) return;
@@ -198,19 +241,7 @@ export function SpatialStage({
       cancelled = true;
       vid.removeEventListener('loadeddata', primeFrame);
     };
-  }, [exhibit.sampleVideo, stageMode, engineState.compositorTier, previewPlaying]);
-
-  const quadrant = useMemo(
-    () =>
-      solveSafeQuadrant({
-        pinX: activePin.x,
-        pinY: activePin.y,
-        avatarScale,
-        manualAnchor: activePin.manualAvatarAnchor,
-        compactMobile,
-      }),
-    [activePin.x, activePin.y, activePin.manualAvatarAnchor, avatarScale, compactMobile],
-  );
+  }, [exhibit.sampleVideo, stageMode, showLiveCanvas, showLiveSolidVideo, previewPlaying]);
 
   // GPU-composited transform placement (zero left/top animation!)
   const avatarWidthPx = Math.round(quadrant.avatarW * stageDims.width);
@@ -274,10 +305,32 @@ export function SpatialStage({
 
     const statusBadgeText =
       engineState.phase === 'waiting' && engineState.queuePosition !== null
-        ? `Waiting Room (#${engineState.queuePosition})`
-        : engineState.sadState === 'signing' || videoSource === 'sample'
-          ? 'Signing: SAD Active'
-          : 'Ready to Sign';
+        ? `Sign-Speak Queue (#${engineState.queuePosition})`
+        : engineState.sessionOrigin === 'live_api'
+          ? engineState.sadState === 'signing'
+            ? 'Sign-Speak Live: Signing (SAD)'
+            : 'Sign-Speak Live: Ready'
+          : engineState.sessionOrigin === 'local_preview'
+            ? videoSource === 'webcam'
+              ? 'Local Preview: Webcam'
+              : 'Local Preview: Sample 18s'
+            : videoSource === 'webcam'
+              ? 'Webcam Ready (Offline)'
+              : 'Sample 18s Preview';
+
+    const gazeSourceBadge =
+      latestAnnotation?.sourceOrigin === 'live_api'
+        ? 'Sign-Speak Gaze API'
+        : latestAnnotation?.sourceOrigin === 'local_preview'
+          ? 'Local Offline Preview'
+          : 'Sample Reference Diff';
+
+    const ttsSourceBadge =
+      engineState.ttsOrigin === 'live_api'
+        ? 'Sign-Speak TTS API'
+        : engineState.ttsOrigin === 'local_preview'
+          ? 'Local Visual Sweep (API Offline)'
+          : 'Voice confirmation';
 
     const ttsWords = (activeCaptionText || gazeText).trim().split(/\s+/).filter(Boolean);
 
@@ -386,7 +439,7 @@ export function SpatialStage({
                 <div className="dual-pass-col">
                   <h3 className="dual-pass-heading">
                     <CheckIcon size={15} />
-                    <span>Gaze Refined</span>
+                    <span>Gaze Refined ({gazeSourceBadge})</span>
                   </h3>
                   <p className="dual-pass-text">
                     {diffTokens.map((tok, i) => (
@@ -446,7 +499,7 @@ export function SpatialStage({
               <div className="bidirectional-footer-actions">
                 <span className="tts-confirm-label">
                   <VolumeIcon size={16} />
-                  <span>Voice confirmation</span>
+                  <span>{ttsSourceBadge}</span>
                 </span>
                 <button
                   type="button"
@@ -500,6 +553,81 @@ export function SpatialStage({
     onCreatePinAt,
   };
 
+  const avatarFrameContent = (
+    <div
+      className="avatar-frame"
+      data-backing={slgBacking}
+      data-tier={engineState.compositorTier}
+    >
+      {/* Hidden raw WebRTC slg.3 video track backing the WebGL2 alpha shader (visible directly in live solid mode) */}
+      <video
+        ref={avatarVideoRef}
+        poster={DARK_STAGE_POSTER}
+        className={showLiveSolidVideo ? 'avatar-canvas' : 'visually-hidden'}
+        playsInline
+        muted
+        autoPlay
+        aria-hidden={showLiveSolidVideo ? undefined : 'true'}
+        aria-label={showLiveSolidVideo ? `Live solid ASL avatar (${AVATAR_LABELS[avatarSubject]})` : undefined}
+      />
+
+      {showLiveCanvas ? (
+        <>
+          <canvas
+            ref={avatarCanvasRef}
+            className="avatar-canvas"
+            aria-label={`Transparent spatial ASL avatar (${AVATAR_LABELS[avatarSubject]})`}
+          />
+          <span className="avatar-source-tag">
+            {engineState.sessionOrigin === 'live_api'
+              ? `Sign-Speak Live (${AVATAR_LABELS[avatarSubject]})`
+              : `Local WebGL2 Preview (${AVATAR_LABELS[avatarSubject]})`}
+          </span>
+        </>
+      ) : !showLiveSolidVideo ? (
+        <div className="avatar-preview-frame">
+          {exhibit.sampleVideo ? (
+            <video
+              ref={samplePreviewVideoRef}
+              key={exhibit.sampleVideo}
+              poster={DARK_STAGE_POSTER}
+              className={`avatar-preview-video${exhibit.id === 'noaa-lightning' ? ' is-noaa-crop' : ''}`}
+              src={exhibit.sampleVideo}
+              playsInline
+              muted
+              loop
+              preload="auto"
+              aria-label={`${exhibit.sampleLabel ?? 'Public Domain ASL signer clip'} for ${exhibit.shortLabel}`}
+            />
+          ) : null}
+          <span className="avatar-source-tag">
+            {slgBacking === 'solid'
+              ? `${AVATAR_LABELS[avatarSubject]} (Solid Preview)`
+              : `${AVATAR_LABELS[avatarSubject]} (Local PD Sample)`}
+          </span>
+          {exhibit.sampleVideo ? (
+            <button
+              type="button"
+              className="avatar-play-overlay"
+              aria-label={previewPlaying ? 'Pause Public Domain ASL sample preview' : 'Play Public Domain ASL sample preview'}
+              onClick={toggleSamplePreview}
+            >
+              {previewPlaying ? <StopIcon size={14} /> : <PlayIcon size={14} />}
+              <span>{previewPlaying ? 'Pause' : 'Sample ASL'}</span>
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+
+  const stageModeLabel =
+    engineState.sessionOrigin === 'live_api'
+      ? 'Sign-Speak Live API'
+      : engineState.sessionOrigin === 'local_preview'
+        ? 'Local WebGL2 Preview'
+        : 'Offline Exhibit Preview';
+
   return (
     <section
       className={`stage-dark${isFileDragOver ? ' is-drag-over' : ''}`}
@@ -512,12 +640,13 @@ export function SpatialStage({
       onDrop={handleDrop}
     >
       <div className="stage-viewport" ref={stageBoxRef}>
-        {/* Top-left quiet pin status chip */}
+        {/* Top-left quiet pin status chip + honest live vs preview badge */}
         <div className="stage-top-hint">
           <span className="stage-pin-chip">
             <span className="tabular-nums">Pin {activePin.index}</span>
             <span className="stage-pin-chip-sub">{activePin.title}</span>
           </span>
+          <span className="stage-mode-chip">{stageModeLabel}</span>
         </div>
 
         {addPinMode ? (
@@ -540,75 +669,23 @@ export function SpatialStage({
           <ExhibitStageOverlay {...overlayProps} />
         )}
 
-        {/* Right-side / Safe-Quadrant Transparent SLG.3 Avatar Stage */}
-        <div
-          className={`avatar-stage-anchor${draggingAvatar ? ' is-dragging' : ''}`}
-          style={{
-            width: `${avatarWidthPx}px`,
-            height: `${avatarHeightPx}px`,
-            transform: `translate3d(${avatarTranslateX}px, ${avatarTranslateY}px, 0)`,
-          }}
-          onPointerDown={handleAvatarPointerDown}
-          onPointerMove={handleAvatarPointerMove}
-          onPointerUp={handleAvatarPointerUp}
-          onPointerCancel={handleAvatarPointerUp}
-        >
+        {/* Desktop Safe-Quadrant Transparent SLG.3 Avatar Stage */}
+        {!quadrant.dockedBelowStage ? (
           <div
-            className="avatar-frame"
-            data-backing={slgBacking}
-            data-tier={engineState.compositorTier}
+            className={`avatar-stage-anchor${draggingAvatar ? ' is-dragging' : ''}`}
+            style={{
+              width: `${avatarWidthPx}px`,
+              height: `${avatarHeightPx}px`,
+              transform: `translate3d(${avatarTranslateX}px, ${avatarTranslateY}px, 0)`,
+            }}
+            onPointerDown={handleAvatarPointerDown}
+            onPointerMove={handleAvatarPointerMove}
+            onPointerUp={handleAvatarPointerUp}
+            onPointerCancel={handleAvatarPointerUp}
           >
-            {/* Hidden raw WebRTC slg.3 video track backing the WebGL2 alpha shader */}
-            <video
-              ref={avatarVideoRef}
-              poster={DARK_STAGE_POSTER}
-              className="visually-hidden"
-              playsInline
-              muted
-              autoPlay
-              aria-hidden="true"
-            />
-
-            {engineState.compositorTier !== 'preview' ? (
-              <canvas
-                ref={avatarCanvasRef}
-                className="avatar-canvas"
-                aria-label={`Transparent spatial ASL avatar (${AVATAR_LABELS[avatarSubject]})`}
-              />
-            ) : (
-              <div className="avatar-preview-frame">
-                {exhibit.sampleVideo ? (
-                  <video
-                    ref={samplePreviewVideoRef}
-                    key={exhibit.sampleVideo}
-                    poster={DARK_STAGE_POSTER}
-                    className={`avatar-preview-video${exhibit.id === 'noaa-lightning' ? ' is-noaa-crop' : ''}`}
-                    src={exhibit.sampleVideo}
-                    playsInline
-                    muted
-                    loop
-                    preload="auto"
-                    aria-label={`${exhibit.sampleLabel ?? 'Public Domain ASL signer clip'} for ${exhibit.shortLabel}`}
-                  />
-                ) : null}
-                <span className="avatar-source-tag">
-                  {AVATAR_LABELS[avatarSubject]}
-                </span>
-                {exhibit.sampleVideo ? (
-                  <button
-                    type="button"
-                    className="avatar-play-overlay"
-                    aria-label={previewPlaying ? 'Pause Public Domain ASL sample preview' : 'Play Public Domain ASL sample preview'}
-                    onClick={toggleSamplePreview}
-                  >
-                    {previewPlaying ? <StopIcon size={14} /> : <PlayIcon size={14} />}
-                    <span>{previewPlaying ? 'Pause' : 'Sample ASL'}</span>
-                  </button>
-                ) : null}
-              </div>
-            )}
+            {avatarFrameContent}
           </div>
-        </div>
+        ) : null}
 
         {/* Bottom-left 44x44px Apple Circular Controls (Drag / Scale / Avatar / Backing / Stop / Studio) */}
         <div className="stage-floating-controls" role="toolbar" aria-label="Spatial avatar stage controls">
@@ -688,6 +765,15 @@ export function SpatialStage({
           </button>
         </div>
       </div>
+
+      {/* Mobile (<=640px) Docked Avatar Strip below exhibit diagram per Stage 2 §5 */}
+      {quadrant.dockedBelowStage ? (
+        <div className="avatar-mobile-dock">
+          <div className="avatar-stage-anchor is-mobile-docked">
+            {avatarFrameContent}
+          </div>
+        </div>
+      ) : null}
     </section>
   );
 }
