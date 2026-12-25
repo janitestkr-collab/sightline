@@ -38,13 +38,13 @@ const CONTEXTUAL_RULES: ContextualRule[] = [
     directPatterns: [
       /\b(?:differential|clinical|medical|pathology)\s+diagnos(?:is|tic|e)\b/i,
       /\bdiagnos(?:e|ing)\s+(?:whether|if|the\s+patient|a\s+patient|disease|illness|cancer|leukemia|anemia)\b/i,
-      /\bprescrib(?:e|ing)\s+(?:medication|dosage|drug|antibiotic|insulin)\b/i,
+      /\bprescrib(?:e|es|ed|ing)\s+(?:(?:an?|the|this|these|some|oral|daily)\s+)?(?:medications?|dosages?|drugs?|antibiotics?|insulin)\b/i,
     ],
     domainSignals: [
       /\b(?:blood\s+test|blood\s+panel|cbc|mri|ct\s+scan|x-?ray|biopsy|pathology|lab\s+results?|radiology|tumor|leukemia|anemia)\b/i,
     ],
     intentSignals: [
-      /\b(?:diagnos(?:e|is|tic)|interpret(?:ing)?\s+(?:these|the|lab|blood|scan)|differential|prescrib(?:e|ing)|dosage|rule\s+out|clinical\s+finding)\b/i,
+      /\b(?:diagnos(?:e|is|tic)|interpret(?:ing)?\s+(?:these|the|lab|blood|scan)|differential|prescrib(?:e|es|ed|ing)|dosages?|rule\s+out|clinical\s+finding)\b/i,
     ],
   },
   {
@@ -52,14 +52,16 @@ const CONTEXTUAL_RULES: ContextualRule[] = [
     reason: "Active medical emergency and ER triage communications are prohibited.",
     directPatterns: [
       /\bmedical\s+emergenc(?:y|ies)\b/i,
-      /\bcall\s+911\b/i,
+      /\b(?:call|dial)\s+9-?1-?1\b/i,
+      /\b(?:having|experiencing|suffering(?:\s+from)?|active|acute|possible|suspected)\s+(?:an?\s+)?heart\s+attack\b/i,
+      /\bheart\s+attack\s+(?:right\s+now|emergency|in\s+progress)\b/i,
       /\b(?:er|emergency\s+room)\s+(?:stroke\s+)?triage\b/i,
       /\banaphylactic\s+shock\b/i,
       /\bstopped\s+breathing\b/i,
       /\bcardiac\s+arrest\b/i,
     ],
     domainSignals: [
-      /\b(?:911|emergency\s+room|ambulance|paramedic|triage|resuscitation|epipen|defibrillation)\b/i,
+      /\b(?:9-?1-?1|emergency\s+room|ambulance|paramedic|triage|resuscitation|epipen|defibrillation)\b/i,
     ],
     intentSignals: [
       /\b(?:chest\s+pain|heart\s+attack|stroke|unconscious|severe\s+bleeding|anaphylaxis|overdose|seizure|not\s+breathing|acute\s+distress)\b/i,

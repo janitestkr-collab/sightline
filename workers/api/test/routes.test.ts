@@ -1,6 +1,7 @@
 import { env } from "cloudflare:workers";
-import { reset, SELF } from "cloudflare:test";
+import { reset, runInDurableObject, SELF } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { BudgetGuardDO } from "../src/budget-guard-do.js";
 import { buildPurposeFirstMultipart } from "../src/sign-speak-client.js";
 
 function jsonResponse(body: unknown, status = 200, extraHeaders?: Record<string, string>) {
@@ -687,5 +688,422 @@ describe("Sightline Cloudflare Worker API routes", () => {
     const data = (await res.json()) as { error: { code: string } };
     expect(data.error.code).toBe("prohibited_domain");
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("GET /api/usage-summary passes start_time, parses nested live quota schema, and isolates BYOK s8k_sk_ from shared SQLite cache", async () => {
+    const requestedUrls: string[] = [];
+    const authSeen: string[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/usage")) {
+        requestedUrls.push(url);
+        const authHeader = new Headers(init?.headers).get("Authorization") ?? "";
+        authSeen.push(authHeader);
+        if (authHeader === "Bearer s8k_sk_personal_byok_key_9999") {
+          return jsonResponse({
+            quota: {
+              input_seconds: { used_seconds: 120.5, limit_seconds: 7200 },
+            },
+            data: [{ credits: 3.5, input_seconds: 120.5 }],
+          });
+        }
+        return jsonResponse({
+          quota: {
+            input_seconds: { used_seconds: 19.521, limit_seconds: 36000.0 },
+          },
+          data: [{ credits: 0.364, input_seconds: 19.521 }],
+        });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    // 1. Demo request populates shared SQLite cache and sends start_time=<30d_ago_unix>
+    const beforeSec = Math.floor(Date.now() / 1000) - 30 * 86_400;
+    const demoRes = await SELF.fetch("https://sightline.test/api/usage-summary", {
+      headers: { "CF-Connecting-IP": "198.51.100.81" },
+    });
+    expect(demoRes.status).toBe(200);
+    const demoJson = (await demoRes.json()) as {
+      accountRolling30d: { inputSecondsUsed: number; inputSecondsCap: number; creditsUsed: number; source: string };
+    };
+    expect(demoJson.accountRolling30d.inputSecondsUsed).toBeCloseTo(19.521, 3);
+    expect(demoJson.accountRolling30d.inputSecondsCap).toBe(36000);
+    expect(demoJson.accountRolling30d.creditsUsed).toBeCloseTo(0.364, 3);
+    expect(demoJson.accountRolling30d.source).toBe("upstream");
+
+    expect(requestedUrls).toHaveLength(1);
+    const parsedUrl = new URL(requestedUrls[0]!);
+    const startTimeParam = Number(parsedUrl.searchParams.get("start_time"));
+    expect(Number.isInteger(startTimeParam)).toBe(true);
+    expect(Math.abs(startTimeParam - beforeSec)).toBeLessThan(60);
+    expect(parsedUrl.searchParams.get("bucket")).toBe("day");
+    expect(parsedUrl.searchParams.get("group_by")).toBe("modality");
+
+    // 2. BYOK s8k_sk_ request MUST bypass shared cache read & write (zero cache bleed!)
+    const byokRes = await SELF.fetch("https://sightline.test/api/usage-summary", {
+      headers: {
+        "CF-Connecting-IP": "198.51.100.82",
+        "X-User-Sign-Speak-Key": "s8k_sk_personal_byok_key_9999",
+      },
+    });
+    expect(byokRes.status).toBe(200);
+    expect(byokRes.headers.get("Cache-Control")).toContain("private");
+    expect(byokRes.headers.get("Cache-Control")).toContain("no-store");
+    const byokJson = (await byokRes.json()) as {
+      accountRolling30d: { inputSecondsUsed: number; inputSecondsCap: number; creditsUsed: number };
+    };
+    expect(byokJson.accountRolling30d.creditsUsed).toBeCloseTo(3.5, 3);
+    expect(byokJson.accountRolling30d.inputSecondsUsed).toBeCloseTo(120.5, 3);
+    expect(byokJson.accountRolling30d.inputSecondsCap).toBe(7200);
+    expect(authSeen[1]).toBe("Bearer s8k_sk_personal_byok_key_9999");
+
+    // 3. Subsequent demo call still gets untouched shared server cache (no 3rd upstream fetch)
+    const demoRes2 = await SELF.fetch("https://sightline.test/api/usage-summary", {
+      headers: { "CF-Connecting-IP": "198.51.100.83" },
+    });
+    expect(demoRes2.status).toBe(200);
+    const demoJson2 = (await demoRes2.json()) as {
+      accountRolling30d: { creditsUsed: number; inputSecondsUsed: number };
+    };
+    expect(demoJson2.accountRolling30d.creditsUsed).toBeCloseTo(0.364, 3);
+    expect(demoJson2.accountRolling30d.inputSecondsUsed).toBeCloseTo(19.521, 3);
+    expect(requestedUrls).toHaveLength(2);
+  });
+
+  it("POST /api/realtime/register and /hangup block unowned leases, spoofed callIds, and DoS spend forgery (P0-4)", async () => {
+    const deletedCallIds: string[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/realtime/client_secrets")) {
+        return jsonResponse({
+          id: "cs_own",
+          client_secret: { value: "s8k_cs_own_1", expires_at: 1796162000 },
+          ice_servers: [],
+        });
+      }
+      if (url.includes("/realtime/calls/") && init?.method === "DELETE") {
+        deletedCallIds.push(url.split("/realtime/calls/")[1] ?? "");
+        return new Response(null, { status: 204 });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    // Victim IP acquires lease + registers call_victim_777
+    const victimSessionRes = await SELF.fetch("https://sightline.test/api/realtime/session", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.201" },
+      body: JSON.stringify({ modalities: ["slr"] }),
+    });
+    const victimSession = (await victimSessionRes.json()) as { sessionLeaseId: string };
+
+    // Attacker IP cannot register onto victim's lease
+    const badReg = await SELF.fetch("https://sightline.test/api/realtime/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.202" },
+      body: JSON.stringify({ sessionLeaseId: victimSession.sessionLeaseId, callId: "call_evil" }),
+    });
+    expect(badReg.status).toBe(404);
+
+    // Victim registers genuine callId
+    const okReg = await SELF.fetch("https://sightline.test/api/realtime/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.201" },
+      body: JSON.stringify({ sessionLeaseId: victimSession.sessionLeaseId, callId: "call_victim_777" }),
+    });
+    expect(okReg.status).toBe(200);
+
+    // Attacker IP trying to hang up victim's lease or fake lease with victim's callId MUST get 404 and trigger ZERO DELETEs
+    const spoofHangup1 = await SELF.fetch("https://sightline.test/api/realtime/hangup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.202" },
+      body: JSON.stringify({
+        sessionLeaseId: victimSession.sessionLeaseId,
+        callId: "call_victim_777",
+      }),
+    });
+    expect(spoofHangup1.status).toBe(404);
+
+    const spoofHangup2 = await SELF.fetch("https://sightline.test/api/realtime/hangup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.202" },
+      body: JSON.stringify({
+        sessionLeaseId: "lease_forged_999",
+        callId: "call_victim_777",
+      }),
+    });
+    expect(spoofHangup2.status).toBe(404);
+    expect(deletedCallIds).toEqual([]);
+
+    // Attacker acquires own lease, registers own call, then tries to hang up victim's callId -> rejected (403) and ZERO DELETEs
+    const attackerSessionRes = await SELF.fetch("https://sightline.test/api/realtime/session", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.202" },
+      body: JSON.stringify({ modalities: ["slr"] }),
+    });
+    const attackerSession = (await attackerSessionRes.json()) as { sessionLeaseId: string };
+
+    // Unregistered lease + spoofed victim callId -> rejected (403)
+    const mismatchUnreg = await SELF.fetch("https://sightline.test/api/realtime/hangup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.202" },
+      body: JSON.stringify({
+        sessionLeaseId: attackerSession.sessionLeaseId,
+        callId: "call_victim_777",
+      }),
+    });
+    expect(mismatchUnreg.status).toBe(403);
+    expect(deletedCallIds).toEqual([]);
+
+    // Register attacker's own call, then try hanging up victim's callId -> still rejected (403)
+    const attackerReg = await SELF.fetch("https://sightline.test/api/realtime/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.202" },
+      body: JSON.stringify({
+        sessionLeaseId: attackerSession.sessionLeaseId,
+        callId: "call_attacker_1",
+      }),
+    });
+    expect(attackerReg.status).toBe(200);
+
+    const mismatchReg = await SELF.fetch("https://sightline.test/api/realtime/hangup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.202" },
+      body: JSON.stringify({
+        sessionLeaseId: attackerSession.sessionLeaseId,
+        callId: "call_victim_777",
+      }),
+    });
+    expect(mismatchReg.status).toBe(403);
+    expect(deletedCallIds).toEqual([]);
+
+    // Cleanly release attacker's registered lease (hangs up ONLY call_attacker_1)
+    const attackerCleanup = await SELF.fetch("https://sightline.test/api/realtime/hangup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.202" },
+      body: JSON.stringify({
+        sessionLeaseId: attackerSession.sessionLeaseId,
+        callId: "call_attacker_1",
+      }),
+    });
+    expect(attackerCleanup.status).toBe(200);
+    expect(deletedCallIds).toEqual(["call_attacker_1"]);
+    deletedCallIds.length = 0;
+
+    // Victim hangs up omitting callId but sending DoS reportedInputSeconds=14400 -> hangs up server-stored call_victim_777 and clamps credits
+    const victimHangup = await SELF.fetch("https://sightline.test/api/realtime/hangup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.201" },
+      body: JSON.stringify({
+        sessionLeaseId: victimSession.sessionLeaseId,
+        reportedInputSeconds: 14_400,
+        reportedSlgSeconds: 14_400,
+      }),
+    });
+    expect(victimHangup.status).toBe(200);
+    expect(deletedCallIds).toEqual(["call_victim_777"]);
+
+    // Verify wall-clock clamp prevented 240-cr DoS while floor prevented 0-cr bypass
+    const summaryRes = await SELF.fetch("https://sightline.test/api/usage-summary", {
+      headers: { "CF-Connecting-IP": "198.51.100.201" },
+    });
+    const summary = (await summaryRes.json()) as {
+      demoWindow: { ipUsedCr: number; totalUsedCr: number; activeSessions: number };
+    };
+    expect(summary.demoWindow.activeSessions).toBe(0);
+    expect(summary.demoWindow.ipUsedCr).toBeGreaterThan(0);
+    expect(summary.demoWindow.totalUsedCr).toBeLessThan(1);
+  });
+
+  it("POST /api/files rejects Content-Length > 26_214_400 before formData() and rejects null-duration demo clips cleanly (P1-7)", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+    // 1. Oversized Content-Length rejected before parsing body or hitting upstream
+    const tooLargeRes = await SELF.fetch("https://sightline.test/api/files", {
+      method: "POST",
+      headers: {
+        "CF-Connecting-IP": "198.51.100.210",
+        "Content-Type": "multipart/form-data; boundary=----test",
+        "Content-Length": "26214401",
+      },
+      body: "small-fake-body",
+    });
+    expect(tooLargeRes.status).toBe(413);
+    const tooLargeErr = (await tooLargeRes.json()) as { error: { code: string } };
+    expect(tooLargeErr.error.code).toBe("payload_too_large");
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // 2. Demo upload with null durationSec rejected with 413 AND upstream file deleted
+    let deletedNullFile: string | null = null;
+    fetchSpy.mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/files") && init?.method === "POST") {
+        return jsonResponse({ id: "file_null_dur", status: "ready", duration_sec: null, mime_type: "video/webm" }, 201);
+      }
+      if (url.endsWith("/files/file_null_dur") && init?.method === "DELETE") {
+        deletedNullFile = "file_null_dur";
+        return new Response(null, { status: 204 });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const nullDurForm = new FormData();
+    nullDurForm.append("file", new File(["webm-bytes"], "clip.webm", { type: "video/webm" }));
+    const nullDurRes = await SELF.fetch("https://sightline.test/api/files", {
+      method: "POST",
+      headers: { "CF-Connecting-IP": "198.51.100.210" },
+      body: nullDurForm,
+    });
+    expect(nullDurRes.status).toBe(413);
+    const nullDurErr = (await nullDurRes.json()) as { error: { code: string } };
+    expect(nullDurErr.error.code).toBe("demo_duration_exceeded");
+    expect(deletedNullFile).toBe("file_null_dur");
+  });
+
+  it("sanitizes translationId in /vtt Content-Disposition, sets private no-store on BYOK /catalog, and enforces RPM on translation/catalog routes (P1-7)", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/sign/translations/")) {
+        return jsonResponse({
+          id: "slrtx_safe",
+          status: "completed",
+          text: "Hello",
+          segments: [{ id: "seg_1", start: 0, end: 1, text: "Hello" }],
+        });
+      }
+      if (url.endsWith("/models") || url.endsWith("/avatars") || url.endsWith("/languages")) {
+        return jsonResponse({ data: [] });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    // 1. Header injection characters in translationId must be sanitized in Content-Disposition
+    const injectedId = encodeURIComponent('slrtx_1"; filename="evil.html');
+    const vttRes = await SELF.fetch(`https://sightline.test/api/translations/${injectedId}/vtt`, {
+      headers: { "CF-Connecting-IP": "198.51.100.220" },
+    });
+    expect(vttRes.status).toBe(200);
+    const cd = vttRes.headers.get("Content-Disposition") ?? "";
+    expect(cd).toMatch(/^attachment; filename="[A-Za-z0-9_-]+\.vtt"$/);
+    expect(cd).not.toContain("evil.html");
+
+    // 2. BYOK /api/catalog returns Cache-Control: private, no-store
+    const byokCat = await SELF.fetch("https://sightline.test/api/catalog", {
+      headers: {
+        "CF-Connecting-IP": "198.51.100.221",
+        "X-User-Sign-Speak-Key": "s8k_sk_byok_catalog_1234",
+      },
+    });
+    expect(byokCat.status).toBe(200);
+    expect(byokCat.headers.get("Cache-Control")).toBe("private, no-store");
+
+    // 3. Exhaust RPM for IP deterministically (avoiding wall-clock minute rollover flakiness)
+    const remainderMs = Date.now() % 60_000;
+    if (remainderMs > 57_000) {
+      await new Promise((resolve) => setTimeout(resolve, 60_050 - remainderMs));
+    }
+    const guard = env.BUDGET_GUARD.get(env.BUDGET_GUARD.idFromName("global"));
+    const salt = env.IP_HASH_SALT ?? "sightline-default-salt";
+    const digest = await crypto.subtle.digest(
+      "SHA-256",
+      new TextEncoder().encode(`198.51.100.222:${salt}`),
+    );
+    const ipHash = Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+    await runInDurableObject(guard, async (_inst: BudgetGuardDO, state) => {
+      const nowMs = Date.now();
+      const dayUtc = new Date(nowMs).toISOString().slice(0, 10);
+      const windowMin = Math.floor(nowMs / 60_000);
+      state.storage.sql.exec(
+        `INSERT INTO ip_daily_spend (day_utc, ip_hash, credits_est, rpm_count, rpm_window_min)
+         VALUES (?, ?, 0, 60, ?)
+         ON CONFLICT(day_utc, ip_hash) DO UPDATE SET
+           rpm_count = excluded.rpm_count,
+           rpm_window_min = excluded.rpm_window_min`,
+        dayUtc,
+        ipHash,
+        windowMin,
+      );
+    });
+
+    const rGet = await SELF.fetch("https://sightline.test/api/translations/slrtx_1", {
+      headers: { "CF-Connecting-IP": "198.51.100.222" },
+    });
+    expect(rGet.status).toBe(429);
+
+    const rVtt = await SELF.fetch("https://sightline.test/api/translations/slrtx_1/vtt", {
+      headers: { "CF-Connecting-IP": "198.51.100.222" },
+    });
+    expect(rVtt.status).toBe(429);
+
+    const rCancel = await SELF.fetch("https://sightline.test/api/translations/slrtx_1/cancel", {
+      method: "POST",
+      headers: { "CF-Connecting-IP": "198.51.100.222" },
+    });
+    expect(rCancel.status).toBe(429);
+
+    const rCat = await SELF.fetch("https://sightline.test/api/catalog", {
+      headers: { "CF-Connecting-IP": "198.51.100.222" },
+    });
+    expect(rCat.status).toBe(429);
+  });
+
+  it("supports same-origin requests alongside restricted ALLOWED_ORIGINS, rejects untrusted origins, and delegates non-API paths to ASSETS (P2-5)", async () => {
+    const workerModule = await import("../src/index.js");
+    const assetsFetch = vi.fn(async () => new Response("<!doctype html><html>SPA</html>", {
+      status: 200,
+      headers: { "Content-Type": "text/html; charset=utf-8" },
+    }));
+    const restrictedEnv = {
+      ...env,
+      ALLOWED_ORIGINS: "https://sightline.pages.dev,https://preview.sightline.dev",
+      ASSETS: { fetch: assetsFetch },
+    };
+
+    // Same-origin request allowed even when not explicitly listed in ALLOWED_ORIGINS
+    const sameOriginRes = await workerModule.default.fetch(
+      new Request("https://sightline-api.workers.dev/api/health", {
+        method: "GET",
+        headers: { Origin: "https://sightline-api.workers.dev" },
+      }),
+      restrictedEnv,
+    );
+    expect(sameOriginRes.status).toBe(200);
+    expect(sameOriginRes.headers.get("Access-Control-Allow-Origin")).toBe(
+      "https://sightline-api.workers.dev",
+    );
+
+    // Explicitly allowlisted cross-origin request allowed
+    const allowedCrossRes = await workerModule.default.fetch(
+      new Request("https://sightline-api.workers.dev/api/health", {
+        method: "GET",
+        headers: { Origin: "https://sightline.pages.dev" },
+      }),
+      restrictedEnv,
+    );
+    expect(allowedCrossRes.headers.get("Access-Control-Allow-Origin")).toBe(
+      "https://sightline.pages.dev",
+    );
+
+    // Untrusted cross-origin request MUST NOT receive an allow-origin header matching evil origin
+    const untrustedRes = await workerModule.default.fetch(
+      new Request("https://sightline-api.workers.dev/api/health", {
+        method: "GET",
+        headers: { Origin: "https://evil.example" },
+      }),
+      restrictedEnv,
+    );
+    expect(untrustedRes.headers.get("Access-Control-Allow-Origin")).toBeNull();
+
+    // Non-API SPA request delegates directly to Workers Static Assets binding
+    const spaRes = await workerModule.default.fetch(
+      new Request("https://sightline-api.workers.dev/exhibits/noaa", { method: "GET" }),
+      restrictedEnv,
+    );
+    expect(spaRes.status).toBe(200);
+    expect(assetsFetch).toHaveBeenCalledTimes(1);
+    expect(await spaRes.text()).toContain("SPA");
   });
 });

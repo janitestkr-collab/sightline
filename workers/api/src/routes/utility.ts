@@ -204,62 +204,87 @@ export async function handleUsageSummary(
 
   const signSpeakKeyConfigured = Boolean(env.SIGN_SPEAK_API_KEY?.trim());
 
-  if (summary.usageCache?.fresh) {
+  // Inspect BYOK header BEFORE consulting shared SQLite usage_cache (zero BYOK cache bleed)
+  const rawByok = request.headers.get(BYOK_HEADER_NAME)?.trim();
+  const byokSecretKey =
+    rawByok && BYOK_KEY_REGEX.test(rawByok) && rawByok.startsWith("s8k_sk_")
+      ? rawByok
+      : null;
+  const serverSecretKey = env.SIGN_SPEAK_API_KEY?.trim().startsWith("s8k_sk_")
+    ? env.SIGN_SPEAK_API_KEY.trim()
+    : null;
+  const isByokSecret = byokSecretKey !== null;
+  const secretKeyForUsage = byokSecretKey ?? serverSecretKey;
+  const responseHeaders: Record<string, string> = isByokSecret
+    ? { "Cache-Control": "private, no-store" }
+    : {};
+
+  if (!isByokSecret && summary.usageCache?.fresh) {
     try {
       const cached = JSON.parse(summary.usageCache.payloadJson) as CachedUpstreamUsage;
-      return Response.json({
-        demoWindow,
-        accountRolling30d: {
-          inputSecondsUsed: cached.inputSecondsUsed,
-          inputSecondsCap: cached.inputSecondsCap,
-          creditsUsed: cached.creditsUsed,
-          creditsBudget: cached.creditsBudget,
-          source: "upstream",
+      return Response.json(
+        {
+          demoWindow,
+          accountRolling30d: {
+            inputSecondsUsed: cached.inputSecondsUsed,
+            inputSecondsCap: cached.inputSecondsCap,
+            creditsUsed: cached.creditsUsed,
+            creditsBudget: cached.creditsBudget,
+            source: "upstream",
+          },
+          signSpeakKeyConfigured,
         },
-        signSpeakKeyConfigured,
-      });
+        { headers: responseHeaders },
+      );
     } catch {
       // Re-fetch if cache JSON was malformed
     }
   }
 
-  // Strictly choose an s8k_sk_ key; never forward an s8k_pk_ BYOK key to /v1/usage
-  const rawByok = request.headers.get(BYOK_HEADER_NAME)?.trim();
-  let secretKeyForUsage: string | null = null;
-  if (rawByok && BYOK_KEY_REGEX.test(rawByok) && rawByok.startsWith("s8k_sk_")) {
-    secretKeyForUsage = rawByok;
-  } else if (env.SIGN_SPEAK_API_KEY?.trim().startsWith("s8k_sk_")) {
-    secretKeyForUsage = env.SIGN_SPEAK_API_KEY.trim();
-  }
-
   if (secretKeyForUsage) {
     try {
       const apiBase = getApiBase(env);
-      const res = await fetch(`${apiBase}/usage?bucket=day&group_by=modality`, {
-        method: "GET",
-        headers: {
-          Authorization: `Bearer ${secretKeyForUsage}`,
+      const startTimeSec = Math.floor(Date.now() / 1000) - 30 * 86_400;
+      const res = await fetch(
+        `${apiBase}/usage?start_time=${startTimeSec}&bucket=day&group_by=modality`,
+        {
+          method: "GET",
+          headers: {
+            Authorization: `Bearer ${secretKeyForUsage}`,
+          },
         },
-      });
+      );
 
       if (res.ok) {
         const payload = (await res.json()) as {
-          quota?: { input_seconds_used?: number; input_seconds_limit?: number };
+          quota?: {
+            input_seconds?: {
+              used_seconds?: number;
+              limit_seconds?: number;
+            };
+            input_seconds_used?: number;
+            input_seconds_limit?: number;
+          };
           data?: Array<{ credits?: number; input_seconds?: number }>;
         };
 
         const rows = Array.isArray(payload.data) ? payload.data : [];
         const creditsUsed =
           Math.round(rows.reduce((sum, r) => sum + Number(r.credits ?? 0), 0) * 1000) / 1000;
-        const summedSeconds = rows.reduce((sum, r) => sum + Number(r.input_seconds ?? 0), 0);
+        const summedSeconds =
+          Math.round(rows.reduce((sum, r) => sum + Number(r.input_seconds ?? 0), 0) * 1000) / 1000;
         const inputSecondsUsed =
-          typeof payload.quota?.input_seconds_used === "number"
-            ? payload.quota.input_seconds_used
-            : summedSeconds;
+          typeof payload.quota?.input_seconds?.used_seconds === "number"
+            ? payload.quota.input_seconds.used_seconds
+            : typeof payload.quota?.input_seconds_used === "number"
+              ? payload.quota.input_seconds_used
+              : summedSeconds;
         const inputSecondsCap =
-          typeof payload.quota?.input_seconds_limit === "number"
-            ? payload.quota.input_seconds_limit
-            : ACCOUNT_LIMITS.ROLLING_30D_INPUT_SECONDS_CAP;
+          typeof payload.quota?.input_seconds?.limit_seconds === "number"
+            ? payload.quota.input_seconds.limit_seconds
+            : typeof payload.quota?.input_seconds_limit === "number"
+              ? payload.quota.input_seconds_limit
+              : ACCOUNT_LIMITS.ROLLING_30D_INPUT_SECONDS_CAP;
 
         const normalized: CachedUpstreamUsage = {
           inputSecondsUsed,
@@ -268,20 +293,22 @@ export async function handleUsageSummary(
           creditsBudget: ACCOUNT_LIMITS.HACKATHON_GRANT_CREDITS,
         };
 
-        // Cache server-key usage in SQLite (skip caching personal BYOK key usage into shared cache)
-        const isServerKey = secretKeyForUsage === env.SIGN_SPEAK_API_KEY?.trim();
-        if (isServerKey) {
+        // Cache server-key usage in SQLite (never cache personal BYOK usage into shared cache)
+        if (!isByokSecret && secretKeyForUsage === serverSecretKey) {
           await guard.setUsageCache(JSON.stringify(normalized));
         }
 
-        return Response.json({
-          demoWindow,
-          accountRolling30d: {
-            ...normalized,
-            source: "upstream",
+        return Response.json(
+          {
+            demoWindow,
+            accountRolling30d: {
+              ...normalized,
+              source: "upstream",
+            },
+            signSpeakKeyConfigured,
           },
-          signSpeakKeyConfigured,
-        });
+          { headers: responseHeaders },
+        );
       }
     } catch (err) {
       console.error(
@@ -293,15 +320,18 @@ export async function handleUsageSummary(
     }
   }
 
-  return Response.json({
-    demoWindow,
-    accountRolling30d: {
-      inputSecondsUsed: summary.demoWindow.totalInputSecEst,
-      inputSecondsCap: ACCOUNT_LIMITS.ROLLING_30D_INPUT_SECONDS_CAP,
-      creditsUsed: summary.demoWindow.totalUsedCr,
-      creditsBudget: ACCOUNT_LIMITS.HACKATHON_GRANT_CREDITS,
-      source: "estimated",
+  return Response.json(
+    {
+      demoWindow,
+      accountRolling30d: {
+        inputSecondsUsed: summary.demoWindow.totalInputSecEst,
+        inputSecondsCap: ACCOUNT_LIMITS.ROLLING_30D_INPUT_SECONDS_CAP,
+        creditsUsed: summary.demoWindow.totalUsedCr,
+        creditsBudget: ACCOUNT_LIMITS.HACKATHON_GRANT_CREDITS,
+        source: "estimated",
+      },
+      signSpeakKeyConfigured,
     },
-    signSpeakKeyConfigured,
-  });
+    { headers: responseHeaders },
+  );
 }
