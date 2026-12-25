@@ -1297,7 +1297,17 @@ async function runSuite(opts) {
 
       const qrInfo = await cdp.eval(`(() => {
         const dlg = document.querySelector('[data-testid="qr-join-dialog"]');
-        const svg = dlg?.querySelector('svg');
+        const svgs = Array.from(dlg?.querySelectorAll('svg') ?? []);
+        let svg = null;
+        let maxArea = -1;
+        for (const candidate of svgs) {
+          const rect = candidate.getBoundingClientRect();
+          const area = rect.width * rect.height;
+          if (area > maxArea) {
+            maxArea = area;
+            svg = candidate;
+          }
+        }
         const r = svg ? svg.getBoundingClientRect() : null;
         const shapes = svg ? svg.querySelectorAll('rect, path').length : 0;
         return {
