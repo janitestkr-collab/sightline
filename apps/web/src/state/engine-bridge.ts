@@ -18,13 +18,18 @@ import {
   type PdfJsModuleLike,
 } from '../engine/artifact-loader';
 import {
-  generateStandaloneHtmlBundle,
   generateWebVtt,
   triggerBrowserDownload,
 } from '../engine/bundle-exporter';
 import { createSightlineLiveAdapter } from '../engine/live-adapter';
 import { solveSafeQuadrant as solveEngineSafeQuadrant } from '../engine/safe-quadrant';
 import { BUILTIN_EXHIBITS, OFFLINE_TRANSLATIONS } from '../exhibits';
+import {
+  getV2Engines,
+  type AutoPinPdfDocumentLike,
+  type AutoPinPdfTextItemLike,
+  type BundlePinThread,
+} from './v2-engine-registry';
 import type {
   AvatarAnchor,
   ExhibitAsset,
@@ -347,7 +352,19 @@ export function buildStandaloneHtmlBundle(params: StandaloneHtmlBundleParams): s
         ? exhibit.plateImage
         : inlineExhibitImageCache.get(exhibit.plateImage);
 
-  return generateStandaloneHtmlBundle({
+  const threads: BundlePinThread[] = (exhibit.threads ?? []).map((t) => ({
+    threadId: t.threadId,
+    pinId: t.pinId,
+    authorRole: t.authorRole,
+    authorLabel: t.authorLabel,
+    language: t.language,
+    bodyText: t.bodyText,
+    sourceModality: t.sourceModality,
+    slgSigned: t.slgSigned,
+    createdAtIso: new Date(t.createdAtMs).toISOString(),
+  }));
+
+  return getV2Engines().generateInteractiveHtmlBundle({
     exhibitTitle: exhibit.title,
     exhibitSlug: exhibit.id,
     exhibitAlt: exhibit.plateAlt,
@@ -357,6 +374,7 @@ export function buildStandaloneHtmlBundle(params: StandaloneHtmlBundleParams): s
     diagramDataUrl: resolvedPlateDataUrl,
     glossaryTerms: exhibit.glossary,
     translations,
+    threads,
     pins: exhibit.pins.map((pin) => {
       const latest = pin.annotations[0];
       return {
@@ -428,11 +446,19 @@ export function triggerFileDownload(blob: Blob, filename: string): void {
   triggerBrowserDownload(blob, filename, blob.type || 'application/octet-stream');
 }
 
+export interface ExtendedPdfJsModuleLike extends PdfJsModuleLike {
+  getDocument(params: { readonly data: Uint8Array; readonly isEvalSupported?: boolean }): {
+    readonly promise: Promise<AutoPinPdfDocumentLike>;
+  };
+}
+
 /**
  * Client-Side Artifact Loader (PNG / JPG / WEBP / SVG allowlist sanitizer / PDF lazy pdfjs-dist rasterizer)
  * delegated directly to W3-B apps/web/src/engine/artifact-loader.ts.
+ * Preserves full PDF.js text geometry (transform, width, height, hasEOL) and convertToViewportPoint
+ * for zero-cost v2 Auto-Pin spatial extraction across both pre-merge and post-merge engine builds.
  */
-async function loadLazyPdfJsAdapter(): Promise<PdfJsModuleLike> {
+export async function loadLazyPdfJsAdapter(): Promise<ExtendedPdfJsModuleLike> {
   const [pdfjs, workerUrlMod] = await Promise.all([
     import('pdfjs-dist'),
     import('pdfjs-dist/build/pdf.worker.min.mjs?url'),
@@ -440,7 +466,7 @@ async function loadLazyPdfJsAdapter(): Promise<PdfJsModuleLike> {
   if (typeof workerUrlMod.default === 'string' && workerUrlMod.default.length > 0) {
     pdfjs.GlobalWorkerOptions.workerSrc = workerUrlMod.default;
   }
-  return {
+  const adapter: ExtendedPdfJsModuleLike = {
     getDocument: ({ data, isEvalSupported }) => {
       const docInit = {
         data,
@@ -450,47 +476,85 @@ async function loadLazyPdfJsAdapter(): Promise<PdfJsModuleLike> {
       return {
         promise: pdfjs
           .getDocument(docInit)
-          .promise.then((doc) => ({
-          numPages: doc.numPages,
-          getPage: async (pageNumber: number) => {
-            const page = await doc.getPage(pageNumber);
-            return {
-              getViewport: ({ scale }: { scale: number }) => page.getViewport({ scale }),
-              render: ({
-                canvasContext,
-                viewport,
-              }: {
-                canvasContext: unknown;
-                viewport: { width: number; height: number };
-              }) => {
-                const ctx = canvasContext as CanvasRenderingContext2D;
-                return {
-                  promise: page.render({
-                    canvasContext: ctx,
-                    viewport: viewport as ReturnType<typeof page.getViewport>,
-                    canvas: ctx.canvas,
-                  }).promise,
-                };
-              },
-              getTextContent: async () => {
-                const content = await page.getTextContent();
-                return {
-                  items: content.items.map((item) => ({
-                    str: 'str' in item ? String(item.str) : '',
-                  })),
-                };
-              },
-            };
-          },
-          destroy: () => doc.destroy(),
-        })),
+          .promise.then((doc): AutoPinPdfDocumentLike => ({
+            numPages: doc.numPages,
+            getPage: async (pageNumber: number) => {
+              const page = await doc.getPage(pageNumber);
+              return {
+                getViewport: ({ scale }: { scale: number }) => {
+                  const vp = page.getViewport({ scale });
+                  return {
+                    width: vp.width,
+                    height: vp.height,
+                    convertToViewportPoint: (x: number, y: number): readonly [number, number] => {
+                      const pt = vp.convertToViewportPoint(x, y);
+                      return [pt[0] ?? x, pt[1] ?? vp.height - y];
+                    },
+                  };
+                },
+                render: ({
+                  canvasContext,
+                  viewport,
+                }: {
+                  canvasContext: unknown;
+                  viewport: { width: number; height: number };
+                }) => {
+                  const ctx = canvasContext as CanvasRenderingContext2D;
+                  const baseVp = page.getViewport({ scale: 1 });
+                  const ratio =
+                    baseVp.width > 0 ? viewport.width / baseVp.width : 1;
+                  const realVp = page.getViewport({ scale: ratio });
+                  return {
+                    promise: page.render({
+                      canvasContext: ctx,
+                      viewport: realVp,
+                      canvas: ctx.canvas,
+                    }).promise,
+                  };
+                },
+                getTextContent: async () => {
+                  const content = await page.getTextContent();
+                  const mappedItems: AutoPinPdfTextItemLike[] = content.items.map((rawItem) => {
+                    const item = rawItem as {
+                      str?: unknown;
+                      transform?: readonly number[];
+                      width?: number;
+                      height?: number;
+                      hasEOL?: boolean;
+                    };
+                    return {
+                      str: typeof item.str === 'string' ? item.str : '',
+                      transform: Array.isArray(item.transform) ? item.transform : undefined,
+                      width: typeof item.width === 'number' ? item.width : undefined,
+                      height: typeof item.height === 'number' ? item.height : undefined,
+                      hasEOL: typeof item.hasEOL === 'boolean' ? item.hasEOL : undefined,
+                    };
+                  });
+                  return { items: mappedItems };
+                },
+              };
+            },
+            destroy: () => doc.destroy(),
+          })),
       };
     },
   };
+  return adapter;
+}
+
+export async function openPdfDocumentForAutoPin(
+  buffer: ArrayBuffer,
+  pdfJs?: ExtendedPdfJsModuleLike,
+): Promise<AutoPinPdfDocumentLike> {
+  const workingCopy = buffer.slice(0);
+  const loader = pdfJs ?? (await loadLazyPdfJsAdapter());
+  return loader.getDocument({ data: new Uint8Array(workingCopy), isEvalSupported: false }).promise;
 }
 
 export interface LoadedCustomArtifactResult {
+  kind: 'pdf' | 'svg' | 'png' | 'jpg' | 'webp';
   dataUrl: string;
+  sanitizedSvg?: string;
   aspectWidth: number;
   aspectHeight: number;
   extractedText: string;
@@ -530,7 +594,9 @@ export async function loadCustomPdfPage(
   const shortLabel = cleanTitle.length > 18 ? `${cleanTitle.slice(0, 17)}…` : cleanTitle;
 
   return {
+    kind: 'pdf',
     dataUrl: loaded.dataUrl,
+    sanitizedSvg: loaded.sanitizedSvg,
     aspectWidth: loaded.width || 1600,
     aspectHeight: loaded.height || 900,
     extractedText: loaded.extractedText || cleanTitle,
@@ -558,7 +624,9 @@ export async function loadCustomArtifactFile(
   const shortLabel = cleanTitle.length > 18 ? `${cleanTitle.slice(0, 17)}…` : cleanTitle;
 
   return {
+    kind: loaded.kind,
     dataUrl: loaded.dataUrl,
+    sanitizedSvg: loaded.sanitizedSvg,
     aspectWidth: loaded.width || 1600,
     aspectHeight: loaded.height || 900,
     extractedText: loaded.extractedText || cleanTitle,

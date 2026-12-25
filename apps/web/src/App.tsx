@@ -6,6 +6,7 @@ import { GuardrailBanner, ScopeFooter } from './components/GuardrailBanner';
 import { PinEditorDrawer } from './components/PinEditorDrawer';
 import { SpatialStage } from './components/SpatialStage';
 import { SubNavBar } from './components/SubNavBar';
+import { TourChapterRail } from './components/TourChapterRail';
 import { useWorkspaceStore } from './state/workspace-store';
 
 export function App() {
@@ -17,6 +18,11 @@ export function App() {
     store.engineState.phase === 'minting' ||
     store.engineState.phase === 'waiting' ||
     store.engineState.phase === 'admitted';
+
+  const activeGlossaryTerms = [
+    ...store.activePin.glossaryTerms,
+    ...store.activeExhibit.glossary,
+  ];
 
   return (
     <div className="app-shell">
@@ -46,6 +52,7 @@ export function App() {
         guardrailBlocked={store.guardrail.blocked}
         onSelectExhibit={store.selectExhibit}
         onUploadFile={(file) => void store.importCustomArtifact(file)}
+        onImportDeckJson={(file) => void store.importDeckJsonFile(file)}
         onCycleCaptionScale={store.cycleCaptionScale}
         onToggleContrast={store.toggleContrastMode}
         onChangeLanguage={store.setTargetLanguage}
@@ -65,6 +72,7 @@ export function App() {
         <SpatialStage
           exhibit={store.activeExhibit}
           activePin={store.activePin}
+          visiblePins={store.visiblePins}
           segments={store.activeSegments}
           stageMode={store.stageMode}
           videoSource={store.videoSource}
@@ -74,6 +82,8 @@ export function App() {
           avatarScale={store.avatarScale}
           slgBacking={store.slgBacking}
           contrastMode={store.contrastMode}
+          compareLegacyPip={store.compareLegacyPip}
+          avatarPlacementMode={store.avatarPlacementMode}
           dragAnchorEnabled={store.dragAnchorEnabled}
           addPinMode={store.addPinMode}
           manualSigningActive={store.manualSigningActive}
@@ -84,6 +94,8 @@ export function App() {
           onCancelAddPin={() => store.setAddPinMode(false)}
           onSetManualAnchor={store.setPinManualAnchor}
           onToggleDragAnchor={() => store.setDragAnchorEnabled((v) => !v)}
+          onToggleCompareLegacyPip={store.toggleCompareLegacyPip}
+          onSetAvatarPlacementMode={store.setAvatarPlacementMode}
           onCycleAvatarScale={store.cycleAvatarScale}
           onCycleAvatarSubject={store.cycleAvatarSubject}
           onToggleSlgBacking={store.toggleSlgBacking}
@@ -109,6 +121,21 @@ export function App() {
           onExitBidirectional={() => store.setStageMode('explore')}
         />
 
+        {/* Ultra-slim 44px Guided Spatial ASL Tour Rail tucked beneath Stage in Explore mode */}
+        {store.stageMode !== 'bidirectional' ? (
+          <TourChapterRail
+            exhibit={store.activeExhibit}
+            activePin={store.activePin}
+            tourSnapshot={store.tourSnapshot}
+            guardrailBlocked={store.guardrail.blocked}
+            onToggleTour={store.toggleTour}
+            onPrevStep={store.prevTourStep}
+            onNextStep={store.nextTourStep}
+            onJumpToStep={store.jumpToTourStep}
+            onHoverFocusPause={store.setTourHoverFocusPaused}
+          />
+        ) : null}
+
         {/* PRUNE-1: Omit duplicate CaptionKaraokeRail in bidirectional mode */}
         {store.stageMode !== 'bidirectional' ? (
           <CaptionKaraokeRail
@@ -118,6 +145,10 @@ export function App() {
             targetLanguage={store.targetLanguage}
             engineState={store.engineState}
             apiAvailable={store.usageSummary.available && store.usageSummary.signSpeakKeyConfigured}
+            glossaryTerms={activeGlossaryTerms}
+            activeGlossaryTerm={store.activeGlossaryTerm}
+            guardrailBlocked={store.guardrail.blocked}
+            onSignGlossaryTerm={(term) => void store.signGlossaryTerm(term)}
             onSubmitFeedback={store.submitSegmentFeedback}
             onOpenByok={() => store.setByokOpen(true)}
           />
@@ -134,6 +165,8 @@ export function App() {
           micActive={store.micActive}
           byokKey={store.byokKey}
           guardrailBlocked={store.guardrail.blocked}
+          publishingCloud={store.publishingCloud}
+          lastShareUrl={store.lastShareUrl}
           onAskInAsl={() => {
             if (store.stageMode === 'bidirectional') {
               store.setStageMode('explore');
@@ -144,7 +177,9 @@ export function App() {
           onToggleReplyTray={() => store.setReplyTrayOpen((v) => !v)}
           onToggleMic={() => void store.toggleHearingMic()}
           onChangeReplyDraft={store.setHearingReplyDraft}
-          onSubmitHearingReply={(text) => void store.submitHearingReply(text)}
+          onSubmitHearingReply={(text, opts) => void store.submitHearingReply(text, opts)}
+          onShareCloudLink={store.publishActiveDeckToCloud}
+          onExportDeckJson={store.exportActiveDeckJson}
           onAnnounce={store.announcePolite}
         />
       </main>
@@ -155,7 +190,11 @@ export function App() {
         open={store.pinDrawerOpen}
         exhibit={store.activeExhibit}
         activePin={store.activePin}
+        activePinThreads={store.activePinThreads}
         activeGlossaryHint={store.activeGlossaryHint}
+        guardrailBlocked={store.guardrail.blocked}
+        publishingCloud={store.publishingCloud}
+        lastShareUrl={store.lastShareUrl}
         canUndo={store.canUndo}
         canRedo={store.canRedo}
         onClose={() => store.setPinDrawerOpen(false)}
@@ -166,6 +205,13 @@ export function App() {
         onResetAnchor={() => store.setPinManualAnchor(null, true)}
         onAddGlossaryTerm={store.addGlossaryTerm}
         onRemoveGlossaryTerm={store.removeGlossaryTerm}
+        onSignGlossaryTerm={(term) => void store.signGlossaryTerm(term)}
+        onAddThreadMessage={store.addPinThreadMessage}
+        onSignThreadMessage={(msg) => void store.signThreadMessage(msg)}
+        onShareCloudLink={store.publishActiveDeckToCloud}
+        onExportDeckJson={store.exportActiveDeckJson}
+        onImportDeckJson={(file) => void store.importDeckJsonFile(file)}
+        onReextractAutoPins={() => void store.reextractAutoPins()}
         onUndo={store.undo}
         onRedo={store.redo}
         onResetExhibit={store.resetActiveExhibit}

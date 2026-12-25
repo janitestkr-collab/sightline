@@ -66,9 +66,78 @@ export interface PinAnnotation {
   segments: TranscriptSegment[];
 }
 
-export interface AvatarAnchor {
+export type AvatarAnchor = {
   x: number;
   y: number;
+};
+
+export type PinOrigin = 'builtin' | 'manual' | 'auto_pdf' | 'auto_svg' | 'auto_raster';
+
+export type AvatarPlacementMode = 'spatial' | 'legacy_pip';
+
+export type ThreadAuthorRole = 'deaf_signer' | 'hearing_partner' | 'curator';
+
+export type ThreadSourceModality =
+  | 'slr_live'
+  | 'slr_gaze'
+  | 'asr_voice'
+  | 'typed_reply'
+  | 'curated';
+
+export interface PinThreadMessage {
+  threadId: string;
+  deckId?: string;
+  pinId: string;
+  authorRole: ThreadAuthorRole;
+  authorLabel: string;
+  language: string;
+  bodyText: string;
+  aslGlossHint?: string | null;
+  sourceModality: ThreadSourceModality;
+  slgSigned: boolean;
+  createdAtMs: number;
+}
+
+export type TourStatus = 'idle' | 'playing' | 'paused' | 'completed';
+
+export type TourPauseReason = 'user' | 'hover_focus' | 'guardrail' | null;
+
+export interface TourStep {
+  readonly pinId: string;
+  readonly pinIndex: number;
+  readonly title: string;
+  readonly signingScript: string;
+  readonly pageNumber: number;
+}
+
+export interface TourSnapshot {
+  readonly status: TourStatus;
+  readonly pauseReason: TourPauseReason;
+  readonly currentIndex: number;
+  readonly totalSteps: number;
+  readonly currentStep: TourStep | null;
+  readonly stepProgress: number;
+  readonly overallProgress: number;
+  readonly awaitingSlgDone: boolean;
+}
+
+export interface AttentionDomRect {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface AttentionComparatorMetrics {
+  readonly spatialDistancePx: number;
+  readonly legacyPipDistancePx: number;
+  readonly savedPixelsPx: number;
+  readonly reductionPercent: number;
+  readonly spatialVisualAngleDeg: number;
+  readonly legacyVisualAngleDeg: number;
+  readonly legacyPipRectPx: AttentionDomRect;
+  readonly spatialTargetPx: { readonly x: number; readonly y: number };
+  readonly legacyTargetPx: { readonly x: number; readonly y: number };
 }
 
 export interface SpatialPin {
@@ -77,6 +146,9 @@ export interface SpatialPin {
   x: number;
   y: number;
   radius: number;
+  pageNumber?: number;
+  origin?: PinOrigin;
+  confidence?: number;
   title: string;
   summary: string;
   signingScript: string;
@@ -108,6 +180,8 @@ export interface ExhibitAsset {
   currentPage?: number;
   sampleVideo?: string;
   sampleLabel?: string;
+  cloudDeckId?: string;
+  threads?: PinThreadMessage[];
   attribution: ExhibitAttribution;
   glossary: string[];
   pins: SpatialPin[];
@@ -233,6 +307,9 @@ export interface SightlineEngineAdapter {
   stopRealtimeSession: () => Promise<void>;
   renderAvatarScript: (text: string) => Promise<void>;
   cancelAvatarSigning: () => Promise<void>;
+  subscribeSlgRenderDone?: (
+    listener: (ev: { itemId: string; status: 'completed' | 'canceled' }) => void,
+  ) => () => void;
   startManualSigning?: () => Promise<void> | void;
   stopManualSigning?: () => Promise<void> | void;
   replaceVideoTrack?: (

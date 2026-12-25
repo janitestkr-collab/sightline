@@ -211,7 +211,7 @@ describe('Sightline integrated bridge (@sightline/shared + W3-B engine + UI stat
   });
 
   it('uses authentic fluent IRIS 5 sampleDraftText (including NOAA live quote) and feedbackEligible: false on static sampleSegments', () => {
-    expect(BUILTIN_EXHIBITS).toHaveLength(3);
+    expect(BUILTIN_EXHIBITS).toHaveLength(5);
     for (const exhibit of BUILTIN_EXHIBITS) {
       expect(exhibit.sampleDraftText).toBeDefined();
       // Must never use caveman ALL-CAPS gloss strings

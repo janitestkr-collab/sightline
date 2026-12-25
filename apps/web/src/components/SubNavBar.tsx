@@ -1,5 +1,4 @@
-import type { CSSProperties } from 'react';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type {
   CaptionScale,
   ContrastMode,
@@ -9,7 +8,15 @@ import type {
   StageMode,
   TargetLanguage,
 } from '../state/types';
-import { MenuIcon, SettingsGearIcon, SightlineMarkIcon, UploadIcon } from './Icons';
+import { ExhibitLibraryPopover } from './ExhibitLibraryPopover';
+import {
+  ChevronDownIcon,
+  LibraryIcon,
+  MenuIcon,
+  SettingsGearIcon,
+  SightlineMarkIcon,
+  UploadIcon,
+} from './Icons';
 
 export interface SubNavBarProps {
   exhibits: ExhibitAsset[];
@@ -25,6 +32,7 @@ export interface SubNavBarProps {
   guardrailBlocked: boolean;
   onSelectExhibit: (id: string) => void;
   onUploadFile: (file: File) => void;
+  onImportDeckJson?: (file: File) => void;
   onCycleCaptionScale: () => void;
   onToggleContrast: () => void;
   onChangeLanguage: (lang: TargetLanguage) => void;
@@ -54,6 +62,7 @@ export function SubNavBar({
   guardrailBlocked,
   onSelectExhibit,
   onUploadFile,
+  onImportDeckJson,
   onCycleCaptionScale,
   onToggleContrast,
   onChangeLanguage,
@@ -61,16 +70,16 @@ export function SubNavBar({
   onToggleLiveSession,
 }: SubNavBarProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const deckImportInputRef = useRef<HTMLInputElement | null>(null);
+  const libraryTriggerRef = useRef<HTMLButtonElement | null>(null);
   const settingsWrapRef = useRef<HTMLDivElement | null>(null);
-  const tabListRef = useRef<HTMLDivElement | null>(null);
-  const tabRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const [libraryOpen, setLibraryOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [pillMetrics, setPillMetrics] = useState<{ x: number; w: number; ready: boolean }>({
-    x: 0,
-    w: 0,
-    ready: false,
-  });
+
+  const activeExhibit = exhibits.find((e) => e.id === activeExhibitId) ?? exhibits[0]!;
+  const curatedExhibits = exhibits.filter((e) => e.sourceKind === 'builtin');
+  const customExhibits = exhibits.filter((e) => e.sourceKind === 'custom');
 
   const isLive =
     sessionPhase === 'active' ||
@@ -78,34 +87,6 @@ export function SubNavBar({
     sessionPhase === 'minting' ||
     sessionPhase === 'waiting' ||
     sessionPhase === 'admitted';
-
-  // Measure active exhibit tab inside the floating capsule for GPU sliding pill (transform-only)
-  const measureActivePill = useCallback(() => {
-    const activeBtn = tabRefs.current.get(activeExhibitId);
-    if (!activeBtn || activeBtn.offsetWidth <= 0) return;
-    setPillMetrics((prev) => {
-      const nextX = activeBtn.offsetLeft;
-      const nextW = activeBtn.offsetWidth;
-      if (prev.ready && prev.x === nextX && prev.w === nextW) return prev;
-      return { x: nextX, w: nextW, ready: true };
-    });
-  }, [activeExhibitId]);
-
-  useLayoutEffect(() => {
-    measureActivePill();
-  }, [measureActivePill, exhibits]);
-
-  useEffect(() => {
-    const listEl = tabListRef.current;
-    if (!listEl || typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(() => measureActivePill());
-    ro.observe(listEl);
-    window.addEventListener('resize', measureActivePill, { passive: true });
-    return () => {
-      ro.disconnect();
-      window.removeEventListener('resize', measureActivePill);
-    };
-  }, [measureActivePill]);
 
   // Close desktop settings popover on Escape or outside click
   useEffect(() => {
@@ -143,39 +124,11 @@ export function SubNavBar({
     e.target.value = '';
   };
 
-  const handleTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
-    if (e.key === 'Home') {
-      e.preventDefault();
-      const first = exhibits[0];
-      if (first) {
-        onSelectExhibit(first.id);
-        tabRefs.current.get(first.id)?.focus();
-      }
-      return;
-    }
-    if (e.key === 'End') {
-      e.preventDefault();
-      const last = exhibits[exhibits.length - 1];
-      if (last) {
-        onSelectExhibit(last.id);
-        tabRefs.current.get(last.id)?.focus();
-      }
-      return;
-    }
-    if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
-    e.preventDefault();
-    const delta = e.key === 'ArrowRight' ? 1 : -1;
-    const next = exhibits[(index + delta + exhibits.length) % exhibits.length];
-    if (next) {
-      onSelectExhibit(next.id);
-      tabRefs.current.get(next.id)?.focus();
-    }
+  const handleDeckJsonChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file && onImportDeckJson) onImportDeckJson(file);
+    e.target.value = '';
   };
-
-  const tabPillVars = {
-    '--tab-pill-x': `${pillMetrics.x}px`,
-    '--tab-pill-w': `${pillMetrics.w}px`,
-  } as CSSProperties;
 
   return (
     <header className="subnav">
@@ -192,36 +145,34 @@ export function SubNavBar({
 
         <nav className="subnav-center" aria-label="Exhibits">
           <div className="exhibit-switch-pill subnav-desktop-only">
-            <div
-              ref={tabListRef}
-              className="exhibit-tabs"
-              role="tablist"
-              aria-label="Museum and custom exhibits"
-              data-pill-ready={pillMetrics.ready ? 'true' : 'false'}
-              style={tabPillVars}
-            >
-              {pillMetrics.ready ? <span className="exhibit-sliding-pill" aria-hidden="true" /> : null}
-              {exhibits.map((item, idx) => {
-                const selected = item.id === activeExhibitId;
-                return (
-                  <button
-                    key={item.id}
-                    ref={(el) => {
-                      if (el) tabRefs.current.set(item.id, el);
-                      else tabRefs.current.delete(item.id);
-                    }}
-                    type="button"
-                    role="tab"
-                    className="exhibit-tab-btn"
-                    aria-selected={selected}
-                    tabIndex={selected ? 0 : -1}
-                    onClick={() => onSelectExhibit(item.id)}
-                    onKeyDown={(e) => handleTabKeyDown(e, idx)}
-                  >
-                    {item.shortLabel}
-                  </button>
-                );
-              })}
+            <div className="exhibit-library-anchor">
+              <button
+                ref={libraryTriggerRef}
+                type="button"
+                className="exhibit-library-trigger"
+                aria-expanded={libraryOpen}
+                aria-haspopup="menu"
+                aria-controls="exhibit-library-popover"
+                onClick={() => {
+                  setSettingsOpen(false);
+                  setLibraryOpen((prev) => !prev);
+                }}
+              >
+                <LibraryIcon size={15} />
+                <span>{activeExhibit.shortLabel}</span>
+                <span className="library-count-badge tabular-nums">{exhibits.length}</span>
+                <ChevronDownIcon size={14} />
+              </button>
+
+              <ExhibitLibraryPopover
+                open={libraryOpen}
+                exhibits={exhibits}
+                activeExhibitId={activeExhibitId}
+                triggerRef={libraryTriggerRef}
+                onSelectExhibit={onSelectExhibit}
+                onImportDeckClick={() => deckImportInputRef.current?.click()}
+                onClose={() => setLibraryOpen(false)}
+              />
             </div>
 
             <span className="capsule-divider" aria-hidden="true" />
@@ -242,11 +193,22 @@ export function SubNavBar({
             value={activeExhibitId}
             onChange={(e) => onSelectExhibit(e.target.value)}
           >
-            {exhibits.map((item) => (
-              <option key={item.id} value={item.id}>
-                {item.shortLabel}
-              </option>
-            ))}
+            <optgroup label="Curated Exhibits">
+              {curatedExhibits.map((item) => (
+                <option key={item.id} value={item.id}>
+                  {item.shortLabel}
+                </option>
+              ))}
+            </optgroup>
+            {customExhibits.length > 0 ? (
+              <optgroup label="My Decks">
+                {customExhibits.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.shortLabel}
+                  </option>
+                ))}
+              </optgroup>
+            ) : null}
           </select>
 
           <input
@@ -256,6 +218,14 @@ export function SubNavBar({
             className="visually-hidden"
             aria-label="Upload slide, diagram, or PDF"
             onChange={handleFileChange}
+          />
+          <input
+            ref={deckImportInputRef}
+            type="file"
+            accept=".json,.sightline.json,application/json"
+            className="visually-hidden"
+            aria-label="Import Sightline deck JSON file"
+            onChange={handleDeckJsonChange}
           />
         </nav>
 
@@ -278,7 +248,10 @@ export function SubNavBar({
               aria-haspopup="menu"
               aria-controls="desktop-settings-popover"
               aria-label="Display, language, and API key settings"
-              onClick={() => setSettingsOpen((prev) => !prev)}
+              onClick={() => {
+                setLibraryOpen(false);
+                setSettingsOpen((prev) => !prev);
+              }}
             >
               <SettingsGearIcon size={18} />
               {hasSettingsBadge ? <span className="settings-active-dot" aria-hidden="true" /> : null}
@@ -375,6 +348,18 @@ export function SubNavBar({
             <UploadIcon size={15} />
             <span>Upload Slide/PDF</span>
           </button>
+          {onImportDeckJson ? (
+            <button
+              type="button"
+              className="btn-matte-pill"
+              onClick={() => {
+                setMobileMenuOpen(false);
+                deckImportInputRef.current?.click();
+              }}
+            >
+              <span>Import Deck (.json)</span>
+            </button>
+          ) : null}
           <button
             type="button"
             className="btn-matte-pill tabular-nums"
