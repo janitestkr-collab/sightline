@@ -1,9 +1,13 @@
 import { DurableObject } from "cloudflare:workers";
 import {
   ACCOUNT_LIMITS,
+  DECK_STORAGE_POLICY,
   DEMO_BUDGET_POLICY,
   OFFICIAL_CREDIT_RATES_PER_MIN,
   SIGN_SPEAK_API_BASE,
+  type PinThreadMessage,
+  type ThreadAuthorRole,
+  type ThreadSourceModality,
 } from "@sightline/shared";
 import type { AppEnv } from "./env.js";
 
@@ -139,6 +143,81 @@ export interface RpmCheckResult {
   retryAfterSec: number;
 }
 
+export type DeckRpmKind = "deck_write" | "deck_read" | "thread_write";
+
+export interface CheckDeckRpmParams {
+  ipHash: string;
+  kind: DeckRpmKind;
+  limit: number;
+  nowMs?: number;
+}
+
+export interface SaveDeckInitialThread {
+  pinId: string;
+  authorRole: ThreadAuthorRole;
+  authorLabel: string;
+  language: string;
+  bodyText: string;
+  aslGlossHint?: string | null;
+  sourceModality: ThreadSourceModality;
+  slgSigned: boolean;
+}
+
+export interface SaveDeckParams {
+  requestedDeckId?: string;
+  slug: string;
+  title: string;
+  payloadJson: string;
+  payloadBytes: number;
+  ipHash: string;
+  initialThreads?: SaveDeckInitialThread[];
+  nowMs?: number;
+}
+
+export interface SaveDeckResult {
+  deckId: string;
+  payloadBytes: number;
+  threadCount: number;
+  forked: boolean;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface GetDeckRecordResult {
+  deckId: string;
+  slug: string;
+  title: string;
+  payloadJson: string;
+  payloadBytes: number;
+  createdAtMs: number;
+  updatedAtMs: number;
+  threads: PinThreadMessage[];
+}
+
+export interface AppendPinThreadParams {
+  deckId: string;
+  pinId: string;
+  authorRole: ThreadAuthorRole;
+  authorLabel: string;
+  language: string;
+  bodyText: string;
+  aslGlossHint?: string | null;
+  sourceModality: ThreadSourceModality;
+  slgSigned: boolean;
+  nowMs?: number;
+}
+
+export type AppendPinThreadResult =
+  | {
+      ok: true;
+      thread: PinThreadMessage;
+      deckThreadCount: number;
+    }
+  | {
+      ok: false;
+      reason: "deck_not_found" | "pin_not_found" | "thread_limit_reached";
+    };
+
 export interface GuardUsageSummary {
   demoWindow: {
     dailyCapCr: number;
@@ -196,6 +275,41 @@ interface UsageCacheRow {
   payload_json: string;
 }
 
+interface DeckRow {
+  [key: string]: SqlStorageValue;
+  deck_id: string;
+  slug: string;
+  title: string;
+  payload_json: string;
+  payload_bytes: number;
+  creator_ip_hash: string;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+interface PinThreadRow {
+  [key: string]: SqlStorageValue;
+  thread_id: string;
+  deck_id: string;
+  pin_id: string;
+  author_role: string;
+  author_label: string;
+  language: string;
+  body_text: string;
+  asl_gloss_hint: string | null;
+  source_modality: string;
+  slg_signed: number;
+  created_at_ms: number;
+}
+
+interface DeckRateLimitRow {
+  [key: string]: SqlStorageValue;
+  ip_hash: string;
+  window_min: number;
+  write_count: number;
+  read_count: number;
+}
+
 const MS_PER_DAY = 86_400_000;
 const CLIENT_SECRET_TTL_MS = 60_000;
 const UNREGISTERED_HANGUP_FLOOR_INPUT_SEC = 30;
@@ -220,6 +334,48 @@ function daysBetweenUtc(startDay: string, endDay: string): number {
 
 function round3(value: number): number {
   return Math.round(value * 1000) / 1000;
+}
+
+function randomHex(byteCount: number): string {
+  const bytes = new Uint8Array(byteCount);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function extractPinIdsFromPayloadJson(payloadJson: string): Set<string> {
+  try {
+    const parsed = JSON.parse(payloadJson) as { pins?: Array<{ id?: unknown }> };
+    if (!Array.isArray(parsed.pins)) {
+      return new Set<string>();
+    }
+    const ids = new Set<string>();
+    for (const pin of parsed.pins) {
+      if (pin && typeof pin.id === "string" && pin.id.length > 0) {
+        ids.add(pin.id);
+      }
+    }
+    return ids;
+  } catch {
+    return new Set<string>();
+  }
+}
+
+function mapPinThreadRow(row: PinThreadRow): PinThreadMessage {
+  return {
+    threadId: row.thread_id,
+    deckId: row.deck_id,
+    pinId: row.pin_id,
+    authorRole: row.author_role as ThreadAuthorRole,
+    authorLabel: row.author_label,
+    language: row.language,
+    bodyText: row.body_text,
+    aslGlossHint: row.asl_gloss_hint ?? null,
+    sourceModality: row.source_modality as ThreadSourceModality,
+    slgSigned: Boolean(row.slg_signed),
+    createdAtMs: Number(row.created_at_ms),
+  };
 }
 
 export class BudgetGuardDO extends DurableObject<AppEnv> {
@@ -278,6 +434,49 @@ export class BudgetGuardDO extends DurableObject<AppEnv> {
           "ALTER TABLE active_leases ADD COLUMN floor_input_sec_charged REAL NOT NULL DEFAULT 0",
         );
       }
+
+      this.ctx.storage.sql.exec(`
+        PRAGMA foreign_keys = ON;
+
+        CREATE TABLE IF NOT EXISTS decks (
+          deck_id           TEXT PRIMARY KEY,
+          slug              TEXT NOT NULL,
+          title             TEXT NOT NULL,
+          payload_json      TEXT NOT NULL,
+          payload_bytes     INTEGER NOT NULL,
+          creator_ip_hash   TEXT NOT NULL,
+          created_at_ms     INTEGER NOT NULL,
+          updated_at_ms     INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_decks_updated_at
+          ON decks(updated_at_ms DESC);
+
+        CREATE TABLE IF NOT EXISTS pin_threads (
+          thread_id         TEXT PRIMARY KEY,
+          deck_id           TEXT NOT NULL,
+          pin_id            TEXT NOT NULL,
+          author_role       TEXT NOT NULL CHECK (author_role IN ('deaf_signer', 'hearing_partner', 'curator')),
+          author_label      TEXT NOT NULL,
+          language          TEXT NOT NULL DEFAULT 'en',
+          body_text         TEXT NOT NULL,
+          asl_gloss_hint    TEXT,
+          source_modality   TEXT NOT NULL CHECK (source_modality IN ('slr_live', 'slr_gaze', 'asr_voice', 'typed_reply', 'curated')),
+          slg_signed        INTEGER NOT NULL DEFAULT 0,
+          created_at_ms     INTEGER NOT NULL,
+          FOREIGN KEY (deck_id) REFERENCES decks(deck_id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_pin_threads_deck_pin
+          ON pin_threads(deck_id, pin_id, created_at_ms ASC);
+
+        CREATE TABLE IF NOT EXISTS deck_rate_limits (
+          ip_hash           TEXT PRIMARY KEY,
+          window_min        INTEGER NOT NULL,
+          write_count       INTEGER NOT NULL DEFAULT 0,
+          read_count        INTEGER NOT NULL DEFAULT 0
+        );
+      `);
     });
   }
 
@@ -1085,6 +1284,327 @@ export class BudgetGuardDO extends DurableObject<AppEnv> {
       nowMs,
       payloadJson,
     );
+  }
+
+  // -------------------------------------------------------------------------
+  // v2.0 Isolated Cloud Decks & Collaborative Pin Q&A Persistence
+  // Never reads/writes credit-ledger tables or touches setAlarm()/deleteAlarm().
+  // -------------------------------------------------------------------------
+
+  async checkDeckRpm(params: CheckDeckRpmParams): Promise<RpmCheckResult> {
+    const nowMs = params.nowMs ?? Date.now();
+    const windowMin = Math.floor(nowMs / 60_000);
+    const existing = this.ctx.storage.sql
+      .exec<DeckRateLimitRow>(
+        "SELECT ip_hash, window_min, write_count, read_count FROM deck_rate_limits WHERE ip_hash = ?",
+        params.ipHash,
+      )
+      .toArray()[0];
+
+    const sameWindow = existing !== undefined && Number(existing.window_min) === windowMin;
+    const currentWrite = sameWindow ? Number(existing.write_count) : 0;
+    const currentRead = sameWindow ? Number(existing.read_count) : 0;
+    const elapsedSec = Math.floor((nowMs % 60_000) / 1000);
+    const retryAfterSec = Math.max(1, 60 - elapsedSec);
+
+    if (params.kind === "deck_read") {
+      if (currentRead >= params.limit) {
+        return {
+          ok: false,
+          count: currentRead,
+          limit: params.limit,
+          retryAfterSec,
+        };
+      }
+      const nextRead = currentRead + 1;
+      this.ctx.storage.sql.exec(
+        `INSERT INTO deck_rate_limits (ip_hash, window_min, write_count, read_count)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(ip_hash) DO UPDATE SET
+           window_min = excluded.window_min,
+           write_count = excluded.write_count,
+           read_count = excluded.read_count`,
+        params.ipHash,
+        windowMin,
+        currentWrite,
+        nextRead,
+      );
+      return { ok: true, count: nextRead, limit: params.limit, retryAfterSec: 0 };
+    }
+
+    if (currentWrite >= params.limit) {
+      return {
+        ok: false,
+        count: currentWrite,
+        limit: params.limit,
+        retryAfterSec,
+      };
+    }
+
+    const nextWrite = currentWrite + 1;
+    this.ctx.storage.sql.exec(
+      `INSERT INTO deck_rate_limits (ip_hash, window_min, write_count, read_count)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(ip_hash) DO UPDATE SET
+         window_min = excluded.window_min,
+         write_count = excluded.write_count,
+         read_count = excluded.read_count`,
+      params.ipHash,
+      windowMin,
+      nextWrite,
+      currentRead,
+    );
+    return { ok: true, count: nextWrite, limit: params.limit, retryAfterSec: 0 };
+  }
+
+  async saveDeck(params: SaveDeckParams): Promise<SaveDeckResult> {
+    const nowMs = params.nowMs ?? Date.now();
+    const validPinIds = extractPinIdsFromPayloadJson(params.payloadJson);
+
+    return this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec("PRAGMA foreign_keys = ON;");
+
+      const existing = params.requestedDeckId
+        ? this.ctx.storage.sql
+            .exec<Pick<DeckRow, "deck_id" | "creator_ip_hash" | "created_at_ms">>(
+              "SELECT deck_id, creator_ip_hash, created_at_ms FROM decks WHERE deck_id = ?",
+              params.requestedDeckId,
+            )
+            .toArray()[0]
+        : undefined;
+
+      let deckId: string;
+      let createdAtMs: number;
+      let forked: boolean;
+
+      if (existing && existing.creator_ip_hash === params.ipHash) {
+        deckId = existing.deck_id;
+        createdAtMs = Number(existing.created_at_ms);
+        forked = false;
+        this.ctx.storage.sql.exec(
+          `UPDATE decks
+           SET slug = ?, title = ?, payload_json = ?, payload_bytes = ?, updated_at_ms = ?
+           WHERE deck_id = ?`,
+          params.slug,
+          params.title,
+          params.payloadJson,
+          params.payloadBytes,
+          nowMs,
+          deckId,
+        );
+      } else {
+        const countRow = this.ctx.storage.sql
+          .exec<{ [key: string]: SqlStorageValue; cnt: number }>(
+            "SELECT COUNT(*) AS cnt FROM decks",
+          )
+          .toArray()[0];
+
+        if (Number(countRow?.cnt ?? 0) >= DECK_STORAGE_POLICY.MAX_STORED_DECKS_GLOBAL) {
+          this.ctx.storage.sql.exec(
+            `DELETE FROM decks
+             WHERE deck_id IN (
+               SELECT deck_id FROM decks
+               ORDER BY updated_at_ms ASC, created_at_ms ASC, deck_id ASC
+               LIMIT 10
+             )`,
+          );
+        }
+
+        deckId = `deck_${randomHex(8)}`;
+        createdAtMs = nowMs;
+        forked = Boolean(params.requestedDeckId);
+
+        this.ctx.storage.sql.exec(
+          `INSERT INTO decks
+            (deck_id, slug, title, payload_json, payload_bytes, creator_ip_hash, created_at_ms, updated_at_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          deckId,
+          params.slug,
+          params.title,
+          params.payloadJson,
+          params.payloadBytes,
+          params.ipHash,
+          createdAtMs,
+          nowMs,
+        );
+      }
+
+      const existingThreads = this.ctx.storage.sql
+        .exec<Pick<PinThreadRow, "pin_id" | "author_role" | "author_label" | "body_text">>(
+          "SELECT pin_id, author_role, author_label, body_text FROM pin_threads WHERE deck_id = ?",
+          deckId,
+        )
+        .toArray();
+
+      const seenThreadKeys = new Set<string>(
+        existingThreads.map(
+          (row) => `${row.pin_id}\u0000${row.author_role}\u0000${row.author_label}\u0000${row.body_text}`,
+        ),
+      );
+      let currentThreadCount = existingThreads.length;
+
+      if (Array.isArray(params.initialThreads) && params.initialThreads.length > 0) {
+        let inserted = 0;
+        for (const seed of params.initialThreads) {
+          if (inserted >= 50 || currentThreadCount >= DECK_STORAGE_POLICY.MAX_THREADS_PER_DECK) {
+            break;
+          }
+          if (!validPinIds.has(seed.pinId)) {
+            continue;
+          }
+          const dedupeKey = `${seed.pinId}\u0000${seed.authorRole}\u0000${seed.authorLabel}\u0000${seed.bodyText}`;
+          if (seenThreadKeys.has(dedupeKey)) {
+            continue;
+          }
+          seenThreadKeys.add(dedupeKey);
+
+          const threadId = `thr_${randomHex(8)}`;
+          this.ctx.storage.sql.exec(
+            `INSERT INTO pin_threads
+              (thread_id, deck_id, pin_id, author_role, author_label, language, body_text, asl_gloss_hint, source_modality, slg_signed, created_at_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            threadId,
+            deckId,
+            seed.pinId,
+            seed.authorRole,
+            seed.authorLabel,
+            seed.language,
+            seed.bodyText,
+            seed.aslGlossHint ?? null,
+            seed.sourceModality,
+            seed.slgSigned ? 1 : 0,
+            nowMs,
+          );
+          inserted += 1;
+          currentThreadCount += 1;
+        }
+      }
+
+      return {
+        deckId,
+        payloadBytes: params.payloadBytes,
+        threadCount: currentThreadCount,
+        forked,
+        createdAtMs,
+        updatedAtMs: nowMs,
+      };
+    });
+  }
+
+  async getDeckWithThreads(deckId: string): Promise<GetDeckRecordResult | null> {
+    const deckRow = this.ctx.storage.sql
+      .exec<DeckRow>(
+        `SELECT deck_id, slug, title, payload_json, payload_bytes, creator_ip_hash, created_at_ms, updated_at_ms
+         FROM decks WHERE deck_id = ?`,
+        deckId,
+      )
+      .toArray()[0];
+
+    if (!deckRow) {
+      return null;
+    }
+
+    const threadRows = this.ctx.storage.sql
+      .exec<PinThreadRow>(
+        `SELECT thread_id, deck_id, pin_id, author_role, author_label, language,
+                body_text, asl_gloss_hint, source_modality, slg_signed, created_at_ms
+         FROM pin_threads
+         WHERE deck_id = ?
+         ORDER BY created_at_ms ASC, rowid ASC`,
+        deckId,
+      )
+      .toArray();
+
+    return {
+      deckId: deckRow.deck_id,
+      slug: deckRow.slug,
+      title: deckRow.title,
+      payloadJson: deckRow.payload_json,
+      payloadBytes: Number(deckRow.payload_bytes),
+      createdAtMs: Number(deckRow.created_at_ms),
+      updatedAtMs: Number(deckRow.updated_at_ms),
+      threads: threadRows.map(mapPinThreadRow),
+    };
+  }
+
+  async appendPinThread(params: AppendPinThreadParams): Promise<AppendPinThreadResult> {
+    const nowMs = params.nowMs ?? Date.now();
+
+    return this.ctx.storage.transactionSync((): AppendPinThreadResult => {
+      this.ctx.storage.sql.exec("PRAGMA foreign_keys = ON;");
+
+      const deckRow = this.ctx.storage.sql
+        .exec<Pick<DeckRow, "deck_id" | "payload_json">>(
+          "SELECT deck_id, payload_json FROM decks WHERE deck_id = ?",
+          params.deckId,
+        )
+        .toArray()[0];
+
+      if (!deckRow) {
+        return { ok: false, reason: "deck_not_found" };
+      }
+
+      const validPinIds = extractPinIdsFromPayloadJson(deckRow.payload_json);
+      if (!validPinIds.has(params.pinId)) {
+        return { ok: false, reason: "pin_not_found" };
+      }
+
+      const countRow = this.ctx.storage.sql
+        .exec<{ [key: string]: SqlStorageValue; cnt: number }>(
+          "SELECT COUNT(*) AS cnt FROM pin_threads WHERE deck_id = ?",
+          params.deckId,
+        )
+        .toArray()[0];
+      const currentCount = Number(countRow?.cnt ?? 0);
+
+      if (currentCount >= DECK_STORAGE_POLICY.MAX_THREADS_PER_DECK) {
+        return { ok: false, reason: "thread_limit_reached" };
+      }
+
+      const threadId = `thr_${randomHex(8)}`;
+      const aslGlossHint = params.aslGlossHint ?? null;
+
+      this.ctx.storage.sql.exec(
+        `INSERT INTO pin_threads
+          (thread_id, deck_id, pin_id, author_role, author_label, language, body_text, asl_gloss_hint, source_modality, slg_signed, created_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        threadId,
+        params.deckId,
+        params.pinId,
+        params.authorRole,
+        params.authorLabel,
+        params.language,
+        params.bodyText,
+        aslGlossHint,
+        params.sourceModality,
+        params.slgSigned ? 1 : 0,
+        nowMs,
+      );
+
+      this.ctx.storage.sql.exec(
+        "UPDATE decks SET updated_at_ms = ? WHERE deck_id = ?",
+        nowMs,
+        params.deckId,
+      );
+
+      return {
+        ok: true,
+        thread: {
+          threadId,
+          deckId: params.deckId,
+          pinId: params.pinId,
+          authorRole: params.authorRole,
+          authorLabel: params.authorLabel,
+          language: params.language,
+          bodyText: params.bodyText,
+          aslGlossHint,
+          sourceModality: params.sourceModality,
+          slgSigned: params.slgSigned,
+          createdAtMs: nowMs,
+        },
+        deckThreadCount: currentCount + 1,
+      };
+    });
   }
 
   override async alarm(): Promise<void> {
