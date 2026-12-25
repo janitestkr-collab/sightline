@@ -14,6 +14,8 @@
     "test:shared": "npm run test --workspace=@sightline/shared",
     "test:api": "npm run test --workspace=@sightline/api",
     "test:web": "npm run test --workspace=@sightline/web",
+    "test:craft": "npm run test:craft --workspace=@sightline/web",
+    "test:e2e:cdp": "npm run test:e2e:cdp --workspace=@sightline/web",
     "build": "npm run build --workspace=@sightline/web",
     "dev:api": "npm run dev --workspace=@sightline/api",
     "dev:web": "npm run dev --workspace=@sightline/web"
