@@ -7,6 +7,7 @@ import {
 import type { BudgetGuardDO } from "../budget-guard-do.js";
 import type { AppEnv } from "../env.js";
 import {
+  parseJsonBody,
   resolveAuth,
   synthesizeSpeechWithBackoff,
   WorkerApiError,
@@ -24,7 +25,7 @@ export async function handleSpeech(
   ipHash: string,
 ): Promise<Response> {
   const auth = resolveAuth(request, env);
-  const body = await request.json().catch(() => null);
+  const body = await parseJsonBody(request);
   const parsed = SpeechRequestSchema.safeParse(body);
   if (!parsed.success) {
     throw new WorkerApiError({

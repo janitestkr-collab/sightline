@@ -85,6 +85,22 @@ export function getApiBase(env: AppEnv): string {
 }
 
 /**
+ * Enforces Content-Type: application/json on JSON POST endpoints so cross-origin
+ * simple-CORS (text/plain) requests cannot bypass preflight checks.
+ */
+export async function parseJsonBody(request: Request): Promise<unknown> {
+  const contentType = (request.headers.get("Content-Type") ?? "").toLowerCase();
+  if (!contentType.includes("application/json")) {
+    throw new WorkerApiError({
+      status: 415,
+      code: "invalid_content_type",
+      message: "JSON endpoints require Content-Type: application/json.",
+    });
+  }
+  return request.json().catch(() => null);
+}
+
+/**
  * Strictly constructs multipart/form-data with `purpose` appended BEFORE `file`.
  * Sign-Speak rejects uploads where `file` precedes `purpose` with HTTP 400.
  */
@@ -330,7 +346,46 @@ export interface UploadedFileReady {
   mimeType: string | null;
 }
 
+export interface UpstreamFileMeta {
+  fileId: string;
+  status: string;
+  durationSec: number | null;
+  mimeType: string | null;
+}
+
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+export async function fetchUpstreamFileMeta(
+  env: AppEnv,
+  apiKey: string,
+  fileId: string,
+): Promise<UpstreamFileMeta> {
+  const apiBase = getApiBase(env);
+  const res = await fetch(`${apiBase}/files/${encodeURIComponent(fileId)}`, {
+    method: "GET",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+    },
+  });
+  if (!res.ok) {
+    throw await mapUpstreamError(res);
+  }
+  const meta = (await res.json()) as {
+    id?: string;
+    status?: string;
+    duration_sec?: number | null;
+    mime_type?: string | null;
+  };
+  return {
+    fileId: meta.id ?? fileId,
+    status: typeof meta.status === "string" ? meta.status : "unknown",
+    durationSec:
+      typeof meta.duration_sec === "number" && Number.isFinite(meta.duration_sec)
+        ? meta.duration_sec
+        : null,
+    mimeType: typeof meta.mime_type === "string" ? meta.mime_type : null,
+  };
+}
 
 export async function deleteUpstreamFile(
   env: AppEnv,

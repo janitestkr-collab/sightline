@@ -43,6 +43,31 @@ describe("artifact-loader SVG sanitizer & glossary extractor", () => {
     expect(result.extractedText).toContain("Atmospheric Lightning Physics");
   });
 
+  it("blocks nested-tag reassembly XSS and escapes stray angle brackets via fixed-point sanitization (P2-1 / SEC-P2-1)", () => {
+    const nestedPayloads = [
+      "<svg><<foo>script>alert(1)<</foo>/script></svg>",
+      "<svg><scr<bar>ipt>alert(2)</scr<bar>ipt></svg>",
+      "<svg><<foo>img src=x onerror=alert(3)></svg>",
+      "<svg><<foo>foreignObject><iframe src=javascript:alert(4)></iframe><</foo>/foreignObject></svg>",
+      '<svg><<<foo>svg onload="alert(5)">><rect width="10" height="10"/></svg>',
+    ];
+
+    for (const payload of nestedPayloads) {
+      const res = sanitizeSvgMarkup(payload);
+      expect(res.sanitizedSvg).not.toMatch(/<script/i);
+      expect(res.sanitizedSvg).not.toMatch(/<\/script/i);
+      expect(res.sanitizedSvg).not.toMatch(/<iframe/i);
+      expect(res.sanitizedSvg).not.toMatch(/<foreignobject/i);
+      expect(res.sanitizedSvg).not.toMatch(/<img/i);
+      expect(res.sanitizedSvg).not.toMatch(/\bon[a-z]+\s*=/i);
+      expect(res.sanitizedSvg).not.toMatch(/javascript\s*:/i);
+    }
+
+    // Stray < and > in text nodes are safely entity-escaped
+    const strayRes = sanitizeSvgMarkup("<svg><text>1 < 2 and 3 > 2</text></svg>");
+    expect(strayRes.sanitizedSvg).toContain("1 &lt; 2 and 3 &gt; 2");
+  });
+
   it("clamps raster dimensions to <=2048px max edge preserving aspect ratio", () => {
     expect(computeClampedDimensions(4096, 2048)).toEqual({
       width: MAX_ARTIFACT_EDGE_PX,
@@ -117,6 +142,9 @@ describe("artifact-loader SVG sanitizer & glossary extractor", () => {
     expect(artifact.dataUrl).toBe("data:image/png;base64,iVBORw0KGgo=");
     expect(artifact.glossaryTerms).toContain("ADA");
     expect(renderMock).toHaveBeenCalledTimes(1);
+    expect(fakePdfJs.getDocument).toHaveBeenCalledWith(
+      expect.objectContaining({ isEvalSupported: false })
+    );
   });
 
   it("supports image/webp (.webp) detection and raster loading in both DOM and non-DOM runtimes", async () => {

@@ -13,6 +13,7 @@ import type { AppEnv } from "../env.js";
 import {
   getApiBase,
   mapUpstreamError,
+  parseJsonBody,
   resolveAuth,
   WorkerApiError,
 } from "../sign-speak-client.js";
@@ -29,6 +30,7 @@ export async function handleTextTranslate(
   ipHash: string,
 ): Promise<Response> {
   const auth = resolveAuth(request, env);
+  const body = await parseJsonBody(request);
   const rpm = await guard.checkAndConsumeRpm(ipHash, DEMO_BUDGET_POLICY.DEMO_RPM_LIMIT);
   if (!rpm.ok) {
     throw new WorkerApiError({
@@ -39,7 +41,6 @@ export async function handleTextTranslate(
     });
   }
 
-  const body = await request.json().catch(() => null);
   const parsed = TextTranslateRequestSchema.safeParse(body);
   if (!parsed.success) {
     throw new WorkerApiError({
@@ -102,6 +103,7 @@ export async function handleFeedback(
   ipHash: string,
 ): Promise<Response> {
   const auth = resolveAuth(request, env);
+  const body = await parseJsonBody(request);
   const rpm = await guard.checkAndConsumeRpm(ipHash, DEMO_BUDGET_POLICY.DEMO_RPM_LIMIT);
   if (!rpm.ok) {
     throw new WorkerApiError({
@@ -112,7 +114,6 @@ export async function handleFeedback(
     });
   }
 
-  const body = await request.json().catch(() => null);
   const parsed = FeedbackRequestSchema.safeParse(body);
   if (!parsed.success) {
     throw new WorkerApiError({
@@ -190,6 +191,20 @@ export async function handleUsageSummary(
   guard: DurableObjectStub<BudgetGuardDO>,
   ipHash: string,
 ): Promise<Response> {
+  const hasByokHeader = Boolean(request.headers.get(BYOK_HEADER_NAME)?.trim());
+  const rpm = await guard.checkAndConsumeRpm(
+    ipHash,
+    hasByokHeader ? DEMO_BUDGET_POLICY.BYOK_RPM_LIMIT : DEMO_BUDGET_POLICY.DEMO_RPM_LIMIT,
+  );
+  if (!rpm.ok) {
+    throw new WorkerApiError({
+      status: 429,
+      code: "rate_limited",
+      message: "Too many usage summary requests. Please wait a moment.",
+      retryAfterSec: rpm.retryAfterSec,
+    });
+  }
+
   const summary = await guard.getUsageSummary({ ipHash });
   const demoWindow = {
     dailyCapCr: summary.demoWindow.dailyCapCr,

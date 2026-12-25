@@ -403,6 +403,14 @@ describe("Sightline Cloudflare Worker API routes", () => {
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/files/file_ready_1") && (!init?.method || init.method === "GET")) {
+        return jsonResponse({
+          id: "file_ready_1",
+          status: "ready",
+          duration_sec: 18,
+          mime_type: "video/mp4",
+        });
+      }
       if (url.endsWith("/sign/translations") && init?.method === "POST") {
         captured.payload = JSON.parse(String(init.body)) as Record<string, unknown>;
         captured.idemKey = new Headers(init.headers).get("Idempotency-Key");
@@ -1097,13 +1105,289 @@ describe("Sightline Cloudflare Worker API routes", () => {
     );
     expect(untrustedRes.headers.get("Access-Control-Allow-Origin")).toBeNull();
 
-    // Non-API SPA request delegates directly to Workers Static Assets binding
+    // Non-API SPA request delegates directly to Workers Static Assets binding with security headers
     const spaRes = await workerModule.default.fetch(
       new Request("https://sightline-api.workers.dev/exhibits/noaa", { method: "GET" }),
       restrictedEnv,
     );
     expect(spaRes.status).toBe(200);
     expect(assetsFetch).toHaveBeenCalledTimes(1);
+    expect(spaRes.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(spaRes.headers.get("Referrer-Policy")).toBe("strict-origin-when-cross-origin");
+    expect(spaRes.headers.get("X-Frame-Options")).toBe("DENY");
+    expect(spaRes.headers.get("Permissions-Policy")).toContain("camera=(self)");
+    expect(spaRes.headers.get("Content-Security-Policy")).toContain("https://api.sign-speak.com");
     expect(await spaRes.text()).toContain("SPA");
+  });
+
+  it("ignores client durationSec on demo POST /api/translations and reserves full 1.2 cr (60s) from server-verified upload (P1-1 / SEC-P1-1)", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/files") && init?.method === "POST") {
+        const rawBytes = await new Response(init.body as FormData).arrayBuffer();
+        const bodyText = new TextDecoder().decode(rawBytes);
+        if (bodyText.includes("clip1s.mp4")) {
+          return jsonResponse(
+            { id: "file_clip_1s", status: "ready", duration_sec: 1, mime_type: "video/mp4" },
+            201,
+          );
+        }
+        return jsonResponse(
+          { id: "file_clip_60s", status: "ready", duration_sec: 60, mime_type: "video/mp4" },
+          201,
+        );
+      }
+      if (url.endsWith("/files/file_not_ready")) {
+        return jsonResponse(
+          { id: "file_not_ready", status: "processing", duration_sec: 15, mime_type: "video/mp4" },
+          200,
+        );
+      }
+      if (url.endsWith("/files/file_over_60s")) {
+        return jsonResponse(
+          { id: "file_over_60s", status: "ready", duration_sec: 95, mime_type: "video/mp4" },
+          200,
+        );
+      }
+      if (url.endsWith("/files/file_null_dur")) {
+        return jsonResponse(
+          { id: "file_null_dur", status: "ready", duration_sec: null, mime_type: "video/webm" },
+          200,
+        );
+      }
+      if (url.endsWith("/sign/translations") && init?.method === "POST") {
+        return jsonResponse({ id: "slrtx_60s", status: "queued", model: "iris.5.gaze" }, 202);
+      }
+      return jsonResponse({ error: { code: "not_found", message: "missing" } }, 404);
+    });
+
+    // 1. Demo client uploads a 60s clip -> BudgetGuardDO records (file_clip_60s, ip, 60)
+    const uploadForm = new FormData();
+    uploadForm.append("file", new File(["60s-clip"], "clip60.mp4", { type: "video/mp4" }));
+    const uploadRes = await SELF.fetch("https://sightline.test/api/files", {
+      method: "POST",
+      headers: { "CF-Connecting-IP": "198.51.100.230" },
+      body: uploadForm,
+    });
+    expect(uploadRes.status).toBe(200);
+
+    // 2. Client tries to spoof durationSec: 0.0001 -> MUST ignore client duration and reserve full 1.2 cr (60s)
+    const txRes = await SELF.fetch("https://sightline.test/api/translations", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.230" },
+      body: JSON.stringify({
+        fileId: "file_clip_60s",
+        durationSec: 0.0001,
+      }),
+    });
+    expect(txRes.status).toBe(202);
+
+    const summaryRes = await SELF.fetch("https://sightline.test/api/usage-summary", {
+      headers: { "CF-Connecting-IP": "198.51.100.230" },
+    });
+    const summary = (await summaryRes.json()) as {
+      demoWindow: { ipUsedCr: number; totalUsedCr: number };
+      accountRolling30d: { inputSecondsUsed: number };
+    };
+    expect(summary.demoWindow.ipUsedCr).toBeCloseTo(1.2, 3);
+    expect(summary.accountRolling30d.inputSecondsUsed).toBeCloseTo(60, 1);
+
+    // 3. Different IP attempting to translate another IP's uploaded file -> 403
+    const otherIpRes = await SELF.fetch("https://sightline.test/api/translations", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.231" },
+      body: JSON.stringify({ fileId: "file_clip_60s", durationSec: 1 }),
+    });
+    expect(otherIpRes.status).toBe(403);
+
+    // 4. Fallback GET /v1/files/{fileId} rejects status !== "ready" (403), null duration (413), > 60s (413)
+    const notReadyRes = await SELF.fetch("https://sightline.test/api/translations", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.232" },
+      body: JSON.stringify({ fileId: "file_not_ready", durationSec: 1 }),
+    });
+    expect(notReadyRes.status).toBe(403);
+
+    const over60Res = await SELF.fetch("https://sightline.test/api/translations", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.232" },
+      body: JSON.stringify({ fileId: "file_over_60s", durationSec: 1 }),
+    });
+    expect(over60Res.status).toBe(413);
+
+    const nullDurRes = await SELF.fetch("https://sightline.test/api/translations", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.232" },
+      body: JSON.stringify({ fileId: "file_null_dur", durationSec: 1 }),
+    });
+    expect(nullDurRes.status).toBe(413);
+
+    // 5. Reverse DoS: 1s clip claiming durationSec: 500 reserves only 0.02 cr (1s), NOT 10 cr
+    const upload1sForm = new FormData();
+    upload1sForm.append("file", new File(["1s-clip"], "clip1s.mp4", { type: "video/mp4" }));
+    const upload1sRes = await SELF.fetch("https://sightline.test/api/files", {
+      method: "POST",
+      headers: { "CF-Connecting-IP": "198.51.100.233" },
+      body: upload1sForm,
+    });
+    expect(upload1sRes.status).toBe(200);
+
+    const tx1sRes = await SELF.fetch("https://sightline.test/api/translations", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.233" },
+      body: JSON.stringify({ fileId: "file_clip_1s", durationSec: 500 }),
+    });
+    expect(tx1sRes.status).toBe(202);
+
+    const summary1sRes = await SELF.fetch("https://sightline.test/api/usage-summary", {
+      headers: { "CF-Connecting-IP": "198.51.100.233" },
+    });
+    const summary1s = (await summary1sRes.json()) as { demoWindow: { ipUsedCr: number } };
+    expect(summary1s.demoWindow.ipUsedCr).toBeCloseTo(0.02, 3);
+  });
+
+  it("blocks unregistered demo POST /api/realtime/hangup from clearing concurrency slot/alarm at 0 credits (P1-2 / SEC-P1-2)", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/realtime/client_secrets")) {
+        return jsonResponse({
+          id: "cs_unreg",
+          client_secret: { value: "s8k_cs_unreg_1", expires_at: Math.floor(Date.now() / 1000) + 60 },
+          ice_servers: [],
+        });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    // Attacker mints session token, skips /register, immediately calls /hangup omitting callId
+    const mintRes = await SELF.fetch("https://sightline.test/api/realtime/session", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.240" },
+      body: JSON.stringify({ modalities: ["slr", "slg"] }),
+    });
+    expect(mintRes.status).toBe(200);
+    const { sessionLeaseId } = (await mintRes.json()) as { sessionLeaseId: string };
+
+    const hangupRes = await SELF.fetch("https://sightline.test/api/realtime/hangup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.240" },
+      body: JSON.stringify({ sessionLeaseId }),
+    });
+    expect(hangupRes.status).toBe(409);
+
+    // Concurrency slot stays locked -> same IP cannot immediately grab another session
+    const secondMint = await SELF.fetch("https://sightline.test/api/realtime/session", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.240" },
+      body: JSON.stringify({ modalities: ["slr"] }),
+    });
+    expect(secondMint.status).toBe(429);
+
+    // Conservative 0.5 cr floor charged and activeSessions remains 1
+    const summaryRes = await SELF.fetch("https://sightline.test/api/usage-summary", {
+      headers: { "CF-Connecting-IP": "198.51.100.240" },
+    });
+    const summary = (await summaryRes.json()) as {
+      demoWindow: { activeSessions: number; ipUsedCr: number };
+    };
+    expect(summary.demoWindow.activeSessions).toBe(1);
+    expect(summary.demoWindow.ipUsedCr).toBeGreaterThanOrEqual(0.5);
+  });
+
+  it("enforces RPM on GET /api/usage-summary and Content-Type: application/json (415) on JSON POST routes (P2-2 / SEC-P2-2)", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+    // 1. All JSON POST routes reject non-JSON Content-Type (e.g. simple-CORS text/plain) with 415
+    const jsonPostRoutes = [
+      { path: "/api/realtime/session", body: JSON.stringify({ modalities: ["slg"] }) },
+      { path: "/api/realtime/register", body: JSON.stringify({ sessionLeaseId: "l1", callId: "c1" }) },
+      { path: "/api/realtime/hangup", body: JSON.stringify({ sessionLeaseId: "l1" }) },
+      { path: "/api/translations", body: JSON.stringify({ fileId: "f1" }) },
+      { path: "/api/speech", body: JSON.stringify({ input: "Hello", voice: "default-female", language: "en" }) },
+      { path: "/api/text-translate", body: JSON.stringify({ text: "Hello", targetLanguage: "es" }) },
+      { path: "/api/feedback", body: JSON.stringify({ segmentId: "seg_1", source: "slr_realtime", rating: "good" }) },
+    ];
+
+    for (const route of jsonPostRoutes) {
+      const res = await SELF.fetch(`https://sightline.test${route.path}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "text/plain",
+          "CF-Connecting-IP": "198.51.100.245",
+        },
+        body: route.body,
+      });
+      expect(res.status, `${route.path} should return 415 for text/plain`).toBe(415);
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // 2. Exhaust RPM and verify GET /api/usage-summary (including with fake BYOK key) returns 429
+    const remainderMs = Date.now() % 60_000;
+    if (remainderMs > 57_000) {
+      await new Promise((resolve) => setTimeout(resolve, 60_050 - remainderMs));
+    }
+    const guard = env.BUDGET_GUARD.get(env.BUDGET_GUARD.idFromName("global"));
+    const salt = env.IP_HASH_SALT ?? "sightline-default-salt";
+    const digest = await crypto.subtle.digest(
+      "SHA-256",
+      new TextEncoder().encode(`198.51.100.246:${salt}`),
+    );
+    const ipHash = Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+    await runInDurableObject(guard, async (_inst: BudgetGuardDO, state) => {
+      const nowMs = Date.now();
+      const dayUtc = new Date(nowMs).toISOString().slice(0, 10);
+      const windowMin = Math.floor(nowMs / 60_000);
+      state.storage.sql.exec(
+        `INSERT INTO ip_daily_spend (day_utc, ip_hash, credits_est, rpm_count, rpm_window_min)
+         VALUES (?, ?, 0, 60, ?)
+         ON CONFLICT(day_utc, ip_hash) DO UPDATE SET
+           rpm_count = excluded.rpm_count,
+           rpm_window_min = excluded.rpm_window_min`,
+        dayUtc,
+        ipHash,
+        windowMin,
+      );
+    });
+
+    const usageLimited = await SELF.fetch("https://sightline.test/api/usage-summary", {
+      headers: {
+        "CF-Connecting-IP": "198.51.100.246",
+        "X-User-Sign-Speak-Key": "s8k_sk_fake12345678",
+      },
+    });
+    expect(usageLimited.status).toBe(429);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("returns 400 invalid_parameter instead of 500 on malformed percent-encoded translationId paths (W6-B E2E)", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+    const malformedGet = await SELF.fetch("https://sightline.test/api/translations/%E0%A4%A", {
+      headers: { "CF-Connecting-IP": "198.51.100.247" },
+    });
+    expect(malformedGet.status).toBe(400);
+    const getBody = (await malformedGet.json()) as { error: { code: string } };
+    expect(getBody.error.code).toBe("invalid_parameter");
+
+    const malformedVtt = await SELF.fetch("https://sightline.test/api/translations/%E0%A4%A/vtt", {
+      headers: { "CF-Connecting-IP": "198.51.100.247" },
+    });
+    expect(malformedVtt.status).toBe(400);
+    const vttBody = (await malformedVtt.json()) as { error: { code: string } };
+    expect(vttBody.error.code).toBe("invalid_parameter");
+
+    const malformedCancel = await SELF.fetch(
+      "https://sightline.test/api/translations/%E0%A4%A/cancel",
+      {
+        method: "POST",
+        headers: { "CF-Connecting-IP": "198.51.100.247" },
+      },
+    );
+    expect(malformedCancel.status).toBe(400);
+    const cancelBody = (await malformedCancel.json()) as { error: { code: string } };
+    expect(cancelBody.error.code).toBe("invalid_parameter");
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });

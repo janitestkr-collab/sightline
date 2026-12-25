@@ -441,10 +441,16 @@ async function loadLazyPdfJsAdapter(): Promise<PdfJsModuleLike> {
     pdfjs.GlobalWorkerOptions.workerSrc = workerUrlMod.default;
   }
   return {
-    getDocument: ({ data }) => ({
-      promise: pdfjs
-        .getDocument({ data, useSystemFonts: true })
-        .promise.then((doc) => ({
+    getDocument: ({ data, isEvalSupported }) => {
+      const docInit = {
+        data,
+        useSystemFonts: true,
+        isEvalSupported: isEvalSupported ?? false,
+      } as Parameters<typeof pdfjs.getDocument>[0];
+      return {
+        promise: pdfjs
+          .getDocument(docInit)
+          .promise.then((doc) => ({
           numPages: doc.numPages,
           getPage: async (pageNumber: number) => {
             const page = await doc.getPage(pageNumber);
@@ -478,7 +484,8 @@ async function loadLazyPdfJsAdapter(): Promise<PdfJsModuleLike> {
           },
           destroy: () => doc.destroy(),
         })),
-    }),
+      };
+    },
   };
 }
 

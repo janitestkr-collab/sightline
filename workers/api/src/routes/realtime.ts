@@ -10,6 +10,7 @@ import type { AppEnv } from "../env.js";
 import {
   hangupRealtimeCall,
   mintRealtimeClientSecret,
+  parseJsonBody,
   resolveAuth,
   WorkerApiError,
 } from "../sign-speak-client.js";
@@ -59,7 +60,7 @@ export async function handleRealtimeSession(
   ipHash: string,
 ): Promise<Response> {
   const auth = resolveAuth(request, env);
-  const body = await request.json().catch(() => null);
+  const body = await parseJsonBody(request);
   const parsed = RealtimeSessionRequestSchema.safeParse(body);
   if (!parsed.success) {
     throw new WorkerApiError({
@@ -125,11 +126,9 @@ export async function handleRealtimeSession(
     });
   } catch (err) {
     if (auth.mode === "demo") {
-      await guard.releaseRealtimeLease({
+      await guard.releaseFailedMintLease({
         leaseId,
         ipHash,
-        inputSeconds: 0,
-        slgSeconds: 0,
       });
     }
     throw err;
@@ -143,7 +142,7 @@ export async function handleRealtimeRegister(
   ipHash: string,
 ): Promise<Response> {
   const auth = resolveAuth(request, env);
-  const body = await request.json().catch(() => null);
+  const body = await parseJsonBody(request);
   const parsed = RealtimeRegisterRequestSchema.safeParse(body);
   if (!parsed.success) {
     throw new WorkerApiError({
@@ -202,7 +201,7 @@ export async function handleRealtimeHangup(
   ipHash: string,
 ): Promise<Response> {
   const auth = resolveAuth(request, env);
-  const body = await request.json().catch(() => null);
+  const body = await parseJsonBody(request);
   const parsed = RealtimeHangupRequestSchema.safeParse(body);
   if (!parsed.success) {
     throw new WorkerApiError({
@@ -242,6 +241,15 @@ export async function handleRealtimeHangup(
         status: 403,
         code: "call_id_mismatch",
         message: "Provided callId does not match the registered session lease.",
+      });
+    }
+    if (released.reason === "unregistered_lease_locked") {
+      throw new WorkerApiError({
+        status: 409,
+        code: "unregistered_lease_locked",
+        message:
+          "Unregistered realtime lease cannot be released early before client secret expiry.",
+        retryAfterSec: released.retryAfterSec ?? 60,
       });
     }
     throw new WorkerApiError({

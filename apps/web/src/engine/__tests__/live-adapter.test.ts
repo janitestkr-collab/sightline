@@ -10,6 +10,13 @@ import {
 import type { SampleStreamController, SampleStreamControllerOptions } from '../sample-stream';
 import type { RealtimeClientEventPayload, RealtimeSessionResponse } from '../types';
 import type { WhipClient, WhipClientOptions } from '../whip-client';
+import {
+  computeRealtimeModalities,
+  enableHearingMicWithUpgrade,
+  mergeEngineStatePatch,
+  needsAsrSessionUpgrade,
+} from '../../state/workspace-store';
+import type { EngineSessionSnapshot } from '../../state/types';
 
 function createMintedResponse(overrides: Partial<RealtimeSessionResponse> = {}): RealtimeSessionResponse {
   return {
@@ -383,6 +390,259 @@ describe('live-adapter P0-1, P0-2, P1-2, P1-9, P2-5 WebRTC choreography', () => 
     await vi.advanceTimersByTimeAsync(300);
     expect(patches[patches.length - 1]?.phase).toBe('error');
     expect(patches[patches.length - 1]?.errorMessage).toMatch(/dropped/i);
+  });
+
+  it('guards live asr.transcript.done -> slg.render with Terms §3.5 safety guardrail and emits exactly 1 slg.render for safe speech (P1-3)', async () => {
+    const h = createMockHarness();
+    await h.adapter.startRealtimeSession(
+      {
+        avatar: 'v2-subject-1',
+        slgBackground: 'transparent',
+        asrHint: 'NOAA, NWS',
+        videoSource: 'sample',
+        sampleVideoUrl: '/samples/noaa-lightning-asl-18s.mp4',
+        modalities: ['slg', 'asr'],
+      },
+      { onState: vi.fn() },
+    );
+
+    h.emitServerEvent({ type: 'session.admitted', session: { id: 'call_live_1' } });
+    const countBefore = h.sentEvents.filter((e) => e.type === 'slg.render').length;
+
+    // Prohibited Terms §3.5 medical diagnosis speech MUST be blocked from slg.render
+    h.emitServerEvent({
+      type: 'asr.transcript.done',
+      item_id: 'asr_blocked_1',
+      text: 'Interpret this patient CBC blood panel to diagnose leukemia and prescribe dosage.',
+      segments: [
+        {
+          id: 'seg_asr_blocked_1',
+          start: 0,
+          end: 2.0,
+          text: 'Interpret this patient CBC blood panel to diagnose leukemia and prescribe dosage.',
+        },
+      ],
+    });
+    expect(h.sentEvents.filter((e) => e.type === 'slg.render').length).toBe(countBefore);
+
+    // Safe museum speech emits exactly 1 slg.render
+    h.emitServerEvent({
+      type: 'asr.transcript.done',
+      item_id: 'asr_safe_1',
+      text: 'The stepped leader travels downward in fifty-meter segments.',
+      segments: [
+        {
+          id: 'seg_asr_safe_1',
+          start: 2.1,
+          end: 4.5,
+          text: 'The stepped leader travels downward in fifty-meter segments.',
+        },
+      ],
+    });
+    const slgEvents = h.sentEvents.filter((e) => e.type === 'slg.render');
+    expect(slgEvents).toHaveLength(countBefore + 1);
+    expect(slgEvents[slgEvents.length - 1]).toEqual({
+      type: 'slg.render',
+      text: 'The stepped leader travels downward in fifty-meter segments.',
+    });
+
+    await h.adapter.stopRealtimeSession();
+  });
+
+  it('upgrades a running Explore [slg] session to [slg, asr] with asr.hint on toggleHearingMic and emits exactly 1 slg.render per asr.transcript.done (P1-3)', async () => {
+    const mintedSessionRequests: Array<Record<string, unknown>> = [];
+    const sentEvents: RealtimeClientEventPayload[] = [];
+    const connectMediaCalls: Array<{ micTrack: MediaStreamTrack | null | undefined }> = [];
+    const whipRef: { opts: WhipClientOptions | null } = { opts: null };
+
+    const fetchFn = vi.fn(async (input: string | URL | Request, init: RequestInit = {}) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/api/usage-summary')) {
+        return new Response(
+          JSON.stringify({
+            signSpeakKeyConfigured: true,
+            demoWindow: { dailyCapCr: 64, dailyUsedCr: 0, ipCapCr: 10, ipUsedCr: 0, activeSessions: 0, maxSessions: 2 },
+            accountRolling30d: { inputSecondsUsed: 0, inputSecondsCap: 36000, creditsUsed: 0, creditsBudget: 400 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/api/realtime/session')) {
+        const body = JSON.parse(String(init.body)) as { modalities: Array<'slr' | 'slg' | 'asr'>; asrHint?: string };
+        mintedSessionRequests.push(body);
+        return new Response(
+          JSON.stringify(
+            createMintedResponse({
+              lockedConfig: {
+                modalities: body.modalities,
+                slg: {
+                  model: 'slg.3.md',
+                  avatar: 'v2-subject-1',
+                  quality: 'fast',
+                  fps: 20,
+                  discourse_management: true,
+                  background: 'transparent',
+                },
+                ...(body.modalities.includes('asr')
+                  ? { asr: { model: 'asr.1', hint: body.asrHint } }
+                  : {}),
+              },
+            }),
+          ),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const adapter = createSightlineLiveAdapter({
+      apiBaseUrl: 'https://api.sightline.test',
+      fetchFn: fetchFn as unknown as typeof fetch,
+      createWhipClient: (opts) => {
+        whipRef.opts = opts;
+        return {
+          connect: vi.fn(async (_session, media) => {
+            connectMediaCalls.push({ micTrack: media?.micTrack });
+            return {
+              callId: `call_${mintedSessionRequests.length}`,
+              callUrl: `https://api.sign-speak.com/v1/realtime/calls/call_${mintedSessionRequests.length}`,
+              sessionLeaseId: 'lease_live_99',
+              serverKillAt: Date.now() + 125_000,
+              dataChannel: {
+                label: 'sign-speak-events',
+                readyState: 'open',
+                onmessage: null,
+                onopen: null,
+                onclose: null,
+                onerror: null,
+                send: vi.fn(),
+                close: vi.fn(),
+              },
+            };
+          }),
+          hangup: vi.fn(async () => {}),
+          updateUsageTelemetry: vi.fn(),
+          replaceOutgoingVideoTrack: vi.fn(async () => true),
+          replaceOutgoingAudioTrack: vi.fn(async () => true),
+          sendEvent: vi.fn((payload: RealtimeClientEventPayload) => {
+            sentEvents.push(payload);
+            return { ...payload, event_id: `evt_${sentEvents.length}` };
+          }),
+        } as unknown as WhipClient;
+      },
+    });
+
+    let snapshot: EngineSessionSnapshot = {
+      phase: 'idle',
+      sessionOrigin: 'idle',
+      queuePosition: null,
+      sadState: 'idle',
+      sadAvailable: true,
+      slgState: 'idle',
+      asrMuted: true,
+      compositorTier: 'preview',
+      segments: [],
+      activeKaraokeWordIndex: -1,
+      isSpeakingTts: false,
+      ttsOrigin: 'idle',
+      liveInputSeconds: 0,
+      statusMessage: null,
+      errorMessage: null,
+      allowByokRecovery: false,
+    };
+
+    let activeModalities = computeRealtimeModalities('explore', false);
+    expect(activeModalities).toEqual(['slg']);
+
+    // Step 1: Start Explore live session without mic -> mints ['slg'] only
+    await adapter.startRealtimeSession(
+      {
+        avatar: 'v2-subject-1',
+        slgBackground: 'transparent',
+        asrHint: 'NOAA, Stepped Leader, 30-30 Rule',
+        videoSource: 'sample',
+        modalities: activeModalities,
+      },
+      {
+        onState: (patch) => {
+          snapshot = mergeEngineStatePatch(snapshot, patch, 'explore', []);
+        },
+      },
+    );
+    whipRef.opts?.onMessage?.(JSON.stringify({ type: 'session.admitted', session: { id: 'call_1' } }));
+    expect(mintedSessionRequests).toHaveLength(1);
+    expect(mintedSessionRequests[0]?.modalities).toEqual(['slg']);
+    expect(needsAsrSessionUpgrade(snapshot.phase, activeModalities)).toBe(true);
+
+    // Step 2: Enable hearing mic while Explore ['slg'] session is running -> MUST upgrade to ['slg', 'asr'] + asrHint
+    const micTrack = { kind: 'audio', id: 'hearing_mic_1', readyState: 'live' } as unknown as MediaStreamTrack;
+    const outcome = await enableHearingMicWithUpgrade({
+      audioTrack: micTrack,
+      phase: snapshot.phase,
+      activeModalities,
+      startOrUpgradeSessionWithAsr: async () => {
+        activeModalities = computeRealtimeModalities('explore', true, true);
+        await adapter.startRealtimeSession(
+          {
+            avatar: 'v2-subject-1',
+            slgBackground: 'transparent',
+            asrHint: 'NOAA, Stepped Leader, 30-30 Rule',
+            videoSource: 'sample',
+            audioTrack: micTrack,
+            modalities: activeModalities,
+          },
+          {
+            onState: (patch) => {
+              snapshot = mergeEngineStatePatch(snapshot, patch, 'explore', []);
+            },
+          },
+        );
+      },
+      attachAudioTrack: (track) => adapter.attachAudioTrack(track),
+      setAsrMuted: (muted) => adapter.setAsrMuted(muted),
+    });
+
+    expect(outcome).toBe('upgraded');
+    expect(mintedSessionRequests).toHaveLength(2);
+    expect(mintedSessionRequests[1]?.modalities).toEqual(['slg', 'asr']);
+    expect(mintedSessionRequests[1]?.asrHint).toBe('NOAA, Stepped Leader, 30-30 Rule');
+    expect(connectMediaCalls[1]?.micTrack).toBe(micTrack);
+
+    // Admit upgraded session: mic is active so asr.mute must NOT be sent
+    sentEvents.length = 0;
+    whipRef.opts?.onMessage?.(JSON.stringify({ type: 'session.admitted', session: { id: 'call_2' } }));
+    expect(sentEvents.some((e) => e.type === 'asr.mute')).toBe(false);
+
+    // Step 3: Single asr.transcript.done emits EXACTLY 1 slg.render (no workspace-store duplicate)
+    whipRef.opts?.onMessage?.(
+      JSON.stringify({
+        type: 'asr.transcript.done',
+        item_id: 'asr_single_1',
+        text: 'Wait thirty minutes after the last thunder.',
+        segments: [
+          {
+            id: 'seg_asr_single_1',
+            start: 0,
+            end: 2.2,
+            text: 'Wait thirty minutes after the last thunder.',
+          },
+        ],
+      }),
+    );
+
+    const renderedSlg = sentEvents.filter((e) => e.type === 'slg.render');
+    expect(renderedSlg).toHaveLength(1);
+    expect(renderedSlg[0]).toEqual({
+      type: 'slg.render',
+      text: 'Wait thirty minutes after the last thunder.',
+    });
+    expect(snapshot.segments.some((s) => s.source === 'asr_realtime')).toBe(true);
+
+    // Step 4: Already-ASR session re-enabling mic attaches in-place without re-minting
+    expect(needsAsrSessionUpgrade(snapshot.phase, activeModalities)).toBe(false);
+    expect(needsAsrSessionUpgrade('idle', ['slg', 'asr'])).toBe(true);
+
+    await adapter.stopRealtimeSession();
   });
 });
 

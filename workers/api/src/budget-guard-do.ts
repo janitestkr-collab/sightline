@@ -73,15 +73,40 @@ export type ReleaseLeaseResult =
   | {
       ok: false;
       ended: false;
-      reason: "lease_not_found" | "call_id_mismatch";
+      reason: "lease_not_found" | "call_id_mismatch" | "unregistered_lease_locked";
       callId: null;
-      creditsRecorded: 0;
+      creditsRecorded: number;
+      retryAfterSec?: number;
     };
+
+export interface ReleaseFailedMintLeaseParams {
+  leaseId: string;
+  ipHash: string;
+}
+
+export interface RecordUploadedFileParams {
+  fileId: string;
+  ipHash: string;
+  durationSec: number;
+  nowMs?: number;
+}
+
+export interface LookupUploadedFileParams {
+  fileId: string;
+  ipHash: string;
+  nowMs?: number;
+}
+
+export type LookupUploadedFileResult =
+  | { status: "found"; durationSec: number }
+  | { status: "wrong_owner"; durationSec: null }
+  | { status: "not_found"; durationSec: null };
 
 export interface ReserveRestParams {
   ipHash: string;
   estimatedCredits: number;
   estimatedInputSeconds?: number;
+  skipRpm?: boolean;
   nowMs?: number;
 }
 
@@ -140,6 +165,16 @@ interface ActiveLeaseRow {
   call_id: string | null;
   created_at_ms: number;
   kill_at_ms: number;
+  floor_credits_charged: number;
+  floor_input_sec_charged: number;
+}
+
+interface UploadedFileRow {
+  [key: string]: SqlStorageValue;
+  file_id: string;
+  ip_hash: string;
+  duration_sec: number;
+  created_at_ms: number;
 }
 
 interface SpendAggregateRow {
@@ -162,6 +197,14 @@ interface UsageCacheRow {
 }
 
 const MS_PER_DAY = 86_400_000;
+const CLIENT_SECRET_TTL_MS = 60_000;
+const UNREGISTERED_HANGUP_FLOOR_INPUT_SEC = 30;
+const UNREGISTERED_HANGUP_FLOOR_CREDITS =
+  Math.round(
+    ((UNREGISTERED_HANGUP_FLOOR_INPUT_SEC / 60) *
+      OFFICIAL_CREDIT_RATES_PER_MIN.slr.realtime["iris.5.glance"]) *
+      1000,
+  ) / 1000;
 const FALLBACK_ABANDONED_SESSION_CREDITS = 1.82;
 const FALLBACK_ABANDONED_SESSION_INPUT_SEC = 60;
 
@@ -185,11 +228,13 @@ export class BudgetGuardDO extends DurableObject<AppEnv> {
     ctx.blockConcurrencyWhile(async () => {
       this.ctx.storage.sql.exec(`
         CREATE TABLE IF NOT EXISTS active_leases (
-          lease_id        TEXT PRIMARY KEY,
-          ip_hash         TEXT NOT NULL,
-          call_id         TEXT,
-          created_at_ms   INTEGER NOT NULL,
-          kill_at_ms      INTEGER NOT NULL
+          lease_id                TEXT PRIMARY KEY,
+          ip_hash                 TEXT NOT NULL,
+          call_id                 TEXT,
+          created_at_ms           INTEGER NOT NULL,
+          kill_at_ms              INTEGER NOT NULL,
+          floor_credits_charged   REAL NOT NULL DEFAULT 0,
+          floor_input_sec_charged REAL NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS daily_spend (
           day_utc         TEXT PRIMARY KEY,
@@ -209,7 +254,30 @@ export class BudgetGuardDO extends DurableObject<AppEnv> {
           fetched_at_ms   INTEGER NOT NULL,
           payload_json    TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS uploaded_files (
+          file_id         TEXT PRIMARY KEY,
+          ip_hash         TEXT NOT NULL,
+          duration_sec    REAL NOT NULL,
+          created_at_ms   INTEGER NOT NULL
+        );
       `);
+
+      const leaseCols = this.ctx.storage.sql
+        .exec<{ [key: string]: SqlStorageValue; name: string }>(
+          "PRAGMA table_info(active_leases)",
+        )
+        .toArray()
+        .map((c) => c.name);
+      if (!leaseCols.includes("floor_credits_charged")) {
+        this.ctx.storage.sql.exec(
+          "ALTER TABLE active_leases ADD COLUMN floor_credits_charged REAL NOT NULL DEFAULT 0",
+        );
+      }
+      if (!leaseCols.includes("floor_input_sec_charged")) {
+        this.ctx.storage.sql.exec(
+          "ALTER TABLE active_leases ADD COLUMN floor_input_sec_charged REAL NOT NULL DEFAULT 0",
+        );
+      }
     });
   }
 
@@ -503,20 +571,81 @@ export class BudgetGuardDO extends DurableObject<AppEnv> {
     return this.consumeRpmSync(ipHash, limit, nowMs);
   }
 
+  async recordUploadedFile(params: RecordUploadedFileParams): Promise<void> {
+    const nowMs = params.nowMs ?? Date.now();
+    this.ctx.storage.sql.exec(
+      "DELETE FROM uploaded_files WHERE created_at_ms <= ?",
+      nowMs - MS_PER_DAY,
+    );
+    this.ctx.storage.sql.exec(
+      `INSERT INTO uploaded_files (file_id, ip_hash, duration_sec, created_at_ms)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(file_id) DO UPDATE SET
+         ip_hash = excluded.ip_hash,
+         duration_sec = excluded.duration_sec,
+         created_at_ms = excluded.created_at_ms`,
+      params.fileId,
+      params.ipHash,
+      params.durationSec,
+      nowMs,
+    );
+  }
+
+  async lookupUploadedFile(params: LookupUploadedFileParams): Promise<LookupUploadedFileResult> {
+    const nowMs = params.nowMs ?? Date.now();
+    this.ctx.storage.sql.exec(
+      "DELETE FROM uploaded_files WHERE created_at_ms <= ?",
+      nowMs - MS_PER_DAY,
+    );
+    const row = this.ctx.storage.sql
+      .exec<UploadedFileRow>(
+        "SELECT file_id, ip_hash, duration_sec, created_at_ms FROM uploaded_files WHERE file_id = ?",
+        params.fileId,
+      )
+      .toArray()[0];
+
+    if (!row) {
+      return { status: "not_found", durationSec: null };
+    }
+    if (row.ip_hash !== params.ipHash) {
+      return { status: "wrong_owner", durationSec: null };
+    }
+    return { status: "found", durationSec: Number(row.duration_sec) };
+  }
+
   async acquireRealtimeLease(params: AcquireLeaseParams): Promise<AcquireLeaseResult> {
     const nowMs = params.nowMs ?? Date.now();
     const dayUtc = toDayUtc(nowMs);
     const reserveCr = params.estimatedReserveCr ?? 0.5;
 
-    // Prune expired unregistered leases before evaluating concurrency
-    this.ctx.storage.sql.exec(
-      "DELETE FROM active_leases WHERE call_id IS NULL AND kill_at_ms <= ?",
-      nowMs,
-    );
+    // Record abandoned fallback spend before pruning expired unregistered leases (P2-3)
+    const expiredUnregistered = this.ctx.storage.sql
+      .exec<ActiveLeaseRow>(
+        "SELECT lease_id, ip_hash, call_id, created_at_ms, kill_at_ms, floor_credits_charged, floor_input_sec_charged FROM active_leases WHERE call_id IS NULL AND kill_at_ms <= ?",
+        nowMs,
+      )
+      .toArray();
+    for (const expired of expiredUnregistered) {
+      this.ctx.storage.sql.exec("DELETE FROM active_leases WHERE lease_id = ?", expired.lease_id);
+      const remainingCredits = Math.max(
+        0,
+        round3(FALLBACK_ABANDONED_SESSION_CREDITS - Number(expired.floor_credits_charged ?? 0)),
+      );
+      const remainingInputSec = Math.max(
+        0,
+        FALLBACK_ABANDONED_SESSION_INPUT_SEC - Number(expired.floor_input_sec_charged ?? 0),
+      );
+      this.recordSpendSync(dayUtc, expired.ip_hash, remainingCredits, remainingInputSec);
+    }
+    if (expiredUnregistered.length > 0) {
+      await this.syncNextAlarm();
+    }
 
     const rpm = this.consumeRpmSync(params.ipHash, DEMO_BUDGET_POLICY.DEMO_RPM_LIMIT, nowMs);
     const activeRows = this.ctx.storage.sql
-      .exec<ActiveLeaseRow>("SELECT lease_id, ip_hash, call_id, created_at_ms, kill_at_ms FROM active_leases")
+      .exec<ActiveLeaseRow>(
+        "SELECT lease_id, ip_hash, call_id, created_at_ms, kill_at_ms, floor_credits_charged, floor_input_sec_charged FROM active_leases",
+      )
       .toArray();
     const activeCount = activeRows.length;
     const ipActiveCount = activeRows.filter((r) => r.ip_hash === params.ipHash).length;
@@ -597,7 +726,7 @@ export class BudgetGuardDO extends DurableObject<AppEnv> {
 
     const existing = this.ctx.storage.sql
       .exec<ActiveLeaseRow>(
-        "SELECT lease_id, ip_hash, call_id, created_at_ms, kill_at_ms FROM active_leases WHERE lease_id = ? AND ip_hash = ?",
+        "SELECT lease_id, ip_hash, call_id, created_at_ms, kill_at_ms, floor_credits_charged, floor_input_sec_charged FROM active_leases WHERE lease_id = ? AND ip_hash = ?",
         params.leaseId,
         params.ipHash,
       )
@@ -631,13 +760,37 @@ export class BudgetGuardDO extends DurableObject<AppEnv> {
     };
   }
 
+  async releaseFailedMintLease(
+    params: ReleaseFailedMintLeaseParams,
+  ): Promise<{ ok: boolean; released: boolean }> {
+    const existing = this.ctx.storage.sql
+      .exec<ActiveLeaseRow>(
+        "SELECT lease_id, ip_hash, call_id, created_at_ms, kill_at_ms, floor_credits_charged, floor_input_sec_charged FROM active_leases WHERE lease_id = ? AND ip_hash = ?",
+        params.leaseId,
+        params.ipHash,
+      )
+      .toArray()[0];
+
+    if (!existing || existing.call_id !== null) {
+      return { ok: false, released: false };
+    }
+
+    this.ctx.storage.sql.exec(
+      "DELETE FROM active_leases WHERE lease_id = ? AND ip_hash = ? AND call_id IS NULL",
+      params.leaseId,
+      params.ipHash,
+    );
+    await this.syncNextAlarm();
+    return { ok: true, released: true };
+  }
+
   async releaseRealtimeLease(params: ReleaseLeaseParams): Promise<ReleaseLeaseResult> {
     const nowMs = params.nowMs ?? Date.now();
     const dayUtc = toDayUtc(nowMs);
 
     const existing = this.ctx.storage.sql
       .exec<ActiveLeaseRow>(
-        "SELECT lease_id, ip_hash, call_id, created_at_ms, kill_at_ms FROM active_leases WHERE lease_id = ? AND ip_hash = ?",
+        "SELECT lease_id, ip_hash, call_id, created_at_ms, kill_at_ms, floor_credits_charged, floor_input_sec_charged FROM active_leases WHERE lease_id = ? AND ip_hash = ?",
         params.leaseId,
         params.ipHash,
       )
@@ -663,6 +816,87 @@ export class BudgetGuardDO extends DurableObject<AppEnv> {
       };
     }
 
+    const priorFloorCredits = Number(existing.floor_credits_charged ?? 0);
+    const priorFloorInputSec = Number(existing.floor_input_sec_charged ?? 0);
+
+    // P1-2 / SEC-P1-2: Unregistered public hangup cannot free slot or cancel alarm at 0 credits
+    // before client_secret expires (created_at_ms + 60_000).
+    if (existing.call_id === null) {
+      const secretExpiryMs = Number(existing.created_at_ms) + CLIENT_SECRET_TTL_MS;
+      const floorDeltaCredits = Math.max(
+        0,
+        round3(UNREGISTERED_HANGUP_FLOOR_CREDITS - priorFloorCredits),
+      );
+      const floorDeltaInputSec = Math.max(
+        0,
+        UNREGISTERED_HANGUP_FLOOR_INPUT_SEC - priorFloorInputSec,
+      );
+
+      if (nowMs < secretExpiryMs) {
+        if (floorDeltaCredits > 0 || floorDeltaInputSec > 0) {
+          this.recordSpendSync(dayUtc, existing.ip_hash, floorDeltaCredits, floorDeltaInputSec);
+        }
+        const lockedKillAtMs = Math.min(Number(existing.kill_at_ms), secretExpiryMs);
+        this.ctx.storage.sql.exec(
+          `UPDATE active_leases
+           SET kill_at_ms = ?,
+               floor_credits_charged = ?,
+               floor_input_sec_charged = ?
+           WHERE lease_id = ? AND ip_hash = ?`,
+          lockedKillAtMs,
+          Math.max(priorFloorCredits, UNREGISTERED_HANGUP_FLOOR_CREDITS),
+          Math.max(priorFloorInputSec, UNREGISTERED_HANGUP_FLOOR_INPUT_SEC),
+          params.leaseId,
+          params.ipHash,
+        );
+        await this.syncNextAlarm();
+        return {
+          ok: false,
+          ended: false,
+          reason: "unregistered_lease_locked",
+          callId: null,
+          creditsRecorded: floorDeltaCredits,
+          retryAfterSec: Math.max(1, Math.ceil((secretExpiryMs - nowMs) / 1000)),
+        };
+      }
+
+      this.ctx.storage.sql.exec(
+        "DELETE FROM active_leases WHERE lease_id = ? AND ip_hash = ?",
+        params.leaseId,
+        params.ipHash,
+      );
+
+      const elapsedSec = Math.min(
+        DEMO_BUDGET_POLICY.SESSION_MAX_DURATION_SEC,
+        Math.max(0, (nowMs - Number(existing.created_at_ms)) / 1000),
+      );
+      const rawInputSec = Math.max(0, params.inputSeconds ?? 0);
+      const rawSlgSec = Math.max(0, params.slgSeconds ?? 0);
+      const boundedInputSec = Math.max(
+        UNREGISTERED_HANGUP_FLOOR_INPUT_SEC,
+        Math.min(rawInputSec, elapsedSec),
+      );
+      const boundedSlgSec = Math.min(rawSlgSec, elapsedSec);
+
+      const totalCredits = round3(
+        (boundedInputSec / 60) * OFFICIAL_CREDIT_RATES_PER_MIN.slr.realtime["iris.5.glance"] +
+          (boundedSlgSec / 60) * OFFICIAL_CREDIT_RATES_PER_MIN.slg.realtime,
+      );
+      const totalInputSec = boundedInputSec + boundedSlgSec;
+      const netCredits = Math.max(0, round3(totalCredits - priorFloorCredits));
+      const netInputSec = Math.max(0, totalInputSec - priorFloorInputSec);
+
+      this.recordSpendSync(dayUtc, existing.ip_hash, netCredits, netInputSec);
+      await this.syncNextAlarm();
+
+      return {
+        ok: true,
+        ended: true,
+        callId: null,
+        creditsRecorded: netCredits,
+      };
+    }
+
     this.ctx.storage.sql.exec(
       "DELETE FROM active_leases WHERE lease_id = ? AND ip_hash = ?",
       params.leaseId,
@@ -675,27 +909,21 @@ export class BudgetGuardDO extends DurableObject<AppEnv> {
     );
     const rawInputSec = Math.max(0, params.inputSeconds ?? 0);
     const rawSlgSec = Math.max(0, params.slgSeconds ?? 0);
-    const inputFloorSec =
-      existing.call_id !== null
-        ? Math.min(
-            DEMO_BUDGET_POLICY.SESSION_MAX_DURATION_SEC,
-            Math.max(5, elapsedSec * 0.5),
-          )
-        : 0;
+    const inputFloorSec = Math.min(
+      DEMO_BUDGET_POLICY.SESSION_MAX_DURATION_SEC,
+      Math.max(5, elapsedSec * 0.5),
+    );
     const boundedInputSec = Math.max(inputFloorSec, Math.min(rawInputSec, elapsedSec));
     const boundedSlgSec = Math.min(rawSlgSec, elapsedSec);
 
     const slrCredits =
       (boundedInputSec / 60) * OFFICIAL_CREDIT_RATES_PER_MIN.slr.realtime["iris.5.glance"];
     const slgCredits = (boundedSlgSec / 60) * OFFICIAL_CREDIT_RATES_PER_MIN.slg.realtime;
-    const creditsRecorded = round3(slrCredits + slgCredits);
+    const totalCredits = round3(slrCredits + slgCredits);
+    const netCredits = Math.max(0, round3(totalCredits - priorFloorCredits));
+    const netInputSec = Math.max(0, boundedInputSec + boundedSlgSec - priorFloorInputSec);
 
-    this.recordSpendSync(
-      dayUtc,
-      existing.ip_hash,
-      creditsRecorded,
-      boundedInputSec + boundedSlgSec,
-    );
+    this.recordSpendSync(dayUtc, existing.ip_hash, netCredits, netInputSec);
 
     await this.syncNextAlarm();
 
@@ -703,7 +931,7 @@ export class BudgetGuardDO extends DurableObject<AppEnv> {
       ok: true,
       ended: true,
       callId: existing.call_id,
-      creditsRecorded,
+      creditsRecorded: netCredits,
     };
   }
 
@@ -713,16 +941,18 @@ export class BudgetGuardDO extends DurableObject<AppEnv> {
     const credits = Math.max(0, params.estimatedCredits);
     const inputSec = Math.max(0, params.estimatedInputSeconds ?? 0);
 
-    const rpm = this.consumeRpmSync(params.ipHash, DEMO_BUDGET_POLICY.DEMO_RPM_LIMIT, nowMs);
-    const ipUsedNow = round3(Number(this.getIpRow(dayUtc, params.ipHash).credits_est));
+    if (!params.skipRpm) {
+      const rpm = this.consumeRpmSync(params.ipHash, DEMO_BUDGET_POLICY.DEMO_RPM_LIMIT, nowMs);
+      const ipUsedNow = round3(Number(this.getIpRow(dayUtc, params.ipHash).credits_est));
 
-    if (!rpm.ok) {
-      return {
-        ok: false,
-        reason: "rpm_limit_exceeded",
-        ipCreditsUsed: ipUsedNow,
-        ipCreditsCap: DEMO_BUDGET_POLICY.IP_DAILY_CREDITS_CAP,
-      };
+      if (!rpm.ok) {
+        return {
+          ok: false,
+          reason: "rpm_limit_exceeded",
+          ipCreditsUsed: ipUsedNow,
+          ipCreditsCap: DEMO_BUDGET_POLICY.IP_DAILY_CREDITS_CAP,
+        };
+      }
     }
 
     const capCheck = this.checkBudgetCapacity(dayUtc, params.ipHash, credits, inputSec);
@@ -875,7 +1105,7 @@ export class BudgetGuardDO extends DurableObject<AppEnv> {
     const dayUtc = toDayUtc(cutoffMs);
     const expired = this.ctx.storage.sql
       .exec<ActiveLeaseRow>(
-        "SELECT lease_id, ip_hash, call_id, created_at_ms, kill_at_ms FROM active_leases WHERE kill_at_ms <= ?",
+        "SELECT lease_id, ip_hash, call_id, created_at_ms, kill_at_ms, floor_credits_charged, floor_input_sec_charged FROM active_leases WHERE kill_at_ms <= ?",
         cutoffMs,
       )
       .toArray();
@@ -886,11 +1116,19 @@ export class BudgetGuardDO extends DurableObject<AppEnv> {
     for (const lease of expired) {
       // Remove lease first so an upstream timeout can never leave a permanent zombie lock
       this.ctx.storage.sql.exec("DELETE FROM active_leases WHERE lease_id = ?", lease.lease_id);
+      const remainingCredits = Math.max(
+        0,
+        round3(FALLBACK_ABANDONED_SESSION_CREDITS - Number(lease.floor_credits_charged ?? 0)),
+      );
+      const remainingInputSec = Math.max(
+        0,
+        FALLBACK_ABANDONED_SESSION_INPUT_SEC - Number(lease.floor_input_sec_charged ?? 0),
+      );
       this.recordSpendSync(
         dayUtc,
         lease.ip_hash,
-        FALLBACK_ABANDONED_SESSION_CREDITS,
-        FALLBACK_ABANDONED_SESSION_INPUT_SEC,
+        remainingCredits,
+        remainingInputSec,
       );
 
       if (lease.call_id && serverKey) {

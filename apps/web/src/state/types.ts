@@ -194,6 +194,7 @@ export interface StartSessionOptions {
   sampleVideoUrl?: string;
   sampleVideoCrop?: 'noaa' | 'center';
   webcamStream?: MediaStream | null;
+  audioTrack?: MediaStreamTrack | null;
   byokKey?: string | null;
   modalities: Array<'slr' | 'slg' | 'asr'>;
 }
