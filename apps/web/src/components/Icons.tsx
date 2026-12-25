@@ -119,7 +119,7 @@ export function StopIcon({ size = 18 }: IconProps) {
 export function PlayIcon({ size = 16 }: IconProps) {
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-      <path d="M7.5 5.5 18.5 12l-11 6.5v-13Z" stroke="currentColor" strokeWidth="1.75" strokeLinejoin="round" />
+      <path d="M7.5 5.5 18.5 12l-11 6.5v-13Z" fill="currentColor" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" />
     </svg>
   );
 }
@@ -216,6 +216,47 @@ export function MenuIcon({ size = 20 }: IconProps) {
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
       <path d="M4 7h16M4 12h16M4 17h16" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+export function SettingsGearIcon({ size = 18 }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <circle cx="12" cy="12" r="3.2" stroke="currentColor" strokeWidth="1.75" />
+      <path
+        d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a1.9 1.9 0 1 1-2.69 2.69l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a1.9 1.9 0 0 1-3.8 0v-.09A1.65 1.65 0 0 0 9.4 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a1.9 1.9 0 1 1-2.69-2.69l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3.6a1.9 1.9 0 0 1 0-3.8h.09A1.65 1.65 0 0 0 5.2 9.4a1.65 1.65 0 0 0-.33-1.82l-.06-.06a1.9 1.9 0 1 1 2.69-2.69l.06.06a1.65 1.65 0 0 0 1.82.33H9.4a1.65 1.65 0 0 0 1-1.51V3.6a1.9 1.9 0 0 1 3.8 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a1.9 1.9 0 1 1 2.69 2.69l-.06.06a1.65 1.65 0 0 0-.33 1.82V9.4a1.65 1.65 0 0 0 1.51 1h.09a1.9 1.9 0 0 1 0 3.8h-.09a1.65 1.65 0 0 0-1.51 1Z"
+        stroke="currentColor"
+        strokeWidth="1.65"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+export function PinIcon({ size = 14 }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <path
+        d="M14.5 4.5 19.5 9.5l-1.4 1.4-1.6-.5-3.4 3.4.7 2.8-1.4 1.4-3.1-3.1-4.3 4.3-1-1 4.3-4.3-3.1-3.1 1.4-1.4 2.8.7 3.4-3.4-.5-1.6 1.4-1.4Z"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+export function WaveformIcon({ size = 22 }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 18" fill="none" aria-hidden="true">
+      <rect className="wave-bar wave-bar-1" x="2" y="6" width="2.2" height="6" rx="1.1" fill="currentColor" />
+      <rect className="wave-bar wave-bar-2" x="6.5" y="3" width="2.2" height="12" rx="1.1" fill="currentColor" />
+      <rect className="wave-bar wave-bar-3" x="11" y="1.5" width="2.2" height="15" rx="1.1" fill="currentColor" />
+      <rect className="wave-bar wave-bar-4" x="15.5" y="4.5" width="2.2" height="9" rx="1.1" fill="currentColor" />
+      <rect className="wave-bar wave-bar-5" x="20" y="7" width="2.2" height="4" rx="1.1" fill="currentColor" />
     </svg>
   );
 }

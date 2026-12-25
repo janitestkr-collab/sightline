@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import type { CSSProperties } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type {
   CaptionScale,
   ContrastMode,
@@ -8,7 +9,7 @@ import type {
   StageMode,
   TargetLanguage,
 } from '../state/types';
-import { MenuIcon, SightlineMarkIcon, SlidersIcon, UploadIcon } from './Icons';
+import { MenuIcon, SettingsGearIcon, SightlineMarkIcon, UploadIcon } from './Icons';
 
 export interface SubNavBarProps {
   exhibits: ExhibitAsset[];
@@ -61,8 +62,15 @@ export function SubNavBar({
 }: SubNavBarProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const settingsWrapRef = useRef<HTMLDivElement | null>(null);
+  const tabListRef = useRef<HTMLDivElement | null>(null);
+  const tabRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [pillMetrics, setPillMetrics] = useState<{ x: number; w: number; ready: boolean }>({
+    x: 0,
+    w: 0,
+    ready: false,
+  });
 
   const isLive =
     sessionPhase === 'active' ||
@@ -70,6 +78,34 @@ export function SubNavBar({
     sessionPhase === 'minting' ||
     sessionPhase === 'waiting' ||
     sessionPhase === 'admitted';
+
+  // Measure active exhibit tab inside the floating capsule for GPU sliding pill (transform-only)
+  const measureActivePill = useCallback(() => {
+    const activeBtn = tabRefs.current.get(activeExhibitId);
+    if (!activeBtn || activeBtn.offsetWidth <= 0) return;
+    setPillMetrics((prev) => {
+      const nextX = activeBtn.offsetLeft;
+      const nextW = activeBtn.offsetWidth;
+      if (prev.ready && prev.x === nextX && prev.w === nextW) return prev;
+      return { x: nextX, w: nextW, ready: true };
+    });
+  }, [activeExhibitId]);
+
+  useLayoutEffect(() => {
+    measureActivePill();
+  }, [measureActivePill, exhibits]);
+
+  useEffect(() => {
+    const listEl = tabListRef.current;
+    if (!listEl || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => measureActivePill());
+    ro.observe(listEl);
+    window.addEventListener('resize', measureActivePill, { passive: true });
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', measureActivePill);
+    };
+  }, [measureActivePill]);
 
   // Close desktop settings popover on Escape or outside click
   useEffect(() => {
@@ -98,10 +134,7 @@ export function SubNavBar({
       ? 'Start Live Session'
       : 'Start Preview';
 
-  // Sole #0066cc Action Blue pill belongs strictly to a forward action:
-  // Explore idle -> Start Live Session / Start Preview; active End Session & Bidirectional -> quiet outline pill
-  const useActionBlueCta = !isLive && stageMode === 'explore';
-
+  const useVelvetSessionCta = !isLive && stageMode === 'explore';
   const hasSettingsBadge = contrastMode === 'theater' || byokActive || targetLanguage !== 'en';
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -111,49 +144,96 @@ export function SubNavBar({
   };
 
   const handleTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
+    if (e.key === 'Home') {
+      e.preventDefault();
+      const first = exhibits[0];
+      if (first) {
+        onSelectExhibit(first.id);
+        tabRefs.current.get(first.id)?.focus();
+      }
+      return;
+    }
+    if (e.key === 'End') {
+      e.preventDefault();
+      const last = exhibits[exhibits.length - 1];
+      if (last) {
+        onSelectExhibit(last.id);
+        tabRefs.current.get(last.id)?.focus();
+      }
+      return;
+    }
     if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
     e.preventDefault();
     const delta = e.key === 'ArrowRight' ? 1 : -1;
     const next = exhibits[(index + delta + exhibits.length) % exhibits.length];
-    if (next) onSelectExhibit(next.id);
+    if (next) {
+      onSelectExhibit(next.id);
+      tabRefs.current.get(next.id)?.focus();
+    }
   };
+
+  const tabPillVars = {
+    '--tab-pill-x': `${pillMetrics.x}px`,
+    '--tab-pill-w': `${pillMetrics.w}px`,
+  } as CSSProperties;
 
   return (
     <header className="subnav">
       <div className="subnav-inner">
         <div className="brand-group">
           <span className="brand-mark">
-            <SightlineMarkIcon size={22} />
+            <SightlineMarkIcon size={20} />
           </span>
           <h1 className="brand-heading" id="sightline-main-heading" tabIndex={-1}>
             <span className="brand-title">Sightline</span>
-            <span className="brand-tagline">Spatial ASL for visual exhibits</span>
+            <span className="visually-hidden"> Spatial ASL for visual exhibits</span>
           </h1>
         </div>
 
         <nav className="subnav-center" aria-label="Exhibits">
-          <div
-            className="exhibit-tabs subnav-desktop-only"
-            role="tablist"
-            aria-label="Museum and custom exhibits"
-          >
-            {exhibits.map((item, idx) => {
-              const selected = item.id === activeExhibitId;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  role="tab"
-                  className="exhibit-tab"
-                  aria-selected={selected}
-                  tabIndex={selected ? 0 : -1}
-                  onClick={() => onSelectExhibit(item.id)}
-                  onKeyDown={(e) => handleTabKeyDown(e, idx)}
-                >
-                  {item.shortLabel}
-                </button>
-              );
-            })}
+          <div className="exhibit-switch-pill subnav-desktop-only">
+            <div
+              ref={tabListRef}
+              className="exhibit-tabs"
+              role="tablist"
+              aria-label="Museum and custom exhibits"
+              data-pill-ready={pillMetrics.ready ? 'true' : 'false'}
+              style={tabPillVars}
+            >
+              {pillMetrics.ready ? <span className="exhibit-sliding-pill" aria-hidden="true" /> : null}
+              {exhibits.map((item, idx) => {
+                const selected = item.id === activeExhibitId;
+                return (
+                  <button
+                    key={item.id}
+                    ref={(el) => {
+                      if (el) tabRefs.current.set(item.id, el);
+                      else tabRefs.current.delete(item.id);
+                    }}
+                    type="button"
+                    role="tab"
+                    className="exhibit-tab-btn"
+                    aria-selected={selected}
+                    tabIndex={selected ? 0 : -1}
+                    onClick={() => onSelectExhibit(item.id)}
+                    onKeyDown={(e) => handleTabKeyDown(e, idx)}
+                  >
+                    {item.shortLabel}
+                  </button>
+                );
+              })}
+            </div>
+
+            <span className="capsule-divider" aria-hidden="true" />
+
+            <button
+              type="button"
+              className="capsule-upload-btn"
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <UploadIcon size={14} />
+              <span>Upload</span>
+            </button>
           </div>
 
           <select
@@ -177,21 +257,12 @@ export function SubNavBar({
             aria-label="Upload slide, diagram, or PDF"
             onChange={handleFileChange}
           />
-          <button
-            type="button"
-            className="btn-pearl subnav-desktop-only"
-            onClick={() => fileInputRef.current?.click()}
-          >
-            <UploadIcon size={15} />
-            <span>Upload</span>
-          </button>
         </nav>
 
-        {/* PRUNE-5: <=7 desktop SubNav controls total (3 tabs + Upload + Aa + Settings + Session CTA) */}
         <div className="subnav-controls">
           <button
             type="button"
-            className="btn-pearl subnav-desktop-only tabular-nums"
+            className="btn-matte-pill subnav-scale-pill subnav-desktop-only tabular-nums"
             aria-label={`Caption text size ${captionScale} pixels. Activate to change.`}
             onClick={onCycleCaptionScale}
           >
@@ -201,7 +272,7 @@ export function SubNavBar({
           <div className="subnav-settings-wrap subnav-desktop-only" ref={settingsWrapRef}>
             <button
               type="button"
-              className="btn-pearl"
+              className="subnav-settings-btn"
               data-active={hasSettingsBadge ? 'true' : 'false'}
               aria-expanded={settingsOpen}
               aria-haspopup="menu"
@@ -209,8 +280,8 @@ export function SubNavBar({
               aria-label="Display, language, and API key settings"
               onClick={() => setSettingsOpen((prev) => !prev)}
             >
-              <SlidersIcon size={15} />
-              <span>{byokActive ? 'API Active' : 'Display & API'}</span>
+              <SettingsGearIcon size={18} />
+              {hasSettingsBadge ? <span className="settings-active-dot" aria-hidden="true" /> : null}
             </button>
 
             {settingsOpen ? (
@@ -271,7 +342,7 @@ export function SubNavBar({
 
           <button
             type="button"
-            className={`${useActionBlueCta ? 'btn-primary-pill' : 'btn-outline-pill'} subnav-desktop-only`}
+            className={`${useVelvetSessionCta ? 'btn-primary-pill' : 'btn-outline-pill'} subnav-desktop-only`}
             disabled={guardrailBlocked && !isLive}
             onClick={onToggleLiveSession}
           >
@@ -280,7 +351,7 @@ export function SubNavBar({
 
           <button
             type="button"
-            className="btn-pearl mobile-menu-trigger"
+            className="subnav-settings-btn mobile-menu-trigger"
             aria-expanded={mobileMenuOpen}
             aria-controls="mobile-controls-sheet"
             aria-label="Workspace settings and live controls"
@@ -295,7 +366,7 @@ export function SubNavBar({
         <div id="mobile-controls-sheet" className="mobile-controls-sheet">
           <button
             type="button"
-            className="btn-pearl"
+            className="btn-matte-pill"
             onClick={() => {
               setMobileMenuOpen(false);
               fileInputRef.current?.click();
@@ -306,14 +377,14 @@ export function SubNavBar({
           </button>
           <button
             type="button"
-            className="btn-pearl tabular-nums"
+            className="btn-matte-pill tabular-nums"
             onClick={onCycleCaptionScale}
           >
             Aa {captionScale}px
           </button>
           <button
             type="button"
-            className="btn-pearl tabular-nums"
+            className="btn-matte-pill tabular-nums"
             aria-pressed={contrastMode === 'theater'}
             onClick={onToggleContrast}
           >
@@ -333,7 +404,7 @@ export function SubNavBar({
           </select>
           <button
             type="button"
-            className="btn-pearl"
+            className="btn-matte-pill"
             data-active={byokActive ? 'true' : 'false'}
             onClick={() => {
               setMobileMenuOpen(false);

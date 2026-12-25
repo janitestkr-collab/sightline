@@ -40,7 +40,7 @@ export function ScopeFooter({ attribution }: ScopeFooterProps) {
     <footer className="scope-footer">
       <div className="scope-footer-inner">
         <p className="scope-footer-line">
-          Exhibit source: {attribution.author} ({attribution.license}, {attribution.date}).
+          Sightline Spatial ASL Studio | {attribution.author} ({attribution.license}, {attribution.date})
           {attribution.sourceUrl ? (
             <>
               {' '}
@@ -49,9 +49,7 @@ export function ScopeFooter({ attribution }: ScopeFooterProps) {
               </a>
             </>
           ) : null}
-        </p>
-        <p className="scope-footer-line">
-          Scope: Educational and museum spatial ASL communication powered by Sign-Speak IRIS 5; not intended for medical emergencies, clinical diagnosis, life-critical equipment, credit underwriting, or law enforcement (Sign-Speak Terms §3.5).
+          {' '}| Sign-Speak IRIS 5 educational use only (Terms §3.5).
         </p>
       </div>
     </footer>

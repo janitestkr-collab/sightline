@@ -1,3 +1,4 @@
+import type { CSSProperties } from 'react';
 import { useMemo, useState } from 'react';
 import type {
   EngineSessionSnapshot,
@@ -137,21 +138,34 @@ export function CaptionKaraokeRail({
               ))}
             </p>
           ) : (
-            <p className="caption-live-line">
-              {visibleSegments.map((seg) => (
-                <span
-                  key={seg.id}
-                  className={
-                    seg.state === 'tentative'
-                      ? 'caption-segment-tentative'
-                      : seg.state === 'finalizing'
-                        ? 'caption-segment-finalizing'
-                        : 'caption-segment-final'
-                  }
-                >
-                  {seg.text}{' '}
-                </span>
-              ))}
+            <p className="caption-live-line" key={fullText}>
+              {visibleSegments.map((seg) => {
+                const segWords = seg.text.trim().split(/\s+/).filter(Boolean);
+                return (
+                  <span
+                    key={seg.id}
+                    className={
+                      seg.state === 'tentative'
+                        ? 'caption-segment-tentative'
+                        : seg.state === 'finalizing'
+                          ? 'caption-segment-finalizing'
+                          : 'caption-segment-final'
+                    }
+                  >
+                    {segWords.map((word, wordIdx) => (
+                      <span
+                        key={`${seg.id}-${wordIdx}`}
+                        className="caption-word-tok"
+                        data-tok-reveal="true"
+                        style={{ '--tok-i': Math.min(wordIdx, 7) } as CSSProperties}
+                      >
+                        {word}
+                        {'\u00A0'}
+                      </span>
+                    ))}
+                  </span>
+                );
+              })}
             </p>
           )}
 

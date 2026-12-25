@@ -1,113 +1,196 @@
-/* Hallmark v2.0.0 | theme: Apple (by request) | genre: modern-minimal | posture: restrained | surface: absolute | nav: sub-nav-frosted | footer: calm-scope-strip | signature: spatial-asl-stage */
-/* Critique: Strict Apple DESIGN.md dual-polarity gallery (zero gradients, zero shadows, weight 500 absent, WCAG AAA 14.91:1 to 21.00:1). */
-/* Hallmark · waive 7b · surface: absolute · Apple DESIGN.md locks surface-black #000000 for 21:1 WCAG AAA live caption rail and Theater Mode */
-/* Hallmark · waive 29 · nav: sub-nav-frosted · Apple sub-nav frosted parchment chrome keeps Sightline exhibit controls legible over the dark stage with reduced-transparency fallback */
+/* Hallmark v2.0.0 | theme: Architectural Matte Dark Studio | genre: modern-minimal | posture: restrained | surface: absolute | nav: floating-matte-capsule | footer: calm-scope-strip | signature: spatial-asl-stage */
+/* Critique: 5-tier obsidian-slate matte studio (#090b10 -> #293347), velvet sky-blue pill CTAs (#74b3ff/#06111f AAA >=8.8:1), warm cream editorial card (#f2eee5/#11161f AAA >=14.2:1), M3 Expressive linear() physics, zero inset bevels, zero >=700 weights. */
+/* Hallmark · waive 7b · surface: absolute · Architectural Matte Studio reserves --color-surface-black #000000 strictly for 21:1 WCAG AAA Theater Mode and exhibit spotlight dimming */
+/* Hallmark · waive 29 · nav: floating-matte-capsule · Architectural matte frosted studio header, stage pills, and floating action dock use translucent slate blur with opaque prefers-reduced-transparency fallbacks */
 
 :root {
-  /* Locked Apple DESIGN.md exact color tokens */
-  --color-primary: #0066cc;
-  --color-primary-aaa: #004499;
-  --color-primary-focus: #0071e3;
-  --color-primary-on-dark: #2997ff;
-  --color-ink: #1d1d1f;
-  --color-body: #1d1d1f;
-  --color-body-on-dark: #ffffff;
-  --color-body-muted: #cccccc;
-  --color-ink-muted-80: #333333;
-  --color-ink-muted-48: #7a7a7a;
-  --color-divider-soft: #f0f0f0;
-  --color-hairline: #e0e0e0;
-  --color-canvas: #ffffff;
-  --color-canvas-parchment: #f5f5f7;
-  --color-muted-surface: #f5f5f7;
-  --color-surface-pearl: #fafafc;
-  --color-surface-tile-1: #272729;
-  --color-surface-tile-2: #2a2a2c;
-  --color-surface-tile-3: #252527;
+  color-scheme: dark;
+
+  /* 1. 5-Tier Architectural Matte Obsidian-Slate Palette */
+  --t0-canvas: #090b10;
+  --t1-surface: #11151e;
+  --t2-elevated: #171d2a;
+  --t3-interactive: #202838;
+  --t4-pressed: #293347;
+  --stage-floor: #0c1018;
   --color-surface-black: #000000;
-  --color-surface-chip-translucent: rgba(210, 210, 215, 0.64);
-  --color-on-primary: #ffffff;
-  --color-on-dark: #ffffff;
 
-  /* Derived surface overlays strictly from Apple palette (no gradients, no shadows) */
-  --color-subnav-frosted: rgba(245, 245, 247, 0.80);
-  --color-dark-control-bg: rgba(39, 39, 41, 0.92);
-  --color-dark-hairline: rgba(255, 255, 255, 0.16);
-  --color-dark-hairline-strong: rgba(255, 255, 255, 0.28);
-  --color-backdrop-scrim: rgba(0, 0, 0, 0.56);
-  --color-selection-bg: rgba(0, 102, 204, 0.18);
-  --color-selection-bg-dark: rgba(41, 151, 255, 0.32);
-  --color-spotlight-mask: rgba(0, 0, 0, 0.65);
+  /* 2. Soft 360-deg Matte Hairlines & External Ambient Elevation (ZERO inset bevels) */
+  --hairline: rgba(232, 240, 255, 0.08);
+  --hairline-strong: rgba(232, 240, 255, 0.16);
+  --matte-ring: 0 0 0 1px rgba(232, 240, 255, 0.08);
+  --matte-ring-strong: 0 0 0 1px rgba(232, 240, 255, 0.16);
+  --matte-ring-active: 0 0 0 1.5px rgba(116, 179, 255, 0.56);
+  --matte-ring-danger: 0 0 0 1px rgba(232, 92, 85, 0.36);
 
-  /* Stage surface dynamic variables (switched cleanly by 21:1 Theater Mode) */
-  --stage-bg: var(--color-surface-tile-1);
-  --stage-panel-bg: var(--color-surface-tile-2);
-  --stage-frame-bg: var(--color-surface-tile-3);
-  --caption-rail-bg: var(--color-surface-black);
+  --glass-dock: rgba(15, 19, 28, 0.86);
+  --glass-pill: rgba(15, 19, 28, 0.82);
+  --glass-pill-hover: rgba(23, 29, 42, 0.92);
+  --glass-header: rgba(9, 11, 16, 0.86);
+  --scrim: rgba(4, 6, 12, 0.72);
+
+  --shadow-stage: 0 24px 60px -16px rgba(2, 5, 12, 0.72), 0 4px 16px rgba(2, 5, 12, 0.42);
+  --shadow-card: 0 16px 42px -12px rgba(2, 5, 12, 0.62), 0 3px 10px rgba(2, 5, 12, 0.34);
+  --shadow-float: 0 14px 36px -8px rgba(2, 5, 12, 0.68), 0 3px 10px rgba(2, 5, 12, 0.38);
+  --shadow-cta: 0 8px 22px -6px rgba(2, 6, 16, 0.56), 0 2px 6px rgba(2, 6, 16, 0.34);
+  --shadow-sheet: 0 -20px 56px rgba(2, 5, 12, 0.72);
+  --shadow-drawer: -20px 0 56px rgba(2, 5, 12, 0.72);
+
+  /* 3. WCAG AAA Obsidian-Slate Text Ink */
+  --ink-1: #f0f4fa;
+  --ink-2: #a5b2c7;
+  --ink-3: #7d8da6;
+
+  /* 4. Velvet Matte Sky-Blue Accent (on-sky/accent-sky = 9.1:1 AAA) */
+  --accent-sky: #74b3ff;
+  --accent-sky-hover: #87bfff;
+  --accent-sky-press: #5d9ef0;
+  --on-sky: #06111f;
+  --sky-tint-bg: rgba(116, 179, 255, 0.16);
+  --sky-selection-bg: rgba(116, 179, 255, 0.28);
+  --live-emerald: #4ade80;
+  --danger-ink: #ffb4ae;
+  --danger-tint: rgba(232, 92, 85, 0.16);
+
+  /* 5. Warm Matte Cream Editorial Card (Bidirectional Right Panel ONLY — >=14.2:1 AAA) */
+  --cream-surface: #f2eee5;
+  --cream-card-inner: #eae4d8;
+  --cream-pill-bg: #e7e1d4;
+  --cream-pill-hover: #ddd6c6;
+  --cream-pill-press: #d2cab8;
+  --cream-ink: #11161f;
+  --cream-muted: #4b5565;
+  --cream-rule: rgba(17, 22, 31, 0.12);
+  --cream-ring: 0 0 0 1px rgba(17, 22, 31, 0.13);
+  --cream-diff-bg: rgba(116, 179, 255, 0.24);
+  --cream-diff-ink: #0a2d5e;
+  --cream-selection-bg: rgba(116, 179, 255, 0.30);
+
+  /* 6. Stage & Exhibit SVG Token Aliases (preserves untouched exhibit SVG overlays) */
+  --color-body-on-dark: var(--ink-1);
+  --color-body-muted: var(--ink-2);
+  --color-primary-on-dark: var(--accent-sky);
+  --color-primary: var(--accent-sky);
+  --color-dark-control-bg: var(--glass-pill);
+  --color-dark-hairline: var(--hairline);
+  --color-dark-hairline-strong: var(--hairline-strong);
+  --stage-bg: var(--t1-surface);
+  --stage-panel-bg: var(--t2-elevated);
+  --stage-frame-bg: var(--stage-floor);
+  --caption-rail-bg: var(--t1-surface);
   --caption-size: 22px;
 
-  /* Typography — SF Pro Display / SF Pro Text + Inter fallback (weights 300/400/600/700 ONLY) */
-  --font-display: "SF Pro Display", system-ui, -apple-system, BlinkMacSystemFont, "Inter", sans-serif;
-  --font-text: "SF Pro Text", system-ui, -apple-system, BlinkMacSystemFont, "Inter", sans-serif;
+  /* 7. Typography (weights 400 / 500 / 600 strictly — ZERO >= 700) */
+  --font-display: "SF Pro Display", "Inter", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-text: "SF Pro Text", "Inter", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
 
-  --weight-light: 300;
   --weight-regular: 400;
+  --weight-medium: 500;
   --weight-semibold: 600;
-  --weight-bold: 700;
 
-  /* Type scale */
-  --text-hero: 56px;
-  --text-display-lg: 40px;
-  --text-display-md: 34px;
-  --text-lead: 28px;
-  --text-lead-airy: 24px;
-  --text-tagline: 21px;
-  --text-button-large: 18px;
-  --text-body: 17px;
+  --text-lead: 26px;
+  --text-tagline: 20px;
+  --text-body: 16px;
+  --text-control: 14px;
   --text-caption: 14px;
   --text-fine-print: 12px;
-  --text-micro-legal: 10px;
 
-  /* Spacing scale (8px grid) */
+  /* 8. Complete Spacing Scale */
+  --space-2xs: 2px;
   --space-xxs: 4px;
+  --space-6: 6px;
   --space-xs: 8px;
+  --space-10: 10px;
   --space-sm: 12px;
-  --space-md: 17px;
+  --space-14: 14px;
+  --space-md: 16px;
+  --space-20: 20px;
   --space-lg: 24px;
   --space-xl: 32px;
   --space-xxl: 48px;
-  --space-section: 80px;
+  --stage-gutter: clamp(16px, 2.5vw, 32px);
 
-  /* Radius grammar — strictly locked (no in-between values) */
-  --radius-none: 0px;
-  --radius-xs: 5px;
-  --radius-sm: 8px;
-  --radius-md: 11px;
-  --radius-lg: 18px;
+  /* 9. Architectural Radius Grammar */
+  --radius-xs: 6px;
+  --radius-sm: 10px;
+  --radius-md: 14px;
+  --radius-lg: 20px;
+  --radius-card: 22px;
+  --radius-stage: 24px;
   --radius-pill: 9999px;
   --radius-full: 9999px;
 
-  /* Layout measurements */
-  --container-max: 1440px;
-  --reading-max: 980px;
-  --subnav-height: 52px;
+  /* 10. Layout Measurements */
+  --container-max: 1360px;
+  --reading-max: 960px;
+  --subnav-height: 60px;
   --touch-min: 44px;
 
-  /* Motion — 60fps compositor-only (transform + opacity) */
-  --ease-apple: cubic-bezier(0.22, 1, 0.36, 1);
-  --ease-press: cubic-bezier(0.16, 1, 0.3, 1);
-  --dur-press: 120ms;
-  --dur-spotlight: 180ms;
-  --dur-glide: 240ms;
+  /* 11. M3 Expressive Spatial vs Effects Motion Physics (cubic-bezier fallback -> linear() promotion below) */
+  --spring-spatial-fast: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-spatial-fast: 220ms;
+  --spring-spatial-default: cubic-bezier(0.32, 0.72, 0, 1);
+  --dur-spatial-default: 320ms;
+  --spring-spatial-expressive: cubic-bezier(0.22, 1.04, 0.36, 1);
+  --dur-spatial-expressive: 280ms;
+  --spring-effects: cubic-bezier(0.2, 0, 0, 1);
+  --dur-effects-fast: 120ms;
+  --dur-effects-default: 180ms;
+  --ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --dur-exit-fast: 130ms;
+  --dur-exit-default: 170ms;
+  --dur-sheet-out: 210ms;
+
+  /* Area-Proportional Tactile Press & Reduced-Motion Crossfade */
+  --press-sm: 0.94;
+  --press-md: 0.97;
+  --press-lg: 0.985;
+  --dur-tap: 110ms;
+  --dur-rm-fade: 130ms;
 }
 
-/* 21:1 High-Contrast Theater Mode — pure black stage & crisp hairlines */
+@supports (animation-timing-function: linear(0, 1)) {
+  :root {
+    /* Spatial Fast: k=800 zeta=0.80 peak=1.015 */
+    --spring-spatial-fast: linear(
+      0, 0.118 7.1%, 0.347 14.3%, 0.573 21.4%, 0.752 28.6%, 0.875 35.7%,
+      0.951 42.9%, 0.991 50%, 1.010 57.1%, 1.015 64.3%, 1.014 71.4%,
+      1.011 78.6%, 1.007 85.7%, 1.004 92.9%, 1
+    );
+    --dur-spatial-fast: 280ms;
+    /* Spatial Default: k=380 zeta=0.88 peak=1.003 */
+    --spring-spatial-default: linear(
+      0, 0.103 7.1%, 0.303 14.3%, 0.506 21.4%, 0.674 28.6%, 0.798 35.7%,
+      0.883 42.9%, 0.937 50%, 0.970 57.1%, 0.988 64.3%, 0.997 71.4%,
+      1.001 78.6%, 1.003 85.7%, 1.003 92.9%, 1
+    );
+    --dur-spatial-default: 380ms;
+    /* Spatial Expressive: k=460 zeta=0.68 peak=1.054 (low-frequency pin confirmations only) */
+    --spring-spatial-expressive: linear(
+      0, 0.141 7.1%, 0.414 14.3%, 0.678 21.4%, 0.872 28.6%, 0.988 35.7%,
+      1.041 42.9%, 1.054 50%, 1.047 57.1%, 1.032 64.3%, 1.017 71.4%,
+      1.007 78.6%, 1.001 85.7%, 0.998 92.9%, 1
+    );
+    --dur-spatial-expressive: 400ms;
+    /* Effects: zeta=1.00 peak=1.000 (Zero Overshoot — opacity, color, background-color) */
+    --spring-effects: linear(
+      0, 0.228 12.5%, 0.537 25%, 0.751 37.5%, 0.874 50%,
+      0.939 62.5%, 0.971 75%, 0.987 87.5%, 1
+    );
+  }
+}
+
+/* 21:1 High-Contrast Theater Mode — pure #000000 canvas, stage, and caption card */
 [data-contrast="theater"] {
+  --t0-canvas: var(--color-surface-black);
   --stage-bg: var(--color-surface-black);
   --stage-panel-bg: var(--color-surface-black);
   --stage-frame-bg: var(--color-surface-black);
-  --color-dark-hairline: var(--color-body-muted);
-  --color-dark-hairline-strong: var(--color-body-on-dark);
+  --caption-rail-bg: var(--color-surface-black);
+  --hairline: rgba(240, 244, 250, 0.38);
+  --hairline-strong: rgba(240, 244, 250, 0.72);
+  --matte-ring: 0 0 0 1.5px rgba(240, 244, 250, 0.44);
+  --matte-ring-strong: 0 0 0 1.5px rgba(240, 244, 250, 0.72);
 }
 
 [data-caption-scale="17"] {

@@ -169,7 +169,7 @@ export function ByokModal({
                 Clear Session Key
               </button>
             ) : null}
-            <button type="submit" className="utility-commit">
+            <button type="submit" className="utility-commit-btn">
               {trimmed ? 'Save Session Key' : 'Use Shared Pool'}
             </button>
           </div>

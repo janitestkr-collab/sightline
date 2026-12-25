@@ -84,6 +84,8 @@ export function ExhibitStageOverlay({
   vectorAnnotations,
 }: ExhibitStageOverlayProps) {
   const maskId = useId();
+  const plateMaskId = useId();
+  const plateGradId = useId();
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [draggingPinId, setDraggingPinId] = useState<string | null>(null);
   const dragMovedRef = useRef<boolean>(false);
@@ -200,27 +202,27 @@ export function ExhibitStageOverlay({
 
   const pillW = compactMobile
     ? Math.min(540, Math.max(260, Math.round(Math.max(titleLen * 23, subLen * 17.5) + 48)))
-    : Math.min(360, Math.max(150, Math.round(Math.max(titleLen * 10.6, subLen * 8.4) + 28)));
-  const pillH = compactMobile ? (hasSub ? 104 : 62) : hasSub ? 54 : 34;
+    : Math.min(380, Math.max(176, Math.round(Math.max(titleLen * 10.8, subLen * 8.4) + 34)));
+  const pillH = compactMobile ? (hasSub ? 104 : 62) : hasSub ? 76 : 56;
 
   const minBoundX = compactMobile ? MOBILE_VIEW_X + 16 : 20;
   const maxBoundX = compactMobile ? MOBILE_VIEW_X + MOBILE_VIEW_W - 16 - pillW : VIEW_W - 20 - pillW;
   const preferRight = activePin.x < 0.48;
   const rawPillX = preferRight
-    ? pinPx + (compactMobile ? 46 : 28)
-    : pinPx - (compactMobile ? 46 : 28) - pillW;
+    ? pinPx + (compactMobile ? 46 : 32)
+    : pinPx - (compactMobile ? 46 : 32) - pillW;
   const pillX = Math.round(Math.min(maxBoundX, Math.max(minBoundX, rawPillX)));
 
-  const rawPillY = pinPy < (compactMobile ? 180 : 120)
-    ? pinPy + (compactMobile ? 48 : 30)
-    : pinPy - pillH - (compactMobile ? 42 : 24);
+  const rawPillY = pinPy < (compactMobile ? 180 : 140)
+    ? pinPy + (compactMobile ? 48 : 32)
+    : pinPy - pillH - (compactMobile ? 42 : 26);
   const pillY = Math.round(Math.min(VIEW_H - pillH - 20, Math.max(18, rawPillY)));
 
   const textPadX = compactMobile ? 22 : 14;
-  const titleY = pillY + (compactMobile ? 44 : 23);
-  const subY = pillY + (compactMobile ? 84 : 43);
+  const titleY = pillY + (compactMobile ? 44 : 44);
+  const subY = pillY + (compactMobile ? 84 : 64);
 
-  const hitRadius = compactMobile ? 86 : 36;
+  const hitRadius = compactMobile ? 104 : 36;
 
   return (
     <svg
@@ -238,6 +240,19 @@ export function ExhibitStageOverlay({
           <rect x="-800" y="-200" width={VIEW_W + 1600} height={VIEW_H + 400} fill="white" />
           <circle cx={pinPx} cy={pinPy} r={spotR} fill="black" />
         </mask>
+        {exhibit.sourceKind === 'builtin' && !compactMobile ? (
+          <>
+            <linearGradient id={plateGradId} x1="0" y1="0" x2="1" y2="0">
+              <stop offset="0%" stopColor="black" />
+              <stop offset="7%" stopColor="white" />
+              <stop offset="93%" stopColor="white" />
+              <stop offset="100%" stopColor="black" />
+            </linearGradient>
+            <mask id={plateMaskId}>
+              <rect x="0" y="0" width={VIEW_W} height={VIEW_H} fill={`url(#${plateGradId})`} />
+            </mask>
+          </>
+        ) : null}
       </defs>
 
       {/* High-resolution museum exhibit plate or uploaded slide/PDF (meet for custom uploads so portrait PDFs never crop) */}
@@ -248,6 +263,7 @@ export function ExhibitStageOverlay({
         width={VIEW_W}
         height={VIEW_H}
         preserveAspectRatio={exhibit.sourceKind === 'custom' ? 'xMidYMid meet' : 'xMidYMid slice'}
+        mask={exhibit.sourceKind === 'builtin' && !compactMobile ? `url(#${plateMaskId})` : undefined}
       />
 
       {/* Crisp geometric exhibit-specific vector annotations (hidden on compactMobile <=640px) */}
@@ -289,7 +305,7 @@ export function ExhibitStageOverlay({
         pointerEvents="none"
       />
 
-      {/* Active pin floating concise callout label with crisp dark backing pill */}
+      {/* Active pin floating concise callout label with crisp matte backing pill */}
       <g pointerEvents="none">
         <rect
           className="exhibit-pin-label-bg"
@@ -297,8 +313,28 @@ export function ExhibitStageOverlay({
           y={pillY}
           width={pillW}
           height={pillH}
-          rx={compactMobile ? 14 : 8}
+          rx={compactMobile ? 16 : 12}
         />
+        {!compactMobile ? (
+          <>
+            <rect
+              className="exhibit-pin-badge-bg"
+              x={pillX + textPadX}
+              y={pillY + 10}
+              width={48}
+              height={18}
+              rx={5}
+            />
+            <text
+              x={pillX + textPadX + 24}
+              y={pillY + 23}
+              textAnchor="middle"
+              className="exhibit-pin-badge-text"
+            >
+              Pin {activePin.index}
+            </text>
+          </>
+        ) : null}
         <text x={pillX + textPadX} y={titleY} textAnchor="start" className="exhibit-pin-label">
           {activePin.title}
         </text>
@@ -309,7 +345,7 @@ export function ExhibitStageOverlay({
         ) : null}
       </g>
 
-      {/* Clickable & draggable normalized spatial pins (>=44x44px hit target at 360px+) */}
+      {/* Clickable & draggable normalized spatial pins (>=44x44px hit target at 360px/390px/1440px) */}
       {exhibit.pins.map((pin) => {
         const cx = Math.round(pin.x * VIEW_W);
         const cy = Math.round(pin.y * VIEW_H);
@@ -339,6 +375,9 @@ export function ExhibitStageOverlay({
             }}
           >
             <circle cx={cx} cy={cy} r={hitRadius} fill="transparent" />
+            {isActive ? (
+              <circle className="exhibit-pin-halo" cx={cx} cy={cy} r={visibleR + (compactMobile ? 12 : 8)} />
+            ) : null}
             <circle className="exhibit-pin-circle" cx={cx} cy={cy} r={visibleR} />
             <text className="exhibit-pin-number" x={cx} y={cy}>
               {pin.index}
