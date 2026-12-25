@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { trapSheetFocus } from '../state/modal-slice';
 import { CloseIcon } from './Icons';
 
 export interface ConsentSheetProps {
@@ -20,6 +21,11 @@ export function ConsentSheet({
 
   // Sync native <dialog>.showModal() + Safari light-dismiss backdrop fallback (Modern Web Guidance)
   useEffect(() => {
+    if (!open || !dialogRef.current) return;
+    return trapSheetFocus(dialogRef.current);
+  }, [open]);
+
+  useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
 
@@ -28,6 +34,11 @@ export function ConsentSheet({
     } else if (!open && dialog.open) {
       dialog.close();
     }
+  }, [open]);
+
+  useEffect(() => {
+    if (!open || !dialogRef.current) return;
+    return trapSheetFocus(dialogRef.current);
   }, [open]);
 
   useEffect(() => {

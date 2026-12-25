@@ -137,7 +137,8 @@ describe('Sightline v2.0 5-Exhibit STEM Library & EULA §3.5 safety parity', () 
     ]);
 
     const jwst = BUILTIN_EXHIBITS.find((e) => e.id === 'jwst-optics')!;
-    expect(jwst.plateImage).toBe('/exhibits/jwst-optics.jpg');
+    expect(jwst.plateImage).toBe('/exhibits/jwst-optics.webp');
+    expect(jwst.plateFallbackImage).toBe('/exhibits/jwst-optics.jpg');
     expect(jwst.pins.map((p) => [p.id, p.x, p.y])).toEqual([
       ['jwst-primary', 0.32, 0.36],
       ['jwst-secondary', 0.11, 0.44],
@@ -146,7 +147,8 @@ describe('Sightline v2.0 5-Exhibit STEM Library & EULA §3.5 safety parity', () 
     ]);
 
     const dna = BUILTIN_EXHIBITS.find((e) => e.id === 'dna-replication')!;
-    expect(dna.plateImage).toBe('/exhibits/dna-replication.jpg');
+    expect(dna.plateImage).toBe('/exhibits/dna-replication.webp');
+    expect(dna.plateFallbackImage).toBe('/exhibits/dna-replication.jpg');
     expect(dna.pins.map((p) => [p.id, p.x, p.y])).toEqual([
       ['dna-helicase', 0.27, 0.46],
       ['dna-leading', 0.43, 0.30],

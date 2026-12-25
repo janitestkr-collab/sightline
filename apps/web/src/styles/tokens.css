@@ -1,7 +1,23 @@
 /* Hallmark v2.0.0 | theme: Architectural Matte Dark Studio | genre: modern-minimal | posture: restrained | surface: absolute | nav: floating-matte-capsule | footer: calm-scope-strip | signature: spatial-asl-stage */
-/* Critique: 5-tier obsidian-slate matte studio (#090b10 -> #293347), velvet sky-blue pill CTAs (#74b3ff/#06111f AAA >=8.8:1), warm cream editorial card (#f2eee5/#11161f AAA >=14.2:1), M3 Expressive linear() physics, zero inset bevels, zero >=700 weights. */
+/* Critique: 5-tier obsidian-slate matte studio (#090b10 -> #293347), velvet sky-blue pill CTAs (#74b3ff/#06111f AAA >=8.8:1), warm cream editorial card (#f2eee5/#11161f AAA >=14.2:1), M3 Expressive linear() physics, self-hosted Inter WOFF2, zero inset bevels, zero >=700 weights. */
 /* Hallmark · waive 7b · surface: absolute · Architectural Matte Studio reserves --color-surface-black #000000 strictly for 21:1 WCAG AAA Theater Mode and exhibit spotlight dimming */
 /* Hallmark · waive 29 · nav: floating-matte-capsule · Architectural matte frosted studio header, stage pills, and floating action dock use translucent slate blur with opaque prefers-reduced-transparency fallbacks */
+
+@font-face {
+  font-family: "Inter";
+  src: url("/fonts/inter-400.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Inter";
+  src: url("/fonts/inter-600.woff2") format("woff2");
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
 
 :root {
   color-scheme: dark;
@@ -15,7 +31,7 @@
   --stage-floor: #0c1018;
   --color-surface-black: #000000;
 
-  /* 2. Soft 360-deg Matte Hairlines & External Ambient Elevation (ZERO inset bevels) */
+  /* 2. Soft 360-deg Matte Hairlines & Single-Layer Calm Ambient Elevation (ZERO inset bevels) */
   --hairline: rgba(232, 240, 255, 0.08);
   --hairline-strong: rgba(232, 240, 255, 0.16);
   --matte-ring: 0 0 0 1px rgba(232, 240, 255, 0.08);
@@ -23,18 +39,18 @@
   --matte-ring-active: 0 0 0 1.5px rgba(116, 179, 255, 0.56);
   --matte-ring-danger: 0 0 0 1px rgba(232, 92, 85, 0.36);
 
-  --glass-dock: rgba(15, 19, 28, 0.86);
-  --glass-pill: rgba(15, 19, 28, 0.82);
-  --glass-pill-hover: rgba(23, 29, 42, 0.92);
-  --glass-header: rgba(9, 11, 16, 0.86);
+  --glass-dock: rgba(15, 19, 28, 0.88);
+  --glass-pill: rgba(15, 19, 28, 0.84);
+  --glass-pill-hover: rgba(23, 29, 42, 0.94);
+  --glass-header: rgba(9, 11, 16, 0.88);
   --scrim: rgba(4, 6, 12, 0.72);
 
-  --shadow-stage: 0 24px 60px -16px rgba(2, 5, 12, 0.72), 0 4px 16px rgba(2, 5, 12, 0.42);
-  --shadow-card: 0 16px 42px -12px rgba(2, 5, 12, 0.62), 0 3px 10px rgba(2, 5, 12, 0.34);
-  --shadow-float: 0 14px 36px -8px rgba(2, 5, 12, 0.68), 0 3px 10px rgba(2, 5, 12, 0.38);
-  --shadow-cta: 0 8px 22px -6px rgba(2, 6, 16, 0.56), 0 2px 6px rgba(2, 6, 16, 0.34);
-  --shadow-sheet: 0 -20px 56px rgba(2, 5, 12, 0.72);
-  --shadow-drawer: -20px 0 56px rgba(2, 5, 12, 0.72);
+  --shadow-stage: 0 20px 48px -18px rgba(2, 5, 12, 0.64);
+  --shadow-card: 0 12px 32px -12px rgba(2, 5, 12, 0.52);
+  --shadow-float: 0 14px 36px -10px rgba(2, 5, 12, 0.62);
+  --shadow-cta: 0 6px 18px -6px rgba(2, 6, 16, 0.48);
+  --shadow-sheet: 0 -18px 48px rgba(2, 5, 12, 0.68);
+  --shadow-drawer: -18px 0 48px rgba(2, 5, 12, 0.68);
 
   /* 3. WCAG AAA Obsidian-Slate Text Ink (--ink-3 lifted to #93a3bc = 7.7:1 AAA on #090b10) */
   --ink-1: #f0f4fa;
@@ -49,8 +65,13 @@
   --sky-tint-bg: rgba(116, 179, 255, 0.16);
   --sky-selection-bg: rgba(116, 179, 255, 0.28);
   --live-emerald: #4ade80;
+  --amber-ink: #f6c977;
+  --amber-tint: rgba(246, 201, 119, 0.14);
   --danger-ink: #ffb4ae;
   --danger-tint: rgba(232, 92, 85, 0.16);
+  --hover-sheen: rgba(240, 244, 250, 0.05);
+  --qr-paper: #ffffff;
+  --qr-ink: #090b10;
 
   /* 5. Warm Matte Cream Editorial Card (Bidirectional Right Panel ONLY — >=14.2:1 AAA) */
   --cream-surface: #f2eee5;
@@ -81,14 +102,14 @@
   --caption-size: 22px;
 
   /* 7. Typography (weights 400 / 500 / 600 strictly — ZERO >= 700) */
-  --font-display: "SF Pro Display", "Inter", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
-  --font-text: "SF Pro Text", "Inter", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-display: "Inter", "SF Pro Display", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-text: "Inter", "SF Pro Text", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
 
   --weight-regular: 400;
   --weight-medium: 500;
   --weight-semibold: 600;
 
-  --text-lead: 26px;
+  --text-lead: clamp(1.375rem, 1.2rem + 0.65vw, 1.625rem);
   --text-tagline: 20px;
   --text-body: 16px;
   --text-control: 14px;
@@ -108,7 +129,7 @@
   --space-lg: 24px;
   --space-xl: 32px;
   --space-xxl: 48px;
-  --stage-gutter: clamp(16px, 2.5vw, 32px);
+  --stage-gutter: clamp(16px, 2.2vw, 28px);
 
   /* 9. Architectural Radius Grammar */
   --radius-xs: 6px;
@@ -120,10 +141,10 @@
   --radius-pill: 9999px;
   --radius-full: 9999px;
 
-  /* 10. Layout Measurements */
+  /* 10. Layout Measurements (52px compact studio subnav unlocks >=60% stage share at 900px) */
   --container-max: 1360px;
   --reading-max: 960px;
-  --subnav-height: 60px;
+  --subnav-height: 52px;
   --touch-min: 44px;
 
   /* 11. M3 Expressive Spatial vs Effects Motion Physics (cubic-bezier fallback -> linear() promotion below) */
@@ -131,14 +152,14 @@
   --dur-spatial-fast: 220ms;
   --spring-spatial-default: cubic-bezier(0.32, 0.72, 0, 1);
   --dur-spatial-default: 320ms;
-  --spring-spatial-expressive: cubic-bezier(0.22, 1.04, 0.36, 1);
+  --spring-spatial-expressive: cubic-bezier(0.34, 1.48, 0.64, 1);
   --dur-spatial-expressive: 280ms;
   --spring-effects: cubic-bezier(0.2, 0, 0, 1);
   --dur-effects-fast: 120ms;
   --dur-effects-default: 180ms;
   --ease-exit: cubic-bezier(0.4, 0, 1, 1);
   --dur-exit-fast: 130ms;
-  --dur-exit-default: 170ms;
+  --dur-exit-default: 160ms;
   --dur-sheet-out: 210ms;
 
   /* Area-Proportional Tactile Press & Reduced-Motion Crossfade */
@@ -147,6 +168,7 @@
   --press-lg: 0.985;
   --dur-tap: 110ms;
   --dur-rm-fade: 130ms;
+  --dur-rm-fade-exit: 110ms;
 }
 
 @supports (animation-timing-function: linear(0, 1)) {
@@ -165,14 +187,14 @@
       1.001 78.6%, 1.003 85.7%, 1.003 92.9%, 1
     );
     --dur-spatial-default: 380ms;
-    /* Spatial Expressive: k=460 zeta=0.68 peak=1.054 (low-frequency pin confirmations only) */
+    /* Spatial Expressive: k=460 zeta=0.68 peak=1.054 (strictly low-frequency celebration moments only) */
     --spring-spatial-expressive: linear(
       0, 0.141 7.1%, 0.414 14.3%, 0.678 21.4%, 0.872 28.6%, 0.988 35.7%,
       1.041 42.9%, 1.054 50%, 1.047 57.1%, 1.032 64.3%, 1.017 71.4%,
       1.007 78.6%, 1.001 85.7%, 0.998 92.9%, 1
     );
     --dur-spatial-expressive: 400ms;
-    /* Effects: zeta=1.00 peak=1.000 (Zero Overshoot — opacity, color, background-color) */
+    /* Effects: zeta=1.00 peak=1.000 (Zero Overshoot — opacity, color, background-color, stroke-dashoffset) */
     --spring-effects: linear(
       0, 0.228 12.5%, 0.537 25%, 0.751 37.5%, 0.874 50%,
       0.939 62.5%, 0.971 75%, 0.987 87.5%, 1

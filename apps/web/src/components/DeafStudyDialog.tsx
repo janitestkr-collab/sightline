@@ -1,6 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { lookupGlossaryTermNote } from '../exhibits/glossary-notes';
-import type { ExhibitAsset, StudyFlashcard, StudyQuizQuestion } from '../state/types';
+import { trapSheetFocus } from '../state/modal-slice';
+import type {
+  ExhibitAsset,
+  StudyFlashcard,
+  StudyProgressSnapshot,
+  StudyQuizQuestion,
+} from '../state/types';
 import { getV2Engines } from '../state/v2-engine-registry';
 import {
   CheckIcon,
@@ -9,7 +15,9 @@ import {
   CloseIcon,
   FlipHorizontalIcon,
   RepeatIcon,
+  ResetIcon,
   SigningHandIcon,
+  TrophyIcon,
 } from './Icons';
 
 export interface DeafStudyDialogProps {
@@ -19,6 +27,10 @@ export interface DeafStudyDialogProps {
   previewPlaybackRate: number;
   previewMirrored: boolean;
   previewLoop: boolean;
+  studyProgress?: StudyProgressSnapshot;
+  onRecordQuizResult?: (pinId: string, correct: boolean, currentStreak: number) => void;
+  onSetFlashcardMastered?: (cardId: string, mastered: boolean) => void;
+  onResetProgress?: () => void;
   onChangePlaybackRate: (rate: number) => void;
   onToggleMirror: () => void;
   onToggleLoop: () => void;
@@ -40,12 +52,11 @@ function buildDefaultQuizQuestions(exhibit: ExhibitAsset): StudyQuizQuestion[] {
   }));
 }
 
-function buildDefaultFlashcards(exhibit: ExhibitAsset): StudyFlashcard[] {
+function buildGlossAwareFlashcards(exhibit: ExhibitAsset): StudyFlashcard[] {
   const uniqueTerms = Array.from(
-    new Set([
-      ...exhibit.glossary,
-      ...exhibit.pins.flatMap((p) => p.glossaryTerms),
-    ].filter(Boolean)),
+    new Set(
+      [...exhibit.glossary, ...exhibit.pins.flatMap((p) => p.glossaryTerms)].filter(Boolean),
+    ),
   );
   return uniqueTerms.map((term, idx) => {
     const note = lookupGlossaryTermNote(term, exhibit);
@@ -70,6 +81,10 @@ export function DeafStudyDialog({
   previewPlaybackRate,
   previewMirrored,
   previewLoop,
+  studyProgress,
+  onRecordQuizResult,
+  onSetFlashcardMastered,
+  onResetProgress,
   onChangePlaybackRate,
   onToggleMirror,
   onToggleLoop,
@@ -84,10 +99,16 @@ export function DeafStudyDialog({
   const [activeTab, setActiveTab] = useState<'quiz' | 'flashcards'>('quiz');
   const [quizIdx, setQuizIdx] = useState(0);
   const [selectedPinId, setSelectedPinId] = useState<string | null>(null);
-  const [correctIds, setCorrectIds] = useState<string[]>([]);
+  const [streak, setStreak] = useState(0);
+  const [localCorrectIds, setLocalCorrectIds] = useState<string[]>(
+    () => studyProgress?.masteredPinIds ?? [],
+  );
   const [cardIdx, setCardIdx] = useState(0);
   const [cardFlipped, setCardFlipped] = useState(false);
-  const [masteredTerms, setMasteredTerms] = useState<string[]>([]);
+  const [localMasteredIds, setLocalMasteredIds] = useState<string[]>(
+    () => studyProgress?.masteredCardIds ?? [],
+  );
+  const [plateFallbackActive, setPlateFallbackActive] = useState(false);
 
   const questions = useMemo<readonly StudyQuizQuestion[]>(() => {
     const engineQuestions = getV2Engines().studyEngine?.buildPinQuizQuestions?.(exhibit);
@@ -96,21 +117,41 @@ export function DeafStudyDialog({
       : buildDefaultQuizQuestions(exhibit);
   }, [exhibit]);
 
+  // Eval-v1.2 Mandate #2 FIX: Always enrich flashcards with real glossary-notes.ts ASL Gloss + definitions
   const flashcards = useMemo<readonly StudyFlashcard[]>(() => {
     const engineCards = getV2Engines().studyEngine?.buildGlossaryFlashcards?.(exhibit);
-    return engineCards && engineCards.length > 0
-      ? engineCards
-      : buildDefaultFlashcards(exhibit);
+    if (engineCards && engineCards.length > 0) {
+      return engineCards.map((card) => {
+        const note = lookupGlossaryTermNote(card.term, exhibit);
+        return {
+          ...card,
+          aslGloss: note.aslGloss,
+          definition: note.definition || card.definition,
+        };
+      });
+    }
+    return buildGlossAwareFlashcards(exhibit);
   }, [exhibit]);
+
+  const correctIds = studyProgress ? studyProgress.masteredPinIds : localCorrectIds;
+  const masteredCardIds = studyProgress ? studyProgress.masteredCardIds : localMasteredIds;
 
   useEffect(() => {
     setQuizIdx(0);
     setSelectedPinId(null);
-    setCorrectIds([]);
+    setStreak(0);
     setCardIdx(0);
     setCardFlipped(false);
-    setMasteredTerms([]);
+    setPlateFallbackActive(false);
+    setLocalCorrectIds(studyProgress?.masteredPinIds ?? []);
+    setLocalMasteredIds(studyProgress?.masteredCardIds ?? []);
   }, [exhibit.id]);
+
+  useEffect(() => {
+    if (!studyProgress) return;
+    setLocalCorrectIds(studyProgress.masteredPinIds);
+    setLocalMasteredIds(studyProgress.masteredCardIds);
+  }, [studyProgress]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -120,6 +161,11 @@ export function DeafStudyDialog({
     } else if (!open && dialog.open) {
       dialog.close();
     }
+  }, [open]);
+
+  useEffect(() => {
+    if (!open || !dialogRef.current) return;
+    return trapSheetFocus(dialogRef.current);
   }, [open]);
 
   useEffect(() => {
@@ -161,11 +207,14 @@ export function DeafStudyDialog({
     const correct =
       getV2Engines().studyEngine?.evaluatePinAttempt?.(currentQuestion.pinId, pinId)?.correct ??
       pinId === currentQuestion.pinId;
+    const nextStreak = correct ? streak + 1 : 0;
+    setStreak(nextStreak);
     if (correct) {
-      setCorrectIds((prev) =>
+      setLocalCorrectIds((prev) =>
         prev.includes(currentQuestion.pinId) ? prev : [...prev, currentQuestion.pinId],
       );
     }
+    onRecordQuizResult?.(currentQuestion.pinId, correct, nextStreak);
   };
 
   const handleNextQuestion = () => {
@@ -190,7 +239,13 @@ export function DeafStudyDialog({
   };
 
   const masteryRatio =
-    flashcards.length > 0 ? Math.min(1, masteredTerms.length / flashcards.length) : 0;
+    flashcards.length > 0 ? Math.min(1, masteredCardIds.length / flashcards.length) : 0;
+  const quizMasteredAll = questions.length > 0 && correctIds.length >= questions.length;
+  const cardsMasteredAll = flashcards.length > 0 && masteredCardIds.length >= flashcards.length;
+  const diagramHref =
+    plateFallbackActive && exhibit.plateFallbackImage
+      ? exhibit.plateFallbackImage
+      : exhibit.plateImage;
 
   return (
     <dialog
@@ -205,16 +260,37 @@ export function DeafStudyDialog({
             <h2 id="study-dialog-title" className="dialog-title">
               Deaf Study Studio
             </h2>
-            <p className="form-hint">{exhibit.title}</p>
+            <p className="form-hint">
+              {exhibit.title} · Progress saved locally across reloads
+            </p>
           </div>
-          <button
-            type="button"
-            className="btn-pearl"
-            aria-label="Close Deaf Study Studio"
-            onClick={() => dialogRef.current?.close()}
-          >
-            <CloseIcon size={18} />
-          </button>
+          <div className="drawer-header-actions">
+            {onResetProgress && (correctIds.length > 0 || masteredCardIds.length > 0) ? (
+              <button
+                type="button"
+                className="btn-pearl"
+                aria-label="Reset study progress for this exhibit"
+                onClick={() => {
+                  setLocalCorrectIds([]);
+                  setLocalMasteredIds([]);
+                  setSelectedPinId(null);
+                  setStreak(0);
+                  onResetProgress();
+                }}
+              >
+                <ResetIcon size={15} />
+                <span>Reset</span>
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="btn-pearl"
+              aria-label="Close Deaf Study Studio"
+              onClick={() => dialogRef.current?.close()}
+            >
+              <CloseIcon size={18} />
+            </button>
+          </div>
         </div>
 
         {/* Explore & Study Signer Playback Ergonomics (Speed / Mirror / Repeat) */}
@@ -266,7 +342,7 @@ export function DeafStudyDialog({
             id="study-tab-quiz"
             type="button"
             role="tab"
-            className="drawer-tab-btn"
+            className="drawer-tab-btn tabular-nums"
             aria-selected={activeTab === 'quiz'}
             tabIndex={activeTab === 'quiz' ? 0 : -1}
             onClick={() => setActiveTab('quiz')}
@@ -278,12 +354,12 @@ export function DeafStudyDialog({
             id="study-tab-flashcards"
             type="button"
             role="tab"
-            className="drawer-tab-btn"
+            className="drawer-tab-btn tabular-nums"
             aria-selected={activeTab === 'flashcards'}
             tabIndex={activeTab === 'flashcards' ? 0 : -1}
             onClick={() => setActiveTab('flashcards')}
           >
-            ASL Flashcards ({masteredTerms.length}/{flashcards.length})
+            ASL Flashcards ({masteredCardIds.length}/{flashcards.length})
           </button>
         </div>
 
@@ -294,6 +370,20 @@ export function DeafStudyDialog({
           hidden={activeTab !== 'quiz'}
           className="study-panel"
         >
+          {quizMasteredAll ? (
+            <div className="study-celebration-card" role="status">
+              <span className="study-celebration-halo" aria-hidden="true">
+                <TrophyIcon size={24} />
+              </span>
+              <div>
+                <p className="study-celebration-title">All {questions.length} spatial pins mastered</p>
+                <p className="form-hint tabular-nums">
+                  Best streak: {Math.max(streak, studyProgress?.bestStreak ?? 0)} · Saved to studyProgress.v1
+                </p>
+              </div>
+            </div>
+          ) : null}
+
           {currentQuestion ? (
             <>
               <div className="study-prompt-card">
@@ -301,11 +391,16 @@ export function DeafStudyDialog({
                   <span className="form-hint tabular-nums">
                     Question {quizIdx + 1} of {questions.length}
                   </span>
+                  {/* Eval-v1.2 Mandate #2 FIX: Auto-close Study modal on Sign Prompt so avatar is unobstructed */}
                   <button
                     type="button"
                     className="btn-pearl"
                     disabled={guardrailBlocked}
-                    onClick={() => onSignText(currentQuestion.promptScript)}
+                    onClick={() => {
+                      onSelectPin(currentQuestion.pinId);
+                      onSignText(currentQuestion.promptScript);
+                      dialogRef.current?.close();
+                    }}
                   >
                     <SigningHandIcon size={15} />
                     <span>Sign Prompt</span>
@@ -323,12 +418,17 @@ export function DeafStudyDialog({
                   aria-label={`Select the matching spatial pin on ${exhibit.title}`}
                 >
                   <image
-                    href={exhibit.plateImage}
+                    href={diagramHref}
                     x="0"
                     y="0"
                     width="1600"
                     height="900"
                     preserveAspectRatio={exhibit.sourceKind === 'custom' ? 'xMidYMid meet' : 'xMidYMid slice'}
+                    onError={() => {
+                      if (!plateFallbackActive && exhibit.plateFallbackImage) {
+                        setPlateFallbackActive(true);
+                      }
+                    }}
                   />
                   {exhibit.pins.map((pin) => {
                     const cx = Math.round(pin.x * 1600);
@@ -427,6 +527,18 @@ export function DeafStudyDialog({
           hidden={activeTab !== 'flashcards'}
           className="study-panel"
         >
+          {cardsMasteredAll ? (
+            <div className="study-celebration-card" role="status">
+              <span className="study-celebration-halo" aria-hidden="true">
+                <TrophyIcon size={24} />
+              </span>
+              <div>
+                <p className="study-celebration-title">All {flashcards.length} ASL terms mastered</p>
+                <p className="form-hint">Saved to studyProgress.v1 across page reloads.</p>
+              </div>
+            </div>
+          ) : null}
+
           {currentCard ? (
             <>
               <div className="pin-context-header">
@@ -434,15 +546,15 @@ export function DeafStudyDialog({
                   Card {cardIdx + 1} of {flashcards.length}
                 </span>
                 <span className="form-hint tabular-nums">
-                  {masteredTerms.length} mastered
+                  {masteredCardIds.length} mastered
                 </span>
               </div>
-              <div className="meter-track" aria-hidden="true">
-                <div
-                  className="meter-fill"
-                  style={{ transform: `scaleX(${Math.max(0.02, masteryRatio)})` }}
-                />
-              </div>
+              <progress
+                className="meter-progress"
+                max={1}
+                value={Math.max(0.02, masteryRatio)}
+                aria-label="ASL flashcard mastery progress"
+              />
 
               <div className="study-flashcard" data-flipped={cardFlipped ? 'true' : 'false'}>
                 <div className="study-flashcard-top">
@@ -480,11 +592,15 @@ export function DeafStudyDialog({
                   >
                     {cardFlipped ? 'Hide Definition' : 'Flip Card'}
                   </button>
+                  {/* Eval-v1.2 Mandate #2 FIX: Auto-close Study modal on Sign Term so avatar is unobstructed */}
                   <button
                     type="button"
                     className="btn-pearl"
                     disabled={guardrailBlocked}
-                    onClick={() => onSignText(`${currentCard.term}.`)}
+                    onClick={() => {
+                      onSignText(`${currentCard.term}.`);
+                      dialogRef.current?.close();
+                    }}
                   >
                     <SigningHandIcon size={15} />
                     <span>Sign Term</span>
@@ -509,7 +625,8 @@ export function DeafStudyDialog({
                   type="button"
                   className="btn-pearl"
                   onClick={() => {
-                    setMasteredTerms((prev) => prev.filter((t) => t !== currentCard.term));
+                    setLocalMasteredIds((prev) => prev.filter((id) => id !== currentCard.id));
+                    onSetFlashcardMastered?.(currentCard.id, false);
                     setCardFlipped(false);
                     setCardIdx((prev) => (prev + 1) % flashcards.length);
                   }}
@@ -520,9 +637,10 @@ export function DeafStudyDialog({
                   type="button"
                   className="utility-commit-btn"
                   onClick={() => {
-                    setMasteredTerms((prev) =>
-                      prev.includes(currentCard.term) ? prev : [...prev, currentCard.term],
+                    setLocalMasteredIds((prev) =>
+                      prev.includes(currentCard.id) ? prev : [...prev, currentCard.id],
                     );
+                    onSetFlashcardMastered?.(currentCard.id, true);
                     setCardFlipped(false);
                     setCardIdx((prev) => (prev + 1) % flashcards.length);
                   }}

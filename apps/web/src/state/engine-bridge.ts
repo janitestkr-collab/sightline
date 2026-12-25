@@ -1,4 +1,5 @@
 import {
+  ACCOUNT_LIMITS,
   BYOK_HEADER_NAME,
   BYOK_KEY_REGEX,
   DEMO_BUDGET_POLICY,
@@ -12,26 +13,19 @@ import {
   type ProhibitedDomainCategory,
 } from '@sightline/shared/safety-guardrail';
 import { diffWords } from '@sightline/shared/word-diff';
-import {
-  computeClampedDimensions,
-  loadArtifactFile,
-  loadPdfArtifact,
-  type PdfJsModuleLike,
-} from '../engine/artifact-loader';
-import {
-  generateWebVtt,
-  triggerBrowserDownload,
-} from '../engine/bundle-exporter';
-import { createSightlineLiveAdapter } from '../engine/live-adapter';
+import type { PdfJsModuleLike } from '../engine/artifact-loader';
 import { solveSafeQuadrant as solveEngineSafeQuadrant } from '../engine/safe-quadrant';
 import { BUILTIN_EXHIBITS, OFFLINE_TRANSLATIONS } from '../exhibits';
 import {
   getV2Engines,
+  loadInteractiveHtmlBundleGenerator,
   type AutoPinPdfDocumentLike,
   type AutoPinPdfTextItemLike,
   type BundlePinThread,
+  type InteractiveBundleExportPayload,
 } from './v2-engine-registry';
 import type {
+  AttachAvatarOptions,
   AvatarAnchor,
   ExhibitAsset,
   GuardrailCategory,
@@ -41,6 +35,7 @@ import type {
   SpatialPin,
   TargetLanguage,
   TranscriptSegment,
+  UsageSummary,
   WordDiffToken,
 } from './types';
 
@@ -178,7 +173,7 @@ export function solveSafeQuadrant(params: {
   });
 
   let avatarX = solved.avatarRect.x;
-  let avatarY = solved.avatarRect.y;
+  const avatarY = solved.avatarRect.y;
   const avatarW = solved.avatarRect.width;
   const avatarH = solved.avatarRect.height;
   let tetherElbow = solved.tether.elbow;
@@ -219,8 +214,20 @@ export function solveSafeQuadrant(params: {
   };
 }
 
+function formatVttTimestamp(seconds: number): string {
+  const safe = Number.isFinite(seconds) && seconds > 0 ? seconds : 0;
+  const totalMs = Math.round(safe * 1000);
+  const ms = totalMs % 1000;
+  const totalSec = Math.floor(totalMs / 1000);
+  const s = totalSec % 60;
+  const totalMin = Math.floor(totalSec / 60);
+  const m = totalMin % 60;
+  const h = Math.floor(totalMin / 60);
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(ms).padStart(3, '0')}`;
+}
+
 /**
- * WebVTT Generator delegated directly to W3-B apps/web/src/engine/bundle-exporter.ts.
+ * Lightweight zero-dependency WebVTT generator (avoids eager bundle-exporter import).
  */
 export function buildWebVtt(segments: TranscriptSegment[], fallbackPins: SpatialPin[]): string {
   const cues =
@@ -236,7 +243,14 @@ export function buildWebVtt(segments: TranscriptSegment[], fallbackPins: Spatial
           end: idx * 6 + 5.6,
           text: `${pin.title}: ${pin.signingScript}`,
         }));
-  return generateWebVtt(cues);
+
+  const blocks = cues.map((cue, idx) => {
+    const startTs = formatVttTimestamp(cue.start);
+    const endTs = formatVttTimestamp(Math.max(cue.start + 0.2, cue.end));
+    const cleanText = cue.text.replace(/\r?\n/g, ' ').trim();
+    return `${cue.id || idx + 1}\n${startTs} --> ${endTs}\n${cleanText}`;
+  });
+  return `WEBVTT\n\n${blocks.join('\n\n')}\n`;
 }
 
 const LANGUAGE_LABELS: Record<string, string> = {
@@ -282,12 +296,13 @@ export function clearInlineExhibitImageCache(): void {
 }
 
 /**
- * Fetches same-origin exhibit plates (e.g. /exhibits/noaa-lightning.jpg) and encodes them
- * as base64 data URIs so standalone offline HTML exports embed the visual diagram.
+ * Fetches same-origin exhibit plates (e.g. /exhibits/noaa-lightning.webp with .jpg fallback)
+ * and encodes them as base64 data URIs so standalone offline HTML exports embed the visual diagram.
  */
 export async function resolveInlineImageDataUrl(
   imageUrl: string,
   fetchFn?: typeof fetch,
+  fallbackUrl?: string,
 ): Promise<string | undefined> {
   if (!imageUrl) return undefined;
   if (/^data:image\//i.test(imageUrl)) {
@@ -301,23 +316,40 @@ export async function resolveInlineImageDataUrl(
   const doFetch = fetchFn ?? (typeof fetch === 'function' ? fetch : undefined);
   if (!doFetch) return undefined;
 
-  try {
-    const resp = await doFetch(imageUrl);
-    if (!resp.ok) return undefined;
-    const buffer = await resp.arrayBuffer();
-    if (buffer.byteLength === 0) return undefined;
-    const mime = inferImageMimeType(imageUrl, resp.headers.get('content-type'));
-    const dataUrl = `data:${mime};base64,${arrayBufferToBase64(buffer)}`;
-    inlineExhibitImageCache.set(imageUrl, dataUrl);
-    return dataUrl;
-  } catch {
-    return undefined;
+  const tryFetch = async (url: string): Promise<string | undefined> => {
+    try {
+      const resp = await doFetch(url);
+      if (!resp.ok) return undefined;
+      const buffer = await resp.arrayBuffer();
+      if (buffer.byteLength === 0) return undefined;
+      const mime = inferImageMimeType(url, resp.headers.get('content-type'));
+      return `data:${mime};base64,${arrayBufferToBase64(buffer)}`;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const primary = await tryFetch(imageUrl);
+  if (primary) {
+    inlineExhibitImageCache.set(imageUrl, primary);
+    return primary;
   }
+
+  if (fallbackUrl && fallbackUrl !== imageUrl) {
+    const fallback = await tryFetch(fallbackUrl);
+    if (fallback) {
+      inlineExhibitImageCache.set(imageUrl, fallback);
+      return fallback;
+    }
+  }
+  return undefined;
 }
 
 export async function primeBuiltinExhibitImages(fetchFn?: typeof fetch): Promise<void> {
   await Promise.all(
-    BUILTIN_EXHIBITS.map((exhibit) => resolveInlineImageDataUrl(exhibit.plateImage, fetchFn)),
+    BUILTIN_EXHIBITS.map((exhibit) =>
+      resolveInlineImageDataUrl(exhibit.plateImage, fetchFn, exhibit.plateFallbackImage),
+    ),
   );
 }
 
@@ -329,11 +361,9 @@ export interface StandaloneHtmlBundleParams {
   diagramDataUrlOverride?: string;
 }
 
-/**
- * Standalone WCAG AAA Braille-Ready Single-File HTML Bundle Generator
- * delegated directly to W3-B apps/web/src/engine/bundle-exporter.ts.
- */
-export function buildStandaloneHtmlBundle(params: StandaloneHtmlBundleParams): string {
+function buildInteractiveHtmlPayload(
+  params: StandaloneHtmlBundleParams,
+): InteractiveBundleExportPayload {
   const { exhibit, segments, translatedCaptions, activeLanguage, diagramDataUrlOverride } = params;
 
   const languageCodes = new Set<string>(
@@ -365,9 +395,12 @@ export function buildStandaloneHtmlBundle(params: StandaloneHtmlBundleParams): s
           });
         }
       }
-      const activeText = translatedCaptions[code];
-      if (activeText && !pinSummaries.some((s) => s.text === activeText)) {
-        pinSummaries.unshift({
+      // Eval-v1.2 Mandate #2 FIX: Only fall back to Active Spatial Caption when an exhibit
+      // has NO per-pin translations (e.g. custom uploaded decks). Never prepend a bogus 5th
+      // concatenated item above the 4 per-pin Braille translations.
+      const activeText = translatedCaptions[code]?.trim();
+      if (activeText && pinSummaries.length === 0) {
+        pinSummaries.push({
           pinId: 'active-caption',
           title: 'Active Spatial Caption',
           text: activeText,
@@ -400,7 +433,7 @@ export function buildStandaloneHtmlBundle(params: StandaloneHtmlBundleParams): s
     createdAtIso: new Date(t.createdAtMs).toISOString(),
   }));
 
-  return getV2Engines().generateInteractiveHtmlBundle({
+  return {
     exhibitTitle: exhibit.title,
     exhibitSlug: exhibit.id,
     exhibitAlt: exhibit.plateAlt,
@@ -463,28 +496,57 @@ export function buildStandaloneHtmlBundle(params: StandaloneHtmlBundleParams): s
             : undefined,
       };
     }),
-  });
+  };
 }
 
 /**
- * Async standalone HTML bundle builder that fetches & base64-inlines built-in
- * /exhibits/*.jpg diagram plates on demand before generating the offline archive.
+ * Synchronous Standalone WCAG AAA Braille-Ready Single-File HTML Bundle Generator.
+ */
+export function buildStandaloneHtmlBundle(params: StandaloneHtmlBundleParams): string {
+  return getV2Engines().generateInteractiveHtmlBundle(buildInteractiveHtmlPayload(params));
+}
+
+/**
+ * Async standalone HTML bundle builder: dynamically imports bundle-exporter.ts on demand
+ * AND fetches + base64-inlines built-in /exhibits/*.webp (with .jpg fallback) diagram plates.
  */
 export async function buildStandaloneHtmlBundleAsync(
   params: StandaloneHtmlBundleParams,
   fetchFn?: typeof fetch,
 ): Promise<string> {
-  const inlineDataUrl =
-    params.diagramDataUrlOverride ??
-    (await resolveInlineImageDataUrl(params.exhibit.plateImage, fetchFn));
-  return buildStandaloneHtmlBundle({
+  const [inlineDataUrl, generator] = await Promise.all([
+    params.diagramDataUrlOverride
+      ? Promise.resolve(params.diagramDataUrlOverride)
+      : resolveInlineImageDataUrl(
+          params.exhibit.plateImage,
+          fetchFn,
+          params.exhibit.plateFallbackImage,
+        ),
+    loadInteractiveHtmlBundleGenerator(),
+  ]);
+  const payload = buildInteractiveHtmlPayload({
     ...params,
     diagramDataUrlOverride: inlineDataUrl,
   });
+  const engines = getV2Engines();
+  if (engines.generateInteractiveHtmlBundleAsync) {
+    return engines.generateInteractiveHtmlBundleAsync(payload);
+  }
+  return generator(payload);
 }
 
 export function triggerFileDownload(blob: Blob, filename: string): void {
-  triggerBrowserDownload(blob, filename, blob.type || 'application/octet-stream');
+  if (typeof document === 'undefined' || typeof URL === 'undefined') return;
+  const typedBlob = blob.type ? blob : new Blob([blob], { type: 'application/octet-stream' });
+  const url = URL.createObjectURL(typedBlob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.rel = 'noopener';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export interface ExtendedPdfJsModuleLike extends PdfJsModuleLike {
@@ -493,12 +555,6 @@ export interface ExtendedPdfJsModuleLike extends PdfJsModuleLike {
   };
 }
 
-/**
- * Client-Side Artifact Loader (PNG / JPG / WEBP / SVG allowlist sanitizer / PDF lazy pdfjs-dist rasterizer)
- * delegated directly to W3-B apps/web/src/engine/artifact-loader.ts.
- * Preserves full PDF.js text geometry (transform, width, height, hasEOL) and convertToViewportPoint
- * for zero-cost v2 Auto-Pin spatial extraction across both pre-merge and post-merge engine builds.
- */
 export async function loadLazyPdfJsAdapter(): Promise<ExtendedPdfJsModuleLike> {
   const [pdfjs, workerUrlMod] = await Promise.all([
     import('pdfjs-dist'),
@@ -610,11 +666,6 @@ export interface LoadedCustomArtifactResult {
 
 const MAX_PDF_THUMBNAIL_PAGES = 12;
 
-/**
- * Single-pass PDF loader (Mandate #4): parses the PDF document ONCE to rasterize page 1,
- * generate lightweight page thumbnails for the PDF Thumbnail Strip, and extract auto-pins
- * without reparsing or re-cloning the PDF worker payload a second time.
- */
 export async function loadCustomPdfSinglePass(
   buffer: ArrayBuffer,
   options?: {
@@ -630,9 +681,12 @@ export async function loadCustomPdfSinglePass(
     };
   },
 ): Promise<LoadedCustomArtifactResult & { pdfBuffer: ArrayBuffer }> {
+  const [{ computeClampedDimensions }, loader] = await Promise.all([
+    import('../engine/artifact-loader'),
+    options?.pdfJs ? Promise.resolve(options.pdfJs) : loadLazyPdfJsAdapter(),
+  ]);
   const preservedBuffer = buffer.slice(0);
   const workingCopy = buffer.slice(0);
-  const loader = options?.pdfJs ?? (await loadLazyPdfJsAdapter());
   const rawTitle = (options?.filename ?? 'Uploaded PDF').replace(/\.pdf$/i, '');
   const cleanTitle = rawTitle.replace(/[_-]+/g, ' ').trim() || 'Uploaded PDF';
   const shortLabel = cleanTitle.length > 18 ? `${cleanTitle.slice(0, 17)}…` : cleanTitle;
@@ -676,7 +730,6 @@ export async function loadCustomPdfSinglePass(
       .replace(/\s+/g, ' ')
       .trim();
 
-    // Generate compact JPEG thumbnails for multi-page PDF Thumbnail Strip in the same pass
     const pdfThumbnails: Record<number, string> = {};
     if (pageCount > 1 && typeof document !== 'undefined') {
       const thumbLimit = Math.min(pageCount, MAX_PDF_THUMBNAIL_PAGES);
@@ -742,10 +795,12 @@ export async function loadCustomPdfPage(
     };
   },
 ): Promise<LoadedCustomArtifactResult & { pdfBuffer: ArrayBuffer }> {
-  // Clone before passing into pdfjs-dist so Web Worker ArrayBuffer transfer never detaches caller buffer
+  const [{ loadPdfArtifact }, pdfJs] = await Promise.all([
+    import('../engine/artifact-loader'),
+    options?.pdfJs ? Promise.resolve(options.pdfJs) : loadLazyPdfJsAdapter(),
+  ]);
   const preservedBuffer = buffer.slice(0);
   const workingCopy = buffer.slice(0);
-  const pdfJs = options?.pdfJs ?? (await loadLazyPdfJsAdapter());
   const loaded = await loadPdfArtifact(new Uint8Array(workingCopy), {
     filename: options?.filename ?? 'Uploaded PDF',
     pageNumber: Math.max(1, Math.floor(pageNum)),
@@ -786,6 +841,7 @@ export async function loadCustomArtifactFile(
     });
   }
 
+  const { loadArtifactFile } = await import('../engine/artifact-loader');
   const loaded = await loadArtifactFile(file);
 
   const cleanTitle = loaded.title.replace(/[_-]+/g, ' ').trim() || 'Uploaded Artifact';
@@ -806,20 +862,185 @@ export async function loadCustomArtifactFile(
 }
 
 /**
- * Pluggable Engine Adapter Registry
- * Registered with createSightlineLiveAdapter() in apps/web/src/main.tsx
- * (and lazily initialized to the real W3-B live adapter if accessed directly).
- * Mandate #4: Zero boot-time eager JPEG preloading (plates are fetched lazily on HTML export).
+ * Lazy-loaded Sign-Speak Live Adapter proxy so cold initial Explore load stays <220 kB raw.
+ * Lightweight usage-summary telemetry fetches directly without loading WebRTC/WebGL2 chunks
+ * until a live session, Gaze refine, Karaoke TTS, translation, or MP3 export is requested.
  */
-let externalAdapter: SightlineEngineAdapter | null = null;
+function createLazyLiveAdapterProxy(): SightlineEngineAdapter {
+  let realAdapterPromise: Promise<SightlineEngineAdapter> | null = null;
+  let resolvedAdapter: SightlineEngineAdapter | null = null;
+  let lastAttachArgs: [
+    HTMLVideoElement | null,
+    HTMLCanvasElement | null,
+    string,
+    AttachAvatarOptions | undefined,
+  ] | null = null;
+  const slgListeners = new Set<
+    (ev: { itemId: string; status: 'completed' | 'canceled' }) => void
+  >();
+
+  const ensureRealAdapter = async (): Promise<SightlineEngineAdapter> => {
+    if (resolvedAdapter) return resolvedAdapter;
+    if (!realAdapterPromise) {
+      realAdapterPromise = import('../engine/live-adapter').then((mod) => {
+        const adapter = mod.createSightlineLiveAdapter();
+        resolvedAdapter = adapter;
+        if (lastAttachArgs) {
+          adapter.attachAvatarElements(...lastAttachArgs);
+        }
+        for (const listener of slgListeners) {
+          adapter.subscribeSlgRenderDone?.(listener);
+        }
+        return adapter;
+      });
+    }
+    return realAdapterPromise;
+  };
+
+  return {
+    async startRealtimeSession(opts, callbacks) {
+      const adapter = await ensureRealAdapter();
+      return adapter.startRealtimeSession(opts, callbacks);
+    },
+    async stopRealtimeSession() {
+      if (!resolvedAdapter) return;
+      return resolvedAdapter.stopRealtimeSession();
+    },
+    async renderAvatarScript(text) {
+      const adapter = await ensureRealAdapter();
+      return adapter.renderAvatarScript(text);
+    },
+    async cancelAvatarSigning() {
+      if (!resolvedAdapter) return;
+      return resolvedAdapter.cancelAvatarSigning();
+    },
+    subscribeSlgRenderDone(listener) {
+      slgListeners.add(listener);
+      const unsub = resolvedAdapter?.subscribeSlgRenderDone?.(listener);
+      return () => {
+        slgListeners.delete(listener);
+        unsub?.();
+      };
+    },
+    async startManualSigning() {
+      const adapter = await ensureRealAdapter();
+      return adapter.startManualSigning?.();
+    },
+    async stopManualSigning() {
+      if (!resolvedAdapter) return;
+      return resolvedAdapter.stopManualSigning?.();
+    },
+    async replaceVideoTrack(track, sampleVideoUrl) {
+      const adapter = await ensureRealAdapter();
+      return adapter.replaceVideoTrack?.(track, sampleVideoUrl);
+    },
+    async attachAudioTrack(track) {
+      const adapter = await ensureRealAdapter();
+      return adapter.attachAudioTrack?.(track);
+    },
+    setAsrMuted(muted) {
+      resolvedAdapter?.setAsrMuted(muted);
+    },
+    updateAsrHint(hint) {
+      resolvedAdapter?.updateAsrHint(hint);
+    },
+    attachAvatarElements(videoEl, canvasEl, stageBgHex, options) {
+      lastAttachArgs = [videoEl, canvasEl, stageBgHex, options];
+      if (resolvedAdapter) {
+        resolvedAdapter.attachAvatarElements(videoEl, canvasEl, stageBgHex, options);
+      } else if (canvasEl) {
+        void ensureRealAdapter();
+      }
+    },
+    async refineWithGaze(params) {
+      const adapter = await ensureRealAdapter();
+      return adapter.refineWithGaze(params);
+    },
+    async cancelGazeJob(jobId, byokKey) {
+      if (!resolvedAdapter) return;
+      return resolvedAdapter.cancelGazeJob(jobId, byokKey);
+    },
+    async speakKaraoke(params) {
+      const adapter = await ensureRealAdapter();
+      return adapter.speakKaraoke(params);
+    },
+    stopKaraoke() {
+      resolvedAdapter?.stopKaraoke();
+    },
+    async translateText(params) {
+      const adapter = await ensureRealAdapter();
+      return adapter.translateText(params);
+    },
+    async sendFeedback(params) {
+      const adapter = await ensureRealAdapter();
+      return adapter.sendFeedback(params);
+    },
+    async fetchUsageSummary(byokKey): Promise<UsageSummary> {
+      if (resolvedAdapter) {
+        return resolvedAdapter.fetchUsageSummary(byokKey);
+      }
+      const mode: 'demo' | 'byok' = byokKey ? 'byok' : 'demo';
+      try {
+        const headers: Record<string, string> = {};
+        if (byokKey && BYOK_KEY_REGEX.test(byokKey.trim())) {
+          headers[BYOK_HEADER_NAME] = byokKey.trim();
+        }
+        const resp = await fetch('/api/usage-summary', { headers });
+        const contentType = resp.headers.get('content-type') ?? '';
+        if (resp.ok && contentType.includes('application/json')) {
+          const data = (await resp.json()) as {
+            demoWindow?: UsageSummary['demoWindow'];
+            accountRolling30d?: UsageSummary['accountRolling30d'];
+            signSpeakKeyConfigured?: boolean;
+          };
+          if (data.demoWindow && data.accountRolling30d) {
+            return {
+              mode,
+              available: true,
+              signSpeakKeyConfigured: data.signSpeakKeyConfigured ?? false,
+              liveSessionSeconds: 0,
+              demoWindow: data.demoWindow,
+              accountRolling30d: data.accountRolling30d,
+            };
+          }
+        }
+      } catch {
+        // Worker offline — return honest unavailable telemetry
+      }
+      return {
+        mode,
+        available: false,
+        signSpeakKeyConfigured: false,
+        liveSessionSeconds: 0,
+        demoWindow: {
+          dailyCapCr: DEMO_BUDGET_POLICY.JUDGING_DAILY_CREDITS_CAP,
+          dailyUsedCr: 0,
+          ipCapCr: DEMO_BUDGET_POLICY.IP_DAILY_CREDITS_CAP,
+          ipUsedCr: 0,
+          activeSessions: 0,
+          maxSessions: DEMO_BUDGET_POLICY.MAX_LIVE_SESSIONS_GLOBAL,
+        },
+        accountRolling30d: {
+          inputSecondsUsed: 0,
+          inputSecondsCap: ACCOUNT_LIMITS.ROLLING_30D_INPUT_SECONDS_CAP,
+          creditsUsed: 0,
+          creditsBudget: ACCOUNT_LIMITS.HACKATHON_GRANT_CREDITS,
+        },
+      };
+    },
+    async exportVoiceoverMp3(params) {
+      const adapter = await ensureRealAdapter();
+      return adapter.exportVoiceoverMp3(params);
+    },
+  };
+}
+
+let activeEngine: SightlineEngineAdapter = createLazyLiveAdapterProxy();
 
 export function registerSightlineEngine(adapter: SightlineEngineAdapter): void {
-  externalAdapter = adapter;
+  activeEngine = adapter;
 }
 
 export function getSightlineEngine(): SightlineEngineAdapter {
-  if (!externalAdapter) {
-    externalAdapter = createSightlineLiveAdapter();
-  }
-  return externalAdapter;
+  return activeEngine;
 }

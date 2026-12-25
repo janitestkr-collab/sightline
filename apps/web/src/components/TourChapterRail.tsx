@@ -189,7 +189,7 @@ export function TourChapterRail({
           <div
             ref={progressFillRef}
             className="tour-progress-fill"
-            style={{ transform: `scaleX(${Math.max(0.02, Math.min(1, progressScale))})` }}
+            data-progress-transform={`scaleX(${Math.max(0.02, Math.min(1, progressScale))})`}
           />
         </div>
       </div>

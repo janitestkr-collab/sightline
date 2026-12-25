@@ -42,6 +42,7 @@ export function CaptionKaraokeRail({
   onSubmitFeedback,
   onOpenByok,
 }: CaptionKaraokeRailProps) {
+  const glossaryWrapRef = useRef<HTMLDivElement | null>(null);
   const glossaryStripRef = useRef<HTMLDivElement | null>(null);
   const lastChipRef = useRef<HTMLButtonElement | null>(null);
   const [feedbackOpen, setFeedbackOpen] = useState(false);
@@ -125,8 +126,17 @@ export function CaptionKaraokeRail({
         lastChipRef.current?.focus();
       }
     };
+    const onPointerDown = (e: PointerEvent) => {
+      if (glossaryWrapRef.current && !glossaryWrapRef.current.contains(e.target as Node)) {
+        setSelectedTermPopover(null);
+      }
+    };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('pointerdown', onPointerDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('pointerdown', onPointerDown);
+    };
   }, [selectedTermPopover]);
 
   // Mandate #3: Mobile horizontal scroll-fade cues on glossary chip strip
@@ -246,7 +256,7 @@ export function CaptionKaraokeRail({
           ) : null}
 
           {visibleGlossaryTerms.length > 0 && onSignGlossaryTerm ? (
-            <div className="caption-glossary-wrap">
+            <div className="caption-glossary-wrap" ref={glossaryWrapRef}>
               <div
                 ref={glossaryStripRef}
                 className="caption-glossary-strip"
@@ -280,7 +290,7 @@ export function CaptionKaraokeRail({
                 })}
               </div>
 
-              {/* Mandate #5: Inline ASL Term Popover (zero silent no-ops when idle) */}
+              {/* Eval-v1.2 Mandate #5 FIX: Upward-floating <=460px popover keeping ActionDock above 900px fold */}
               {selectedTermPopover && popoverNote ? (
                 <div
                   className="glossary-term-popover"
@@ -311,7 +321,9 @@ export function CaptionKaraokeRail({
                       className="btn-matte-pill"
                       disabled={guardrailBlocked}
                       onClick={() => {
-                        onSignGlossaryTerm(selectedTermPopover, { startSessionIfIdle: true });
+                        const termToSign = selectedTermPopover;
+                        setSelectedTermPopover(null);
+                        onSignGlossaryTerm(termToSign, { startSessionIfIdle: true });
                       }}
                     >
                       <SigningHandIcon size={15} />

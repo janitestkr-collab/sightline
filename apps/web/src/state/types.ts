@@ -1,3 +1,42 @@
+export type ActiveModal =
+  | 'none'
+  | 'pin'
+  | 'study'
+  | 'byok'
+  | 'consent'
+  | 'autoPin'
+  | 'qr'
+  | 'command'
+  | 'receipt';
+
+export type AlphaMattePresetId = 'dark_studio' | 'bright_pdf' | 'solid_21';
+
+export interface AlphaTunerParams {
+  alphaLow: number;
+  alphaHigh: number;
+  despillStrength: number;
+  preset: AlphaMattePresetId | 'custom';
+}
+
+export interface StudyProgressSnapshot {
+  exhibitId: string;
+  masteredPinIds: string[];
+  masteredCardIds: string[];
+  quizAttempts: number;
+  quizCorrect: number;
+  bestStreak: number;
+  updatedAtMs: number;
+}
+
+export interface SessionReceiptSnapshot {
+  exhibitTitle: string;
+  durationSec: number;
+  pinsVisited: number;
+  segmentsCaptured: number;
+  origin: SessionOrigin;
+  endedAtIso: string;
+}
+
 export type CaptionScale = 17 | 22 | 28 | 32;
 
 export type TargetLanguage = 'en' | 'es' | 'ko' | 'fr' | 'zh';
@@ -172,6 +211,7 @@ export interface ExhibitAsset {
   subtitle: string;
   sourceKind: 'builtin' | 'custom';
   plateImage: string;
+  plateFallbackImage?: string;
   plateAlt: string;
   aspectWidth: number;
   aspectHeight: number;
@@ -179,6 +219,7 @@ export interface ExhibitAsset {
   pageCount?: number;
   currentPage?: number;
   sampleVideo?: string;
+  samplePoster?: string;
   sampleLabel?: string;
   cloudDeckId?: string;
   threads?: PinThreadMessage[];
@@ -310,6 +351,9 @@ export interface AttachAvatarOptions {
   sampleVideoUrl?: string;
   sampleVideoCrop?: 'noaa' | 'center';
   highContrastBacking?: boolean;
+  alphaLow?: number;
+  alphaHigh?: number;
+  despillStrength?: number;
 }
 
 export interface GazeRefineResult {

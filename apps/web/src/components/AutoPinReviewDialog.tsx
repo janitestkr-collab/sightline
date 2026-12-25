@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { trapSheetFocus } from '../state/modal-slice';
 import type { PendingAutoPinReview, SpatialPin } from '../state/types';
 import { CheckIcon, CloseIcon } from './Icons';
 
@@ -38,6 +39,11 @@ export function AutoPinReviewDialog({
   }, [review]);
 
   useEffect(() => {
+    if (!review || !dialogRef.current) return;
+    return trapSheetFocus(dialogRef.current);
+  }, [review]);
+
+  useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
     if (review && !dialog.open) {
@@ -45,6 +51,11 @@ export function AutoPinReviewDialog({
     } else if (!review && dialog.open) {
       dialog.close();
     }
+  }, [review]);
+
+  useEffect(() => {
+    if (!review || !dialogRef.current) return;
+    return trapSheetFocus(dialogRef.current);
   }, [review]);
 
   useEffect(() => {

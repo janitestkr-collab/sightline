@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { BYOK_KEY_REGEX } from '../state/engine-bridge';
+import { trapSheetFocus } from '../state/modal-slice';
 import type { UsageSummary } from '../state/types';
 import { CloseIcon } from './Icons';
 
@@ -30,6 +31,11 @@ export function ByokModal({
   }, [byokKey, open]);
 
   useEffect(() => {
+    if (!open || !dialogRef.current) return;
+    return trapSheetFocus(dialogRef.current);
+  }, [open]);
+
+  useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
     if (open && !dialog.open) {
@@ -39,6 +45,11 @@ export function ByokModal({
       dialog.close();
     }
   }, [open, onRefreshUsage]);
+
+  useEffect(() => {
+    if (!open || !dialogRef.current) return;
+    return trapSheetFocus(dialogRef.current);
+  }, [open]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -144,14 +155,19 @@ export function ByokModal({
             autoComplete="off"
             spellCheck={false}
             placeholder="s8k_sk_…"
-            aria-describedby="byok-key-hint"
+            aria-describedby={touched && !isValidFormat ? 'byok-key-hint byok-key-error' : 'byok-key-hint'}
             aria-invalid={touched && !isValidFormat ? 'true' : undefined}
             value={draftKey}
             onBlur={() => setTouched(true)}
-            onChange={(e) => setDraftKey(e.target.value)}
+            onChange={(e) => {
+              setDraftKey(e.target.value);
+              if (touched && (e.target.value.trim().length === 0 || BYOK_KEY_REGEX.test(e.target.value.trim()))) {
+                setTouched(false);
+              }
+            }}
           />
           {touched && !isValidFormat ? (
-            <p className="form-hint" role="alert">
+            <p id="byok-key-error" className="form-hint form-error-text" role="alert">
               Key must match s8k_sk_ or s8k_pk_ followed by at least 8 letters, digits, hyphens, or underscores.
             </p>
           ) : null}
@@ -181,9 +197,12 @@ export function ByokModal({
             <span className="budget-metric-value tabular-nums">
               {usageSummary.demoWindow.dailyUsedCr.toFixed(1)} / {usageSummary.demoWindow.dailyCapCr} cr
             </span>
-            <div className="meter-track" aria-hidden="true">
-              <div className="meter-fill" style={{ transform: `scaleX(${Math.max(0.02, dailyPct)})` }} />
-            </div>
+            <progress
+              className="meter-progress"
+              max={1}
+              value={Math.max(0.02, dailyPct)}
+              aria-label="Shared daily credit pool usage"
+            />
           </div>
 
           <div className="budget-metric">
@@ -191,9 +210,12 @@ export function ByokModal({
             <span className="budget-metric-value tabular-nums">
               {usageSummary.demoWindow.ipUsedCr.toFixed(1)} / {usageSummary.demoWindow.ipCapCr} cr
             </span>
-            <div className="meter-track" aria-hidden="true">
-              <div className="meter-fill" style={{ transform: `scaleX(${Math.max(0.02, ipPct)})` }} />
-            </div>
+            <progress
+              className="meter-progress"
+              max={1}
+              value={Math.max(0.02, ipPct)}
+              aria-label="Per-IP daily allowance usage"
+            />
           </div>
 
           <div className="budget-metric">
@@ -209,9 +231,12 @@ export function ByokModal({
               {Math.round(usageSummary.accountRolling30d.inputSecondsUsed)} /{' '}
               {usageSummary.accountRolling30d.inputSecondsCap}s
             </span>
-            <div className="meter-track" aria-hidden="true">
-              <div className="meter-fill" style={{ transform: `scaleX(${Math.max(0.02, rollingPct)})` }} />
-            </div>
+            <progress
+              className="meter-progress"
+              max={1}
+              value={Math.max(0.02, rollingPct)}
+              aria-label="30-day rolling input usage"
+            />
           </div>
         </div>
       </div>

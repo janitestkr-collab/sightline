@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { OFFLINE_TRANSLATIONS } from '../exhibits';
 import {
-  buildStandaloneHtmlBundle,
+  buildStandaloneHtmlBundleAsync,
   buildWebVtt,
   getSightlineEngine,
   triggerFileDownload,
@@ -33,6 +32,7 @@ export interface ActionDockProps {
   onChangeReplyDraft: (value: string) => void;
   onSubmitHearingReply: (text: string, options?: { saveToPinThread?: boolean }) => void;
   onShareCloudLink?: () => Promise<{ ok: boolean; shareUrl?: string }>;
+  onOpenQrJoin?: () => void;
   onExportDeckJson?: () => void;
   onAnnounce: (msg: string) => void;
 }
@@ -46,16 +46,28 @@ function blobToDataUrl(blob: Blob): Promise<string> {
   });
 }
 
-async function resolveInlineExhibitImage(plateImage: string): Promise<string> {
+async function resolveInlineExhibitImage(
+  plateImage: string,
+  fallbackImage?: string,
+): Promise<string> {
   if (/^data:image\//i.test(plateImage)) return plateImage;
-  try {
-    const resp = await fetch(plateImage);
-    if (!resp.ok) return plateImage;
-    const blob = await resp.blob();
-    return await blobToDataUrl(blob);
-  } catch {
-    return plateImage;
+  const tryFetch = async (url: string): Promise<string | null> => {
+    try {
+      const resp = await fetch(url);
+      if (!resp.ok) return null;
+      const blob = await resp.blob();
+      return await blobToDataUrl(blob);
+    } catch {
+      return null;
+    }
+  };
+  const primary = await tryFetch(plateImage);
+  if (primary) return primary;
+  if (fallbackImage && fallbackImage !== plateImage) {
+    const fallback = await tryFetch(fallbackImage);
+    if (fallback) return fallback;
   }
+  return plateImage;
 }
 
 function buildWordCountTimedSegments(
@@ -109,6 +121,7 @@ export function ActionDock({
   onChangeReplyDraft,
   onSubmitHearingReply,
   onShareCloudLink,
+  onOpenQrJoin,
   onExportDeckJson,
   onAnnounce,
 }: ActionDockProps) {
@@ -191,27 +204,22 @@ export function ActionDock({
   const handleExportHtml = async () => {
     setExportingHtml(true);
     try {
-      const inlinePlate = await resolveInlineExhibitImage(exhibit.plateImage);
+      const inlinePlate = await resolveInlineExhibitImage(
+        exhibit.plateImage,
+        exhibit.plateFallbackImage,
+      );
       const exhibitWithEmbeddedPlate: ExhibitAsset = {
         ...exhibit,
         plateImage: inlinePlate,
       };
-      // Mandate #2: Always bundle all 4 OFFLINE_TRANSLATIONS (es/ko/fr/zh) regardless of active targetLanguage
-      const translatedCaptions: Record<string, string> = {};
-      const offlineLangs: readonly TargetLanguage[] = ['es', 'ko', 'fr', 'zh'];
-      for (const lang of offlineLangs) {
-        const pinTranslations = exhibit.pins
-          .map((pin) => OFFLINE_TRANSLATIONS[pin.id]?.[lang])
-          .filter(Boolean)
-          .join(' ');
-        if (lang === targetLanguage && translatedCaption) {
-          translatedCaptions[lang] = translatedCaption;
-        } else if (pinTranslations) {
-          translatedCaptions[lang] = pinTranslations;
-        }
-      }
+      // Eval-v1.2 Mandate #2 FIX: Never concatenate all 4 pins into translatedCaptions[lang].
+      // engine-bridge.ts already builds clean 4-item per-pin Braille editions for es/ko/fr/zh.
+      const translatedCaptions: Record<string, string> =
+        targetLanguage !== 'en' && translatedCaption
+          ? { [targetLanguage]: translatedCaption }
+          : {};
 
-      const html = buildStandaloneHtmlBundle({
+      const html = await buildStandaloneHtmlBundleAsync({
         exhibit: exhibitWithEmbeddedPlate,
         segments,
         translatedCaptions,
@@ -347,6 +355,20 @@ export function ActionDock({
                   <span className="export-item-sub">
                     {shareCopied ? 'Copied' : lastShareUrl ? 'Update' : 'URL'}
                   </span>
+                </button>
+              ) : null}
+              {onOpenQrJoin ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="export-menu-item"
+                  onClick={() => {
+                    setExportOpen(false);
+                    onOpenQrJoin();
+                  }}
+                >
+                  <span className="export-item-title">Mobile QR Join</span>
+                  <span className="export-item-sub">QR</span>
                 </button>
               ) : null}
               <button

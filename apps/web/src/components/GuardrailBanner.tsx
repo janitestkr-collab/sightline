@@ -77,17 +77,18 @@ export function ScopeFooter({ attribution }: ScopeFooterProps) {
     <footer className="scope-footer">
       <div className="scope-footer-inner">
         <p className="scope-footer-line">
-          Sightline Spatial ASL Studio | {attribution.author} ({attribution.license}, {attribution.date})
-          {attribution.sourceUrl ? (
-            <>
-              {' '}
-              <a href={attribution.sourceUrl} target="_blank" rel="noopener noreferrer">
-                Provenance
-              </a>
-            </>
-          ) : null}
-          {' '}| Sign-Speak IRIS 5 educational use only (Terms §3.5).
+          Sightline Spatial ASL Studio | {attribution.author} ({attribution.license}, {attribution.date}) | Sign-Speak IRIS 5 educational use only (Terms §3.5).
         </p>
+        {attribution.sourceUrl ? (
+          <a
+            className="scope-provenance-link"
+            href={attribution.sourceUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Provenance
+          </a>
+        ) : null}
       </div>
     </footer>
   );
