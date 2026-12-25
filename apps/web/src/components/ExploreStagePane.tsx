@@ -14,12 +14,14 @@ import { solveSafeQuadrant } from '../state/engine-bridge';
 import type { AlphaTunerParams, AvatarAnchor } from '../state/types';
 import { prefetchSessionReceiptEmblem } from './asset-prefetch';
 import { AvatarStageLayer, type AvatarStageLayerHandle } from './AvatarStageLayer';
+import { resolveGlossSteps } from './GlossStepperCard';
 import { PlayIcon, StopIcon } from './Icons';
 import type { SpatialStageProps } from './SpatialStage';
 import { StageFloatingToolbar } from './StageFloatingToolbar';
 import {
   applyClampedGhostRect,
   computeDesktopShoulderClient,
+  computeSpatialAvatarRect,
   computeStageAttentionMetrics,
   readInitialStageDims,
 } from './stage-layout-helpers';
@@ -47,69 +49,24 @@ const DEFAULT_ALPHA_TUNER: AlphaTunerParams = {
 
 export type ExploreStagePaneProps = Omit<
   SpatialStageProps,
-  | 'stageMode'
-  | 'segments'
-  | 'videoSource'
-  | 'webcamStream'
-  | 'manualSigningActive'
-  | 'activeCaptionText'
-  | 'onRequestWebcam'
-  | 'onSwitchToSample'
-  | 'onStartManualSigning'
-  | 'onStopManualSigning'
-  | 'onTriggerGaze'
-  | 'onCancelGaze'
-  | 'onAcceptGaze'
-  | 'onRevertGaze'
-  | 'onPinAnnotation'
-  | 'onSubmitFeedback'
-  | 'onPlayKaraoke'
-  | 'onStopKaraoke'
-  | 'onExitBidirectional'
+  | 'stageMode' | 'segments' | 'videoSource' | 'webcamStream' | 'manualSigningActive'
+  | 'activeCaptionText' | 'onRequestWebcam' | 'onSwitchToSample' | 'onStartManualSigning'
+  | 'onStopManualSigning' | 'onTriggerGaze' | 'onCancelGaze' | 'onAcceptGaze' | 'onRevertGaze'
+  | 'onPinAnnotation' | 'onSubmitFeedback' | 'onPlayKaraoke' | 'onStopKaraoke' | 'onExitBidirectional'
 >;
 
-export function ExploreStagePane({
-  exhibit,
-  activePin,
-  visiblePins,
-  engineState,
-  avatarSubject,
-  avatarScale,
-  slgBacking,
-  alphaTuner = DEFAULT_ALPHA_TUNER,
-  contrastMode,
-  compareLegacyPip = false,
-  avatarPlacementMode = 'spatial',
-  dragAnchorEnabled,
-  addPinMode,
-  kioskMode = false,
-  pdfThumbnails,
-  previewPlaybackRate = 1,
-  previewMirrored = false,
-  previewLoop = true,
-  onSelectPin,
-  onMovePin,
-  onCreatePinAt,
-  onCancelAddPin,
-  onSetManualAnchor,
-  onToggleDragAnchor,
-  onToggleCompareLegacyPip,
-  onSetAvatarPlacementMode,
-  onCycleAvatarScale,
-  onCycleAvatarSubject,
-  onToggleSlgBacking,
-  onChangePlaybackRate,
-  onToggleMirror,
-  onChangeAlphaTunerParam,
-  onApplyAlphaPreset,
-  onStopSigning,
-  onStartLiveSession,
-  onOpenPinDrawer,
-  onOpenPinQa,
-  onOpenStudyDialog,
-  onSelectPdfPage,
-  onDropArtifactFile,
-}: ExploreStagePaneProps) {
+export function ExploreStagePane(props: ExploreStagePaneProps) {
+  const {
+    exhibit, activePin, visiblePins, engineState, avatarSubject, avatarScale, slgBacking,
+    alphaTuner = DEFAULT_ALPHA_TUNER, contrastMode, compareLegacyPip = false,
+    avatarPlacementMode = 'spatial', dragAnchorEnabled, addPinMode, kioskMode = false,
+    pdfThumbnails, previewPlaybackRate = 1, previewMirrored = false, previewLoop = true,
+    onSelectPin, onMovePin, onCreatePinAt, onCancelAddPin, onSetManualAnchor, onToggleDragAnchor,
+    onToggleCompareLegacyPip, onSetAvatarPlacementMode, onCycleAvatarScale, onCycleAvatarSubject,
+    onToggleSlgBacking, onChangePlaybackRate, onToggleMirror, onChangeAlphaTunerParam,
+    onApplyAlphaPreset, onStopSigning, onStartLiveSession, onOpenPinDrawer, onOpenPinQa,
+    onOpenStudyDialog, onSelectPdfPage, onDropArtifactFile,
+  } = props;
   const stageBoxRef = useRef<HTMLDivElement | null>(null);
   const avatarAnchorRef = useRef<HTMLDivElement | null>(null);
   const mobilePipRef = useRef<HTMLDivElement | null>(null);
@@ -172,25 +129,19 @@ export function ExploreStagePane({
   const hasSamplePreview = Boolean(exhibit.sampleVideo);
   const isLiveFirstCard = !showLiveCanvas && !hasSamplePreview;
 
-  const spatialAvatarWidthPx = Math.round(quadrant.avatarW * stageDims.width);
-  const spatialAvatarHeightPx = Math.round(quadrant.avatarH * stageDims.height);
-  const baseSpatialTranslateX = Math.round(quadrant.avatarX * stageDims.width);
-  const spatialAvatarTranslateX =
-    isLiveFirstCard && exhibit.id === 'jwst-optics' && !activePin.manualAvatarAnchor && !quadrant.dockedBelowStage
-      ? Math.max(baseSpatialTranslateX, Math.max(12, stageDims.width - spatialAvatarWidthPx - 16))
-      : baseSpatialTranslateX;
-  const spatialAvatarTopPx = activePin.manualAvatarAnchor
-    ? Math.round(quadrant.avatarY * stageDims.height)
-    : Math.max(0, stageDims.height - spatialAvatarHeightPx);
-
   const spatialRect = useMemo(
-    () => ({
-      x: spatialAvatarTranslateX,
-      y: spatialAvatarTopPx,
-      width: spatialAvatarWidthPx,
-      height: spatialAvatarHeightPx,
-    }),
-    [spatialAvatarTranslateX, spatialAvatarTopPx, spatialAvatarWidthPx, spatialAvatarHeightPx],
+    () =>
+      computeSpatialAvatarRect({
+        quadrant,
+        stageDims,
+        hasManualAnchor: Boolean(activePin.manualAvatarAnchor),
+        isLiveFirstCard,
+      }),
+    [quadrant, stageDims, activePin.manualAvatarAnchor, isLiveFirstCard],
+  );
+  const mobileGlossCue = useMemo(
+    () => (quadrant.dockedBelowStage && isLiveFirstCard ? resolveGlossSteps(exhibit, activePin)[0] ?? null : null),
+    [quadrant.dockedBelowStage, isLiveFirstCard, exhibit, activePin],
   );
 
   const attentionMetrics = useMemo(() => {
@@ -200,18 +151,10 @@ export function ExploreStagePane({
 
   const usingLegacyPipPlacement =
     compareLegacyPip && avatarPlacementMode === 'legacy_pip' && !quadrant.dockedBelowStage && Boolean(attentionMetrics);
-  const avatarWidthPx = usingLegacyPipPlacement
-    ? Math.round(attentionMetrics!.legacyPipRectPx.width)
-    : spatialAvatarWidthPx;
-  const avatarHeightPx = usingLegacyPipPlacement
-    ? Math.round(attentionMetrics!.legacyPipRectPx.height)
-    : spatialAvatarHeightPx;
-  const avatarTranslateX = usingLegacyPipPlacement
-    ? Math.round(attentionMetrics!.legacyPipRectPx.x)
-    : spatialAvatarTranslateX;
-  const avatarTopPx = usingLegacyPipPlacement
-    ? Math.round(attentionMetrics!.legacyPipRectPx.y)
-    : spatialAvatarTopPx;
+  const avatarWidthPx = usingLegacyPipPlacement ? Math.round(attentionMetrics!.legacyPipRectPx.width) : spatialRect.width;
+  const avatarHeightPx = usingLegacyPipPlacement ? Math.round(attentionMetrics!.legacyPipRectPx.height) : spatialRect.height;
+  const avatarTranslateX = usingLegacyPipPlacement ? Math.round(attentionMetrics!.legacyPipRectPx.x) : spatialRect.x;
+  const avatarTopPx = usingLegacyPipPlacement ? Math.round(attentionMetrics!.legacyPipRectPx.y) : spatialRect.y;
   const avatarTranslateY = avatarTopPx - Math.max(0, stageDims.height - avatarHeightPx);
 
   useLayoutEffect(() => {
@@ -255,7 +198,6 @@ export function ExploreStagePane({
       setAvatarShoulderClient(
         computeDesktopShoulderClient({
           box,
-          exhibitId: exhibit.id,
           isLiveFirstCard,
           liveCardEl: liveCardRef.current,
           quadrant,
@@ -362,6 +304,7 @@ export function ExploreStagePane({
       slgBacking={slgBacking}
       alphaTuner={alphaTuner}
       contrastMode={contrastMode}
+      quadrantSide={quadrant.side}
       dockedBelowStage={quadrant.dockedBelowStage}
       showLiveCanvas={showLiveCanvas}
       previewPlaying={previewPlaying}
@@ -408,10 +351,7 @@ export function ExploreStagePane({
       <section
         className={`stage-dark${isFileDragOver ? ' is-drag-over' : ''}`}
         aria-label={`${exhibit.title} interactive spatial stage`}
-        onDragOver={(e) => {
-          e.preventDefault();
-          setIsFileDragOver(true);
-        }}
+        onDragOver={(e) => { e.preventDefault(); setIsFileDragOver(true); }}
         onDragLeave={() => setIsFileDragOver(false)}
         onDrop={(e) => {
           e.preventDefault();
@@ -424,16 +364,14 @@ export function ExploreStagePane({
           {addPinMode ? (
             <div className="stage-add-pin-badge" role="status">
               <span>Click anywhere on exhibit to place a spatial pin</span>
-              <button type="button" className="btn-feedback-dark" onClick={onCancelAddPin}>
-                Cancel
-              </button>
+              <button type="button" className="btn-feedback-dark" onClick={onCancelAddPin}>Cancel</button>
             </div>
           ) : null}
 
           {pageCount > 1 && onSelectPdfPage ? (
             <div className="stage-stepper-control" role="group" aria-label="Uploaded PDF pages">
               <button type="button" className="stage-stepper-btn" disabled={currentPage <= 1} aria-label="Previous PDF page" onClick={() => onSelectPdfPage(currentPage - 1)}>Prev</button>
-              <span className="stage-stepper-label tabular-nums">Page {currentPage} / {pageCount} ({pagePins.length} pins)</span>
+              <span className="stage-stepper-label tabular-nums">Page {currentPage} / {pageCount} ({pagePins.length} {pagePins.length === 1 ? 'pin' : 'pins'})</span>
               <button type="button" className="stage-stepper-btn" disabled={currentPage >= pageCount} aria-label="Next PDF page" onClick={() => onSelectPdfPage(currentPage + 1)}>Next</button>
             </div>
           ) : null}
@@ -495,26 +433,19 @@ export function ExploreStagePane({
               {avatarLayer}
             </div>
             <div className="mobile-portrait-controls">
+              {mobileGlossCue ? (
+                <p className="mobile-gloss-cue" data-testid="mobile-gloss-cue" aria-live="polite">
+                  {mobileGlossCue.label}: {mobileGlossCue.gloss}
+                </p>
+              ) : null}
               {!showLiveCanvas && hasSamplePreview ? (
-                <button
-                  type="button"
-                  className="avatar-play-btn mobile-dock-play-btn"
-                  aria-label={previewPlaying ? 'Pause Public Domain ASL sample preview' : 'Play Public Domain ASL sample preview'}
-                  onClick={() => avatarControlRef.current?.toggleSamplePreview()}
-                >
+                <button type="button" className="avatar-play-btn mobile-dock-play-btn" aria-label={previewPlaying ? 'Pause Public Domain ASL sample preview' : 'Play Public Domain ASL sample preview'} onClick={() => avatarControlRef.current?.toggleSamplePreview()}>
                   {previewPlaying ? <StopIcon size={14} /> : <PlayIcon size={14} />}
                   <span>{previewPlaying ? 'Pause' : 'Play ASL'}</span>
                 </button>
               ) : !showLiveCanvas && !hasSamplePreview && onStartLiveSession ? (
-                <button
-                  type="button"
-                  className="avatar-play-btn mobile-dock-play-btn"
-                  onMouseEnter={prefetchSessionReceiptEmblem}
-                  onFocus={prefetchSessionReceiptEmblem}
-                  onClick={onStartLiveSession}
-                >
-                  <PlayIcon size={14} />
-                  <span>Start Live</span>
+                <button type="button" className="avatar-play-btn mobile-dock-play-btn" onMouseEnter={prefetchSessionReceiptEmblem} onFocus={prefetchSessionReceiptEmblem} onClick={onStartLiveSession}>
+                  <PlayIcon size={14} /><span>Start Live</span>
                 </button>
               ) : null}
               {stageToolbar}
@@ -534,7 +465,7 @@ export function ExploreStagePane({
                   type="button"
                   className="pdf-thumb-btn"
                   aria-current={pNum === currentPage ? 'page' : undefined}
-                  aria-label={`Jump to PDF page ${pNum} (${pagePinCount} pins)`}
+                  aria-label={`Jump to PDF page ${pNum} (${pagePinCount} ${pagePinCount === 1 ? 'pin' : 'pins'})`}
                   onClick={() => onSelectPdfPage(pNum)}
                 >
                   {thumbSrc ? <img src={thumbSrc} alt="" className="pdf-thumb-img" /> : <span className="pdf-thumb-placeholder tabular-nums">P{pNum}</span>}

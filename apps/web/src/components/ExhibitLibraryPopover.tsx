@@ -138,7 +138,9 @@ export function ExhibitLibraryPopover({
                 <span className="library-item-title">{item.shortLabel}</span>
                 <span className="library-item-sub">{item.title}</span>
               </span>
-              <span className="library-item-meta tabular-nums">{item.pins.length} pins</span>
+              <span className="library-item-meta tabular-nums">
+                {item.pins.length} {item.pins.length === 1 ? 'pin' : 'pins'}
+              </span>
             </button>
           );
         })}
@@ -216,7 +218,7 @@ export function ExhibitLibraryPopover({
                           </span>
                         </span>
                         <span className="library-item-meta tabular-nums">
-                          {item.pins.length} pins{pageSuffix}
+                          {item.pins.length} {item.pins.length === 1 ? 'pin' : 'pins'}{pageSuffix}
                         </span>
                       </button>
                       {onRenameCustomExhibit || onDeleteCustomExhibit ? (

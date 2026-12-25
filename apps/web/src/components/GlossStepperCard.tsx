@@ -3,7 +3,7 @@ import type { ExhibitAsset, SpatialPin } from '../state/types';
 import { prefetchSessionReceiptEmblem } from './asset-prefetch';
 import { PlayIcon, StopIcon } from './Icons';
 
-interface GlossCueStep {
+export interface GlossCueStep {
   readonly label: string;
   readonly gloss: string;
 }
@@ -51,7 +51,7 @@ const PIN_GLOSS_SEQUENCES: Record<string, readonly GlossCueStep[]> = {
   ],
 };
 
-function resolveGlossSteps(exhibit: ExhibitAsset, activePin: SpatialPin): readonly GlossCueStep[] {
+export function resolveGlossSteps(exhibit: ExhibitAsset, activePin: SpatialPin): readonly GlossCueStep[] {
   const curated = PIN_GLOSS_SEQUENCES[activePin.id];
   if (curated) return curated;
   if (exhibit.id === 'jwst-optics' || exhibit.id === 'dna-replication') {
@@ -65,6 +65,7 @@ export interface GlossStepperCardProps {
   liveCardRef?: Ref<HTMLDivElement>;
   exhibit: ExhibitAsset;
   activePin: SpatialPin;
+  side?: 'left' | 'right' | 'bottom';
   dockedBelowStage: boolean;
   previewPlaybackRate: number;
   resetSignal: number;
@@ -75,6 +76,7 @@ export function GlossStepperCard({
   liveCardRef,
   exhibit,
   activePin,
+  side = 'right',
   dockedBelowStage,
   previewPlaybackRate,
   resetSignal,
@@ -105,82 +107,98 @@ export function GlossStepperCard({
     <div
       className="avatar-preview-frame is-live-first"
       data-exhibit={exhibit.id}
+      data-side={side}
       data-poster-ready="true"
       data-live-avatar-ready="true"
     >
       <div ref={liveCardRef} className="avatar-live-first-card">
         <img
           src="/plates/empty-upload-emblem.webp"
-          width={64}
-          height={64}
+          width={48}
+          height={48}
           decoding="async"
           alt=""
           className="emblem-plate-img avatar-live-first-plate"
         />
-        <p className="avatar-live-first-title">Live ASL Avatar Ready</p>
-        <p className="avatar-live-first-sub">
-          Real-time Sign-Speak slg.3 for {exhibit.shortLabel}
-        </p>
 
-        {activeGlossCue ? (
-          <div
-            className="gloss-stepper-rail"
-            data-testid="jwst-dna-gloss-stepper"
-            data-playing={glossPlaying ? 'true' : 'false'}
-            aria-live="polite"
-          >
-            <div className="gloss-stepper-head">
-              <span className="gloss-step-label">{activeGlossCue.label}</span>
-              <span className="gloss-step-count tabular-nums">
-                {glossStepIdx + 1}/{glossSteps.length}
-              </span>
-            </div>
-            <p key={`${activePin.id}-${glossStepIdx}`} className="gloss-stepper-cue">
-              {activeGlossCue.gloss}
+        {dockedBelowStage ? (
+          activeGlossCue ? (
+            <span
+              className="gloss-mobile-badge tabular-nums"
+              data-testid="jwst-dna-gloss-stepper"
+              aria-label={`ASL gloss step ${glossStepIdx + 1} of ${glossSteps.length}`}
+            >
+              {glossStepIdx + 1}/{glossSteps.length}
+            </span>
+          ) : null
+        ) : (
+          <>
+            <p className="avatar-live-first-title">Live ASL Avatar Ready</p>
+            <p className="avatar-live-first-sub">
+              Sign-Speak slg.3 for {exhibit.shortLabel}
             </p>
-            <div className="gloss-stepper-dots" role="group" aria-label="ASL gloss sequence steps">
-              {glossSteps.map((step, idx) => (
-                <button
-                  key={step.label}
-                  type="button"
-                  className="gloss-step-dot"
-                  aria-label={`Jump to gloss step ${idx + 1}: ${step.label}`}
-                  aria-current={idx === glossStepIdx ? 'step' : undefined}
-                  onClick={() => setGlossStepIdx(idx)}
-                />
-              ))}
-            </div>
-          </div>
-        ) : null}
 
-        {!dockedBelowStage ? (
-          <div className="avatar-live-first-actions">
             {activeGlossCue ? (
-              <button
-                type="button"
-                className="btn-matte-pill gloss-preview-btn"
-                data-testid="gloss-preview-btn"
-                aria-pressed={glossPlaying}
-                onClick={() => setGlossPlaying((prev) => !prev)}
+              <div
+                className="gloss-stepper-rail"
+                data-testid="jwst-dna-gloss-stepper"
+                data-playing={glossPlaying ? 'true' : 'false'}
+                aria-live="polite"
               >
-                {glossPlaying ? <StopIcon size={14} /> : <PlayIcon size={14} />}
-                <span>{glossPlaying ? 'Pause Gloss' : 'Preview Gloss'}</span>
-              </button>
+                <div className="gloss-stepper-head">
+                  <span className="gloss-step-label">{activeGlossCue.label}</span>
+                  <span className="gloss-step-count tabular-nums">
+                    {glossStepIdx + 1}/{glossSteps.length}
+                  </span>
+                </div>
+                <p key={`${activePin.id}-${glossStepIdx}`} className="gloss-stepper-cue">
+                  {activeGlossCue.gloss}
+                </p>
+                <div className="gloss-stepper-dots" role="group" aria-label="ASL gloss sequence steps">
+                  {glossSteps.map((step, idx) => (
+                    <button
+                      key={step.label}
+                      type="button"
+                      className="gloss-step-dot"
+                      aria-label={`Jump to gloss step ${idx + 1}: ${step.label}`}
+                      aria-current={idx === glossStepIdx ? 'step' : undefined}
+                      onClick={() => setGlossStepIdx(idx)}
+                    />
+                  ))}
+                </div>
+              </div>
             ) : null}
-            {onStartLiveSession ? (
-              <button
-                type="button"
-                className="avatar-play-btn"
-                onMouseEnter={prefetchSessionReceiptEmblem}
-                onFocus={prefetchSessionReceiptEmblem}
-                onClick={onStartLiveSession}
-              >
-                <PlayIcon size={14} />
-                <span>Start Live Session</span>
-              </button>
-            ) : null}
-          </div>
-        ) : null}
+
+            <div className="avatar-live-first-actions">
+              {activeGlossCue ? (
+                <button
+                  type="button"
+                  className="btn-matte-pill gloss-preview-btn"
+                  data-testid="gloss-preview-btn"
+                  aria-pressed={glossPlaying}
+                  onClick={() => setGlossPlaying((prev) => !prev)}
+                >
+                  {glossPlaying ? <StopIcon size={14} /> : <PlayIcon size={14} />}
+                  <span>{glossPlaying ? 'Pause Gloss' : 'Preview Gloss'}</span>
+                </button>
+              ) : null}
+              {onStartLiveSession ? (
+                <button
+                  type="button"
+                  className="avatar-play-btn"
+                  data-testid="live-first-start-btn"
+                  aria-label="Start Live Session"
+                  onMouseEnter={prefetchSessionReceiptEmblem}
+                  onFocus={prefetchSessionReceiptEmblem}
+                  onClick={onStartLiveSession}
+                >
+                  <PlayIcon size={14} />
+                  <span>Start Live</span>
+                </button>
+              ) : null}
+            </div>
+          </>
+        )}
       </div>
     </div>
   );

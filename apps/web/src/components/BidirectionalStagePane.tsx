@@ -68,7 +68,6 @@ export function BidirectionalStagePane({
   onSubmitFeedback,
   onPlayKaraoke,
   onStopKaraoke,
-  onExitBidirectional,
 }: BidirectionalStagePaneProps) {
   const bidirectionalVideoRef = useRef<HTMLVideoElement | null>(null);
   const [mirrorCamera, setMirrorCamera] = useState(true);
@@ -216,7 +215,11 @@ export function BidirectionalStagePane({
             {videoSource === 'webcam' || exhibit.sampleVideo ? (
               <video
                 ref={bidirectionalVideoRef}
-                poster={DARK_STAGE_POSTER}
+                poster={
+                  videoSource === 'sample' && exhibit.samplePoster
+                    ? exhibit.samplePoster
+                    : DARK_STAGE_POSTER
+                }
                 className={`camera-video${videoSource === 'webcam' && mirrorCamera ? ' is-mirrored' : ''}`}
                 playsInline
                 muted
@@ -513,9 +516,6 @@ export function BidirectionalStagePane({
 
           <div className="bidirectional-footer-actions">
             <div className="camera-controls-group">
-              <button type="button" className="btn-cream-pill" onClick={onExitBidirectional}>
-                Back to Stage
-              </button>
               <button type="button" className="btn-cream-pill" onClick={onOpenPinDrawer}>
                 Pin Studio
               </button>
