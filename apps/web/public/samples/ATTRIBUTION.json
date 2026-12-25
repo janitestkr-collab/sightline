@@ -1,0 +1,32 @@
+{
+  "license_policy": "All bundled sample ASL videos are strictly US Federal Public Domain (17 U.S.C. § 105 / C-SPAN Senate proceedings) excerpts trimmed to 18s 640x480 H.264 MP4 for same-origin untainted WebRTC captureStream() verification.",
+  "samples": [
+    {
+      "id": "noaa-lightning",
+      "file": "/samples/noaa-lightning-asl-18s.mp4",
+      "title": "NOAA / National Weather Service — Lightning Safety for the Deaf and Hard of Hearing Community (18s excerpt)",
+      "author": "National Weather Service (NOAA)",
+      "date": "2016-06-22",
+      "license": "Public Domain (PD-USGov, 17 U.S.C. § 105)",
+      "source_url": "https://commons.wikimedia.org/wiki/File:Lightning_Safety_for_the_Deaf_and_Hard_of_Hearing_Community.webm"
+    },
+    {
+      "id": "west-wing",
+      "file": "/samples/west-wing-asl-18s.mp4",
+      "title": "The White House — This Is a Tour of the West Wing in Sign Language (18s excerpt, Leah Katz-Hernandez)",
+      "author": "The White House",
+      "date": "2016-07-31",
+      "license": "Public Domain (PD-USGov-POTUS, 17 U.S.C. § 105)",
+      "source_url": "https://commons.wikimedia.org/wiki/File:This_Is_A_Tour_Of_The_West_Wing_(In_Sign_Language).webm"
+    },
+    {
+      "id": "harkin-ada",
+      "file": "/samples/harkin-ada-asl-18s.mp4",
+      "title": "U.S. Senate — Senator Tom Harkin Delivers Floor Speech in American Sign Language on the ADA (18s excerpt)",
+      "author": "U.S. Senate / C-SPAN",
+      "date": "1990-07-13",
+      "license": "Public Domain (PD-CSPAN, U.S. Senate chamber proceedings)",
+      "source_url": "https://commons.wikimedia.org/wiki/File:Senator_Tom_Harkin_Delivers_Floor_Speech_in_American_Sign_Language.webm"
+    }
+  ]
+}
