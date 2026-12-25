@@ -155,8 +155,8 @@ export const BUILTIN_EXHIBITS: ExhibitAsset[] = [
       {
         id: 'noaa-return-stroke',
         index: 5,
-        x: 0.37,
-        y: 0.44,
+        x: 0.44,
+        y: 0.36,
         radius: 0.12,
         title: 'Return Stroke & Acoustic Shockwave',
         summary: 'Once the stepped leader bridges a ground streamer, an intense upward return stroke heats the plasma channel near 30,000 kelvin, generating the thunder shockwave.',

@@ -146,8 +146,8 @@ describe('Sightline v1.4 UI Mastercraft, Asset Mounting, Lifecycle & Mobile Port
       }),
     );
     expect(stageHtml).toContain('/plates/empty-upload-emblem.webp');
-    expect(stageHtml).toContain('width="112"');
-    expect(stageHtml).toContain('height="112"');
+    expect(stageHtml).toContain('width="64"');
+    expect(stageHtml).toContain('height="64"');
     expect(stageHtml).toContain('decoding="async"');
 
     // 3. /plates/study-mastery-emblem.webp in DeafStudyDialog mastery celebration

@@ -155,7 +155,7 @@ function findBrowserBinary(explicitPath) {
   );
 }
 
-async function killProcessTree(proc, { graceMs = 2000 } = {}) {
+async function killProcessTree(proc, { graceMs = 2000, profileDir = '' } = {}) {
   if (!proc) return;
   const deadline = Date.now() + graceMs;
   while (proc.exitCode === null && Date.now() < deadline) {
@@ -166,6 +166,20 @@ async function killProcessTree(proc, { graceMs = 2000 } = {}) {
       stdio: 'ignore',
       windowsHide: true,
     });
+  }
+  if (profileDir && process.platform === 'win32') {
+    const marker = path.basename(profileDir).replace(/[^a-zA-Z0-9_-]/g, '');
+    if (marker.length >= 10) {
+      spawnSync(
+        'pwsh',
+        [
+          '-NoProfile',
+          '-Command',
+          `Get-CimInstance Win32_Process | Where-Object { ($_.Name -match 'chrome|msedge') -and $_.CommandLine -like '*${marker}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`,
+        ],
+        { stdio: 'ignore', windowsHide: true },
+      );
+    }
   }
   if (proc.exitCode !== null) return;
   try {
@@ -3010,7 +3024,7 @@ async function runSuite(opts) {
       await cdp.send('Browser.close', {}, 2000).catch(() => {});
       cdp.close();
     }
-    await killProcessTree(browserProc, { graceMs: 8000 });
+    await killProcessTree(browserProc, { graceMs: 2000, profileDir });
     await killProcessTree(previewProc, { graceMs: 250 });
     const cleaned = await removeDirWithRetries(profileDir, 24);
     if (!cleaned) {

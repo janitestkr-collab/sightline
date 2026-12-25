@@ -111,8 +111,8 @@ export function GlossStepperCard({
       <div ref={liveCardRef} className="avatar-live-first-card">
         <img
           src="/plates/empty-upload-emblem.webp"
-          width={112}
-          height={112}
+          width={64}
+          height={64}
           decoding="async"
           alt=""
           className="emblem-plate-img avatar-live-first-plate"
