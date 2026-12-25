@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import '../styles/dialogs.css';
 import { trapSheetFocus } from '../state/modal-slice';
 import type { ExhibitAsset } from '../state/types';
 import { CloseIcon, CommandIcon, SearchIcon } from './Icons';

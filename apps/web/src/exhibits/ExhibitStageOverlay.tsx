@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { ExhibitAsset, SafeQuadrantLayout, SpatialPin } from '../state/types';
 
 export interface ExhibitStageOverlayProps {
@@ -102,15 +102,10 @@ export function ExhibitStageOverlay({
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [draggingPinId, setDraggingPinId] = useState<string | null>(null);
   const dragMovedRef = useRef<boolean>(false);
-  const [plateFallbackActive, setPlateFallbackActive] = useState(false);
   const [projectedShoulder, setProjectedShoulder] = useState<{ x: number; y: number } | null>(null);
   const [projectedLegacyTarget, setProjectedLegacyTarget] = useState<{ x: number; y: number } | null>(
     null,
   );
-
-  useEffect(() => {
-    setPlateFallbackActive(false);
-  }, [exhibit.id, exhibit.plateImage]);
 
   // Exact pointer-to-normalized conversion using SVG CTM inverse across meet/mobile viewBoxes
   const clientToNormalized = useCallback((clientX: number, clientY: number) => {
@@ -321,8 +316,8 @@ export function ExhibitStageOverlay({
   const titleY = pillY + (compactMobile ? 64 : 74);
   const subY = pillY + (compactMobile ? 128 : 106);
 
-  // Mandate #3: >=46px rendered desktop hit target (96 * 0.55 = 52.8px) & >=46px mobile (224 * 0.215 = 48.2px)
-  const hitRadius = compactMobile ? 112 : 48;
+  // Mandate #3/#1: >=46px rendered desktop hit target & >=47px mobile even on 360x640 short viewport
+  const hitRadius = compactMobile ? 124 : 48;
 
   return (
     <svg
@@ -355,24 +350,15 @@ export function ExhibitStageOverlay({
         ) : null}
       </defs>
 
-      {/* High-resolution museum exhibit plate (.webp with seamless .jpg fallback onError) */}
+      {/* High-resolution museum exhibit WebP plate */}
       <image
-        href={
-          plateFallbackActive && exhibit.plateFallbackImage
-            ? exhibit.plateFallbackImage
-            : exhibit.plateImage
-        }
+        href={exhibit.plateImage}
         x="0"
         y="0"
         width={VIEW_W}
         height={VIEW_H}
         preserveAspectRatio={exhibit.sourceKind === 'custom' ? 'xMidYMid meet' : 'xMidYMid slice'}
         mask={exhibit.sourceKind === 'builtin' && !compactMobile ? `url(#${plateMaskId})` : undefined}
-        onError={() => {
-          if (!plateFallbackActive && exhibit.plateFallbackImage) {
-            setPlateFallbackActive(true);
-          }
-        }}
       />
 
       {/* Smooth 35% spotlight dimming veil extending edge-to-edge across dark stage (zero letterbox seam) */}
@@ -382,8 +368,8 @@ export function ExhibitStageOverlay({
         y="-200"
         width={VIEW_W + 1600}
         height={VIEW_H + 400}
-        fill="var(--color-surface-black)"
-        fillOpacity="0.35"
+        fill="var(--t0-canvas)"
+        fillOpacity="0.38"
         mask={`url(#${maskId})`}
         pointerEvents="none"
       />

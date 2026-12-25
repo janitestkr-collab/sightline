@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import '../styles/dialogs.css';
 import { lookupGlossaryTermNote } from '../exhibits/glossary-notes';
 import { trapSheetFocus } from '../state/modal-slice';
 import type {
@@ -17,7 +18,6 @@ import {
   RepeatIcon,
   ResetIcon,
   SigningHandIcon,
-  TrophyIcon,
 } from './Icons';
 
 export interface DeafStudyDialogProps {
@@ -108,7 +108,6 @@ export function DeafStudyDialog({
   const [localMasteredIds, setLocalMasteredIds] = useState<string[]>(
     () => studyProgress?.masteredCardIds ?? [],
   );
-  const [plateFallbackActive, setPlateFallbackActive] = useState(false);
 
   const questions = useMemo<readonly StudyQuizQuestion[]>(() => {
     const engineQuestions = getV2Engines().studyEngine?.buildPinQuizQuestions?.(exhibit);
@@ -142,7 +141,6 @@ export function DeafStudyDialog({
     setStreak(0);
     setCardIdx(0);
     setCardFlipped(false);
-    setPlateFallbackActive(false);
     setLocalCorrectIds(studyProgress?.masteredPinIds ?? []);
     setLocalMasteredIds(studyProgress?.masteredCardIds ?? []);
   }, [exhibit.id]);
@@ -242,10 +240,6 @@ export function DeafStudyDialog({
     flashcards.length > 0 ? Math.min(1, masteredCardIds.length / flashcards.length) : 0;
   const quizMasteredAll = questions.length > 0 && correctIds.length >= questions.length;
   const cardsMasteredAll = flashcards.length > 0 && masteredCardIds.length >= flashcards.length;
-  const diagramHref =
-    plateFallbackActive && exhibit.plateFallbackImage
-      ? exhibit.plateFallbackImage
-      : exhibit.plateImage;
 
   return (
     <dialog
@@ -372,9 +366,14 @@ export function DeafStudyDialog({
         >
           {quizMasteredAll ? (
             <div className="study-celebration-card" role="status">
-              <span className="study-celebration-halo" aria-hidden="true">
-                <TrophyIcon size={24} />
-              </span>
+              <img
+                src="/plates/study-mastery-emblem.webp"
+                width={112}
+                height={112}
+                decoding="async"
+                alt=""
+                className="emblem-plate-img study-mastery-plate"
+              />
               <div>
                 <p className="study-celebration-title">All {questions.length} spatial pins mastered</p>
                 <p className="form-hint tabular-nums">
@@ -418,17 +417,12 @@ export function DeafStudyDialog({
                   aria-label={`Select the matching spatial pin on ${exhibit.title}`}
                 >
                   <image
-                    href={diagramHref}
+                    href={exhibit.plateImage}
                     x="0"
                     y="0"
                     width="1600"
                     height="900"
                     preserveAspectRatio={exhibit.sourceKind === 'custom' ? 'xMidYMid meet' : 'xMidYMid slice'}
-                    onError={() => {
-                      if (!plateFallbackActive && exhibit.plateFallbackImage) {
-                        setPlateFallbackActive(true);
-                      }
-                    }}
                   />
                   {exhibit.pins.map((pin) => {
                     const cx = Math.round(pin.x * 1600);
@@ -516,7 +510,17 @@ export function DeafStudyDialog({
               ) : null}
             </>
           ) : (
-            <p className="form-hint">Add spatial pins to this exhibit to start a Pin Check Quiz.</p>
+            <div className="study-empty-state">
+              <img
+                src="/plates/study-mastery-emblem.webp"
+                width={112}
+                height={112}
+                decoding="async"
+                alt=""
+                className="emblem-plate-img"
+              />
+              <p className="form-hint">Add spatial pins to this exhibit to start a Pin Check Quiz.</p>
+            </div>
           )}
         </div>
 
@@ -529,9 +533,14 @@ export function DeafStudyDialog({
         >
           {cardsMasteredAll ? (
             <div className="study-celebration-card" role="status">
-              <span className="study-celebration-halo" aria-hidden="true">
-                <TrophyIcon size={24} />
-              </span>
+              <img
+                src="/plates/study-mastery-emblem.webp"
+                width={112}
+                height={112}
+                decoding="async"
+                alt=""
+                className="emblem-plate-img study-mastery-plate"
+              />
               <div>
                 <p className="study-celebration-title">All {flashcards.length} ASL terms mastered</p>
                 <p className="form-hint">Saved to studyProgress.v1 across page reloads.</p>
@@ -663,7 +672,17 @@ export function DeafStudyDialog({
               </div>
             </>
           ) : (
-            <p className="form-hint">Add glossary terms in Pin Studio to generate ASL flashcards.</p>
+            <div className="study-empty-state">
+              <img
+                src="/plates/study-mastery-emblem.webp"
+                width={112}
+                height={112}
+                decoding="async"
+                alt=""
+                className="emblem-plate-img"
+              />
+              <p className="form-hint">Add glossary terms in Pin Studio to generate ASL flashcards.</p>
+            </div>
           )}
         </div>
       </div>

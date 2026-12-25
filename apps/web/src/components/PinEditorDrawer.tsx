@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import '../styles/dialogs.css';
 import { trapSheetFocus } from '../state/modal-slice';
 import type {
   ExhibitAsset,
@@ -134,9 +135,9 @@ export function PinEditorDrawer({
   const [threadAuthor, setThreadAuthor] = useState('');
   const [threadDraft, setThreadDraft] = useState('');
   const [postingThread, setPostingThread] = useState(false);
-  const [pendingConfirmAction, setPendingConfirmAction] = useState<'delete_deck' | 'reset' | null>(
-    null,
-  );
+  const [pendingConfirmAction, setPendingConfirmAction] = useState<
+    'delete_deck' | 'reset' | 'delete_pin' | null
+  >(null);
 
   useEffect(() => {
     setActiveTab(initialTab);
@@ -327,8 +328,12 @@ export function PinEditorDrawer({
               ) : null}
             </div>
 
-            {pendingConfirmAction ? (
-              <div className="confirm-inline-card" role="alert">
+            {pendingConfirmAction === 'delete_deck' || pendingConfirmAction === 'reset' ? (
+              <div
+                className="confirm-inline-card"
+                data-testid="confirm-inline-card"
+                role="alert"
+              >
                 <p className="form-hint">
                   {pendingConfirmAction === 'delete_deck'
                     ? `Delete custom deck "${exhibit.shortLabel}" permanently?`
@@ -563,7 +568,7 @@ export function PinEditorDrawer({
             </ul>
           </div>
 
-          {/* Active Pin Editor (debounced Undo bursts + demoted Remove action) */}
+          {/* Active Pin Editor (debounced Undo bursts + gated 2-step Remove action) */}
           <div className="drawer-section">
             <div className="pin-context-header">
               <h3 className="drawer-section-heading">Edit Pin {activePin.index}</h3>
@@ -572,12 +577,46 @@ export function PinEditorDrawer({
                   type="button"
                   className="btn-quiet-danger"
                   aria-label={`Delete active pin ${activePin.index}: ${activePin.title}`}
-                  onClick={() => onDeletePin(activePin.id)}
+                  aria-expanded={pendingConfirmAction === 'delete_pin'}
+                  onClick={() =>
+                    setPendingConfirmAction((cur) => (cur === 'delete_pin' ? null : 'delete_pin'))
+                  }
                 >
                   Delete Pin
                 </button>
               ) : null}
             </div>
+
+            {pendingConfirmAction === 'delete_pin' && exhibit.pins.length > 1 ? (
+              <div
+                className="confirm-inline-card"
+                data-testid="confirm-inline-card"
+                role="alert"
+              >
+                <p className="form-hint">
+                  Delete Pin {activePin.index} (&ldquo;{activePin.title}&rdquo;)? You can undo this in Workspace History.
+                </p>
+                <div className="confirm-inline-actions">
+                  <button
+                    type="button"
+                    className="btn-pearl"
+                    onClick={() => setPendingConfirmAction(null)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-quiet-danger"
+                    onClick={() => {
+                      onDeletePin(activePin.id);
+                      setPendingConfirmAction(null);
+                    }}
+                  >
+                    Confirm Delete Pin
+                  </button>
+                </div>
+              </div>
+            ) : null}
 
             <div className="form-field">
               <label htmlFor="pin-title-input" className="form-label">

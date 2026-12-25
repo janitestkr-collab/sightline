@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import '../styles/dialogs.css';
 import { computeWordDiff } from '../state/engine-bridge';
 import type {
   EngineSessionSnapshot,
@@ -71,16 +72,11 @@ export function BidirectionalStagePane({
 }: BidirectionalStagePaneProps) {
   const bidirectionalVideoRef = useRef<HTMLVideoElement | null>(null);
   const [mirrorCamera, setMirrorCamera] = useState(true);
-  const [biThumbFallback, setBiThumbFallback] = useState(false);
   const [showWordDiff, setShowWordDiff] = useState(false);
   const [biFeedbackOpen, setBiFeedbackOpen] = useState(false);
   const [biFeedbackDraft, setBiFeedbackDraft] = useState('');
   const [biFeedbackSending, setBiFeedbackSending] = useState(false);
   const [biFeedbackNotice, setBiFeedbackNotice] = useState<string | null>(null);
-
-  useEffect(() => {
-    setBiThumbFallback(false);
-  }, [exhibit.id, exhibit.plateImage]);
 
   // Bind webcam or PD sample video to Bidirectional 640x480 viewport (NEVER fall back to NOAA clip on JWST/DNA)
   useEffect(() => {
@@ -232,9 +228,14 @@ export function BidirectionalStagePane({
               />
             ) : (
               <div className="camera-no-clip-placeholder" data-testid="bidirectional-live-ready">
-                <span className="avatar-live-first-emblem" aria-hidden="true">
-                  <CameraIcon size={24} />
-                </span>
+                <img
+                  src="/plates/consent-emblem.webp"
+                  width={108}
+                  height={108}
+                  decoding="async"
+                  alt=""
+                  className="emblem-plate-img"
+                />
                 <p className="avatar-live-first-title">Live Camera Ready for {exhibit.shortLabel}</p>
                 <p className="avatar-live-first-sub">
                   No pre-recorded Public Domain ASL clip ships for this exhibit. Enable your 640×480 webcam for live signing, or use Refine with Gaze below.
@@ -320,21 +321,12 @@ export function BidirectionalStagePane({
                 aria-label={`Zoomed view of Pin ${activePin.index}: ${activePin.title}`}
               >
                 <image
-                  href={
-                    biThumbFallback && exhibit.plateFallbackImage
-                      ? exhibit.plateFallbackImage
-                      : exhibit.plateImage
-                  }
+                  href={exhibit.plateImage}
                   x="0"
                   y="0"
                   width={plateW}
                   height={plateH}
                   preserveAspectRatio={exhibit.sourceKind === 'custom' ? 'xMidYMid meet' : 'xMidYMid slice'}
-                  onError={() => {
-                    if (!biThumbFallback && exhibit.plateFallbackImage) {
-                      setBiThumbFallback(true);
-                    }
-                  }}
                 />
                 <circle
                   cx={Math.round(activePin.x * plateW)}

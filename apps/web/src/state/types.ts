@@ -33,6 +33,8 @@ export interface SessionReceiptSnapshot {
   durationSec: number;
   pinsVisited: number;
   segmentsCaptured: number;
+  gazeRefinements?: number;
+  creditsUsedLabel?: string;
   origin: SessionOrigin;
   endedAtIso: string;
 }
@@ -211,7 +213,6 @@ export interface ExhibitAsset {
   subtitle: string;
   sourceKind: 'builtin' | 'custom';
   plateImage: string;
-  plateFallbackImage?: string;
   plateAlt: string;
   aspectWidth: number;
   aspectHeight: number;

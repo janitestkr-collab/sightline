@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import '../styles/dialogs.css';
 import { trapSheetFocus } from '../state/modal-slice';
 import type { PendingAutoPinReview, SpatialPin } from '../state/types';
 import { CheckIcon, CloseIcon } from './Icons';
@@ -36,11 +37,6 @@ export function AutoPinReviewDialog({
       initialSelected[pin.id] = true;
     }
     setSelectedIds(initialSelected);
-  }, [review]);
-
-  useEffect(() => {
-    if (!review || !dialogRef.current) return;
-    return trapSheetFocus(dialogRef.current);
   }, [review]);
 
   useEffect(() => {

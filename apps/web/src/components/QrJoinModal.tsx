@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import '../styles/dialogs.css';
 import { generateQrSvg } from '../engine/qr-svg';
 import { trapSheetFocus } from '../state/modal-slice';
 import type { ExhibitAsset } from '../state/types';
@@ -48,7 +49,7 @@ export function QrJoinModal({
   }, [shareUrl, exhibit.cloudDeckId, exhibit.id]);
 
   const qrMatrix = useMemo(() => buildLocalQrMatrix(resolvedUrl), [resolvedUrl]);
-  const quiet = 3;
+  const quiet = 4;
   const viewDim = qrMatrix.size + quiet * 2;
 
   const qrPathData = useMemo(() => {

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import '../styles/dialogs.css';
 import { trapSheetFocus } from '../state/modal-slice';
 import { CloseIcon } from './Icons';
 
@@ -18,12 +19,6 @@ export function ConsentSheet({
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const [agreeTerms, setAgreeTerms] = useState(false);
   const [agreeNoThirdParties, setAgreeNoThirdParties] = useState(false);
-
-  // Sync native <dialog>.showModal() + Safari light-dismiss backdrop fallback (Modern Web Guidance)
-  useEffect(() => {
-    if (!open || !dialogRef.current) return;
-    return trapSheetFocus(dialogRef.current);
-  }, [open]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -82,9 +77,19 @@ export function ConsentSheet({
     >
       <div className="dialog-inner">
         <div className="dialog-header">
-          <h2 id="consent-dialog-title" className="dialog-title">
-            Camera &amp; Sign-Speak Biometric Consent
-          </h2>
+          <div className="dialog-emblem-header">
+            <img
+              src="/plates/consent-emblem.webp"
+              width={108}
+              height={108}
+              decoding="async"
+              alt=""
+              className="emblem-plate-img"
+            />
+            <h2 id="consent-dialog-title" className="dialog-title">
+              Camera &amp; Sign-Speak Biometric Consent
+            </h2>
+          </div>
           <button
             type="button"
             className="btn-pearl"

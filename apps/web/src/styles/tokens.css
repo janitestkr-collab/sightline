@@ -1,7 +1,6 @@
 /* Hallmark v2.0.0 | theme: Architectural Matte Dark Studio | genre: modern-minimal | posture: restrained | surface: absolute | nav: floating-matte-capsule | footer: calm-scope-strip | signature: spatial-asl-stage */
-/* Critique: 5-tier obsidian-slate matte studio (#090b10 -> #293347), velvet sky-blue pill CTAs (#74b3ff/#06111f AAA >=8.8:1), warm cream editorial card (#f2eee5/#11161f AAA >=14.2:1), M3 Expressive linear() physics, self-hosted Inter WOFF2, zero inset bevels, zero >=700 weights. */
-/* Hallmark · waive 7b · surface: absolute · Architectural Matte Studio reserves --color-surface-black #000000 strictly for 21:1 WCAG AAA Theater Mode and exhibit spotlight dimming */
-/* Hallmark · waive 29 · nav: floating-matte-capsule · Architectural matte frosted studio header, stage pills, and floating action dock use translucent slate blur with opaque prefers-reduced-transparency fallbacks */
+/* Critique: 5-tier obsidian-slate matte studio (#090b10 -> #293347), velvet sky-blue pill CTAs (#74b3ff/#06111f AAA >=9.1:1), opaque matte elevation (0 glass blur), M3 Expressive linear() physics, self-hosted Inter WOFF2, zero inset bevels, zero >=700 weights. */
+/* Hallmark · waive 7b · surface: absolute · Architectural Matte Studio scopes #000000 strictly to 21:1 WCAG AAA Theater Mode ([data-contrast="theater"]) */
 
 @font-face {
   font-family: "Inter";
@@ -22,16 +21,15 @@
 :root {
   color-scheme: dark;
 
-  /* 1. 5-Tier Architectural Matte Obsidian-Slate Palette */
+  /* 5-Tier Architectural Matte Obsidian-Slate Palette */
   --t0-canvas: #090b10;
   --t1-surface: #11151e;
   --t2-elevated: #171d2a;
   --t3-interactive: #202838;
   --t4-pressed: #293347;
   --stage-floor: #0c1018;
-  --color-surface-black: #000000;
 
-  /* 2. Soft 360-deg Matte Hairlines & Single-Layer Calm Ambient Elevation (ZERO inset bevels) */
+  /* Matte Hairlines & Flat Polarity Ambient Elevation */
   --hairline: rgba(232, 240, 255, 0.08);
   --hairline-strong: rgba(232, 240, 255, 0.16);
   --matte-ring: 0 0 0 1px rgba(232, 240, 255, 0.08);
@@ -39,25 +37,15 @@
   --matte-ring-active: 0 0 0 1.5px rgba(116, 179, 255, 0.56);
   --matte-ring-danger: 0 0 0 1px rgba(232, 92, 85, 0.36);
 
-  --glass-dock: rgba(15, 19, 28, 0.88);
-  --glass-pill: rgba(15, 19, 28, 0.84);
-  --glass-pill-hover: rgba(23, 29, 42, 0.94);
-  --glass-header: rgba(9, 11, 16, 0.88);
-  --scrim: rgba(4, 6, 12, 0.72);
+  --shadow-stage: 0 4px 16px -6px rgba(2, 5, 12, 0.34);
+  --shadow-card: 0 3px 12px -6px rgba(2, 5, 12, 0.28);
+  --shadow-float: 0 8px 24px -8px rgba(2, 5, 12, 0.42);
+  --shadow-cta: 0 2px 8px -4px rgba(2, 6, 16, 0.28);
 
-  --shadow-stage: 0 20px 48px -18px rgba(2, 5, 12, 0.64);
-  --shadow-card: 0 12px 32px -12px rgba(2, 5, 12, 0.52);
-  --shadow-float: 0 14px 36px -10px rgba(2, 5, 12, 0.62);
-  --shadow-cta: 0 6px 18px -6px rgba(2, 6, 16, 0.48);
-  --shadow-sheet: 0 -18px 48px rgba(2, 5, 12, 0.68);
-  --shadow-drawer: -18px 0 48px rgba(2, 5, 12, 0.68);
-
-  /* 3. WCAG AAA Obsidian-Slate Text Ink (--ink-3 lifted to #93a3bc = 7.7:1 AAA on #090b10) */
+  /* WCAG AAA Obsidian-Slate Text Ink & Velvet Matte Sky-Blue Accent */
   --ink-1: #f0f4fa;
   --ink-2: #a5b2c7;
   --ink-3: #93a3bc;
-
-  /* 4. Velvet Matte Sky-Blue Accent (on-sky/accent-sky = 9.1:1 AAA) */
   --accent-sky: #74b3ff;
   --accent-sky-hover: #87bfff;
   --accent-sky-press: #5d9ef0;
@@ -65,58 +53,31 @@
   --sky-tint-bg: rgba(116, 179, 255, 0.16);
   --sky-selection-bg: rgba(116, 179, 255, 0.28);
   --live-emerald: #4ade80;
-  --amber-ink: #f6c977;
-  --amber-tint: rgba(246, 201, 119, 0.14);
   --danger-ink: #ffb4ae;
-  --danger-tint: rgba(232, 92, 85, 0.16);
   --hover-sheen: rgba(240, 244, 250, 0.05);
-  --qr-paper: #ffffff;
-  --qr-ink: #090b10;
 
-  /* 5. Warm Matte Cream Editorial Card (Bidirectional Right Panel ONLY — >=14.2:1 AAA) */
-  --cream-surface: #f2eee5;
-  --cream-card-inner: #eae4d8;
-  --cream-pill-bg: #e7e1d4;
-  --cream-pill-hover: #ddd6c6;
-  --cream-pill-press: #d2cab8;
-  --cream-ink: #11161f;
-  --cream-muted: #4b5565;
-  --cream-rule: rgba(17, 22, 31, 0.12);
-  --cream-ring: 0 0 0 1px rgba(17, 22, 31, 0.13);
-  --cream-diff-bg: rgba(116, 179, 255, 0.24);
-  --cream-diff-ink: #0a2d5e;
-  --cream-selection-bg: rgba(116, 179, 255, 0.30);
-
-  /* 6. Stage & Exhibit SVG Token Aliases (preserves untouched exhibit SVG overlays) */
+  /* Stage & Exhibit SVG Token Aliases */
   --color-body-on-dark: var(--ink-1);
-  --color-body-muted: var(--ink-2);
   --color-primary-on-dark: var(--accent-sky);
   --color-primary: var(--accent-sky);
-  --color-dark-control-bg: var(--glass-pill);
-  --color-dark-hairline: var(--hairline);
-  --color-dark-hairline-strong: var(--hairline-strong);
   --stage-bg: var(--t1-surface);
-  --stage-panel-bg: var(--t2-elevated);
   --stage-frame-bg: var(--stage-floor);
   --caption-rail-bg: var(--t1-surface);
   --caption-size: 22px;
 
-  /* 7. Typography (weights 400 / 500 / 600 strictly — ZERO >= 700) */
+  /* Typography (weights 400 / 500 / 600 strictly — ZERO >= 700) */
   --font-display: "Inter", "SF Pro Display", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
   --font-text: "Inter", "SF Pro Text", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
-
   --weight-regular: 400;
   --weight-medium: 500;
   --weight-semibold: 600;
-
-  --text-lead: clamp(1.375rem, 1.2rem + 0.65vw, 1.625rem);
   --text-tagline: 20px;
   --text-body: 16px;
   --text-control: 14px;
   --text-caption: 14px;
   --text-fine-print: 12px;
 
-  /* 8. Complete Spacing Scale */
+  /* Spacing, Radii & Layout */
   --space-2xs: 2px;
   --space-xxs: 4px;
   --space-6: 6px;
@@ -128,73 +89,50 @@
   --space-20: 20px;
   --space-lg: 24px;
   --space-xl: 32px;
-  --space-xxl: 48px;
   --stage-gutter: clamp(16px, 2.2vw, 28px);
 
-  /* 9. Architectural Radius Grammar */
   --radius-xs: 6px;
   --radius-sm: 10px;
   --radius-md: 14px;
   --radius-lg: 20px;
-  --radius-card: 22px;
   --radius-stage: 24px;
   --radius-pill: 9999px;
   --radius-full: 9999px;
 
-  /* 10. Layout Measurements (52px compact studio subnav unlocks >=60% stage share at 900px) */
   --container-max: 1360px;
   --reading-max: 960px;
   --subnav-height: 52px;
   --touch-min: 44px;
 
-  /* 11. M3 Expressive Spatial vs Effects Motion Physics (cubic-bezier fallback -> linear() promotion below) */
+  /* M3 Expressive Spatial vs Effects Motion Physics */
   --spring-spatial-fast: cubic-bezier(0.22, 1, 0.36, 1);
   --dur-spatial-fast: 220ms;
   --spring-spatial-default: cubic-bezier(0.32, 0.72, 0, 1);
   --dur-spatial-default: 320ms;
-  --spring-spatial-expressive: cubic-bezier(0.34, 1.48, 0.64, 1);
-  --dur-spatial-expressive: 280ms;
   --spring-effects: cubic-bezier(0.2, 0, 0, 1);
   --dur-effects-fast: 120ms;
   --dur-effects-default: 180ms;
-  --ease-exit: cubic-bezier(0.4, 0, 1, 1);
-  --dur-exit-fast: 130ms;
-  --dur-exit-default: 160ms;
-  --dur-sheet-out: 210ms;
-
-  /* Area-Proportional Tactile Press & Reduced-Motion Crossfade */
   --press-sm: 0.94;
   --press-md: 0.97;
   --press-lg: 0.985;
   --dur-tap: 110ms;
   --dur-rm-fade: 130ms;
-  --dur-rm-fade-exit: 110ms;
 }
 
 @supports (animation-timing-function: linear(0, 1)) {
   :root {
-    /* Spatial Fast: k=800 zeta=0.80 peak=1.015 */
     --spring-spatial-fast: linear(
       0, 0.118 7.1%, 0.347 14.3%, 0.573 21.4%, 0.752 28.6%, 0.875 35.7%,
       0.951 42.9%, 0.991 50%, 1.010 57.1%, 1.015 64.3%, 1.014 71.4%,
       1.011 78.6%, 1.007 85.7%, 1.004 92.9%, 1
     );
     --dur-spatial-fast: 280ms;
-    /* Spatial Default: k=380 zeta=0.88 peak=1.003 */
     --spring-spatial-default: linear(
       0, 0.103 7.1%, 0.303 14.3%, 0.506 21.4%, 0.674 28.6%, 0.798 35.7%,
       0.883 42.9%, 0.937 50%, 0.970 57.1%, 0.988 64.3%, 0.997 71.4%,
       1.001 78.6%, 1.003 85.7%, 1.003 92.9%, 1
     );
     --dur-spatial-default: 380ms;
-    /* Spatial Expressive: k=460 zeta=0.68 peak=1.054 (strictly low-frequency celebration moments only) */
-    --spring-spatial-expressive: linear(
-      0, 0.141 7.1%, 0.414 14.3%, 0.678 21.4%, 0.872 28.6%, 0.988 35.7%,
-      1.041 42.9%, 1.054 50%, 1.047 57.1%, 1.032 64.3%, 1.017 71.4%,
-      1.007 78.6%, 1.001 85.7%, 0.998 92.9%, 1
-    );
-    --dur-spatial-expressive: 400ms;
-    /* Effects: zeta=1.00 peak=1.000 (Zero Overshoot — opacity, color, background-color, stroke-dashoffset) */
     --spring-effects: linear(
       0, 0.228 12.5%, 0.537 25%, 0.751 37.5%, 0.874 50%,
       0.939 62.5%, 0.971 75%, 0.987 87.5%, 1
@@ -202,31 +140,36 @@
   }
 }
 
-/* 21:1 High-Contrast Theater Mode — pure #000000 canvas, stage, and caption card */
+/* 21:1 High-Contrast Theater Mode — pure #000000 scoped strictly to [data-contrast="theater"] */
 [data-contrast="theater"] {
-  --t0-canvas: var(--color-surface-black);
-  --stage-bg: var(--color-surface-black);
-  --stage-panel-bg: var(--color-surface-black);
-  --stage-frame-bg: var(--color-surface-black);
-  --caption-rail-bg: var(--color-surface-black);
+  --theater-black: #000000;
   --hairline: rgba(240, 244, 250, 0.38);
   --hairline-strong: rgba(240, 244, 250, 0.72);
   --matte-ring: 0 0 0 1.5px rgba(240, 244, 250, 0.44);
   --matte-ring-strong: 0 0 0 1.5px rgba(240, 244, 250, 0.72);
 }
 
-[data-caption-scale="17"] {
-  --caption-size: 17px;
+[data-contrast="theater"] body,
+[data-contrast="theater"] .app-shell,
+[data-contrast="theater"] .subnav,
+[data-contrast="theater"] .stage-dark,
+[data-contrast="theater"] .stage-viewport,
+[data-contrast="theater"] .avatar-frame[data-backing="solid"],
+[data-contrast="theater"] .avatar-mobile-dock,
+[data-contrast="theater"] .camera-frame-box,
+[data-contrast="theater"] .caption-rail-inner,
+[data-contrast="theater"] .study-diagram-wrap,
+[data-contrast="theater"] .stage-floating-controls,
+[data-contrast="theater"] .feedback-input,
+[data-contrast="theater"] .reply-input,
+[data-contrast="theater"] .form-input,
+[data-contrast="theater"] .form-textarea,
+[data-contrast="theater"] .meter-track {
+  background-color: var(--theater-black);
+  color: var(--ink-1);
 }
 
-[data-caption-scale="22"] {
-  --caption-size: 22px;
-}
-
-[data-caption-scale="28"] {
-  --caption-size: 28px;
-}
-
-[data-caption-scale="32"] {
-  --caption-size: 32px;
-}
+[data-caption-scale="17"] { --caption-size: 17px; }
+[data-caption-scale="22"] { --caption-size: 22px; }
+[data-caption-scale="28"] { --caption-size: 28px; }
+[data-caption-scale="32"] { --caption-size: 32px; }
