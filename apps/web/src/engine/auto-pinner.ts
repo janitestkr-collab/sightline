@@ -1215,37 +1215,49 @@ export function extractAutoPinsFromRaster(
   const srcH = Math.max(1, Math.floor(imageData.height));
   const rgba = imageData.data;
 
-  // Downsample RGBA to 160x90 grayscale luminance [0..1] + histogram for fast exact median
-  const luma = new Float32Array(RASTER_GRID_W * RASTER_GRID_H);
+  // Downsample RGBA to 160x90 integer luminance [0..255] + histogram for fast exact median
+  const luma = new Uint8Array(RASTER_GRID_W * RASTER_GRID_H);
   const hist = new Uint32Array(256);
   const sxOffset = new Int32Array(RASTER_GRID_W);
+  const cellColLut = new Uint8Array(RASTER_GRID_W);
+  const cellW = RASTER_GRID_W / SALIENCY_COLS;
+  const cellH = RASTER_GRID_H / SALIENCY_ROWS;
   for (let gx = 0; gx < RASTER_GRID_W; gx += 1) {
-    sxOffset[gx] = Math.min(srcW - 1, Math.floor(((gx + 0.5) * srcW) / RASTER_GRID_W)) * 4;
+    sxOffset[gx] = Math.min(srcW - 1, ((gx + 0.5) * srcW / RASTER_GRID_W) | 0) * 4;
+    cellColLut[gx] = Math.min(SALIENCY_COLS - 1, (gx / cellW) | 0);
   }
   const rgbaLen = rgba.length;
-  const inv255 = 1 / 255;
+  const fullStrideSafe = srcW * srcH * 4 <= rgbaLen;
 
   for (let gy = 0; gy < RASTER_GRID_H; gy += 1) {
-    const sy = Math.min(srcH - 1, Math.floor(((gy + 0.5) * srcH) / RASTER_GRID_H));
+    const sy = Math.min(srcH - 1, ((gy + 0.5) * srcH / RASTER_GRID_H) | 0);
     const rowBase = sy * srcW * 4;
     const dstRow = gy * RASTER_GRID_W;
-    for (let gx = 0; gx < RASTER_GRID_W; gx += 1) {
-      const idx = rowBase + sxOffset[gx]!;
-      const r = idx < rgbaLen ? rgba[idx]! : 0;
-      const g = idx + 1 < rgbaLen ? rgba[idx + 1]! : 0;
-      const b = idx + 2 < rgbaLen ? rgba[idx + 2]! : 0;
-      const aByte = idx + 3 < rgbaLen ? rgba[idx + 3]! : 255;
-      const lum =
-        aByte === 255
-          ? (0.299 * r + 0.587 * g + 0.114 * b) * inv255
-          : (0.299 * r + 0.587 * g + 0.114 * b) * (aByte * inv255) * inv255;
-      luma[dstRow + gx] = lum;
-      const bin = Math.round(lum * 255);
-      hist[bin < 0 ? 0 : bin > 255 ? 255 : bin]! += 1;
+    if (fullStrideSafe) {
+      for (let gx = 0; gx < RASTER_GRID_W; gx += 1) {
+        const idx = rowBase + sxOffset[gx]!;
+        const aByte = rgba[idx + 3]!;
+        let lumByte = (77 * rgba[idx]! + 150 * rgba[idx + 1]! + 29 * rgba[idx + 2]!) >> 8;
+        if (aByte !== 255) lumByte = (lumByte * aByte) >> 8;
+        luma[dstRow + gx] = lumByte;
+        hist[lumByte]! += 1;
+      }
+    } else {
+      for (let gx = 0; gx < RASTER_GRID_W; gx += 1) {
+        const idx = rowBase + sxOffset[gx]!;
+        const r = idx < rgbaLen ? rgba[idx]! : 0;
+        const g = idx + 1 < rgbaLen ? rgba[idx + 1]! : 0;
+        const b = idx + 2 < rgbaLen ? rgba[idx + 2]! : 0;
+        const aByte = idx + 3 < rgbaLen ? rgba[idx + 3]! : 255;
+        let lumByte = (77 * r + 150 * g + 29 * b) >> 8;
+        if (aByte !== 255) lumByte = (lumByte * aByte) >> 8;
+        luma[dstRow + gx] = lumByte;
+        hist[lumByte]! += 1;
+      }
     }
   }
 
-  // Exact median background luminance
+  // Exact median background luminance [0..255]
   const halfPixels = (RASTER_GRID_W * RASTER_GRID_H) >> 1;
   let accum = 0;
   let medianBin = 128;
@@ -1256,13 +1268,14 @@ export function extractAutoPinsFromRaster(
       break;
     }
   }
-  const medianLuma = medianBin * inv255;
 
-  // 3x3 Sobel edge magnitude |Gx| + |Gy| + contrast delta vs median background
+  // Fused 3x3 integer Sobel edge magnitude + contrast delta + 8x6 cell energy accumulation
   const pixelSal = new Float32Array(RASTER_GRID_W * RASTER_GRID_H);
+  const cellEnergy = new Float32Array(SALIENCY_COLS * SALIENCY_ROWS);
   const marginX = Math.ceil(RASTER_GRID_W * 0.04); // 4% outer margin
   const marginY = Math.ceil(RASTER_GRID_H * 0.04);
   const pillMaskXLimit = Math.floor(0.22 * RASTER_GRID_W - 0.5);
+  const inv255 = 1 / 255;
 
   for (let y = marginY; y < RASTER_GRID_H - marginY; y += 1) {
     const rowAbove = (y - 1) * RASTER_GRID_W;
@@ -1270,6 +1283,7 @@ export function extractAutoPinsFromRaster(
     const rowBelow = (y + 1) * RASTER_GRID_W;
     const inBottomMaskRow = (y + 0.5) / RASTER_GRID_H > 0.82;
     const startX = inBottomMaskRow ? Math.max(marginX, pillMaskXLimit + 1) : marginX;
+    const cellRowBase = Math.min(SALIENCY_ROWS - 1, (y / cellH) | 0) * SALIENCY_COLS;
 
     for (let x = startX; x < RASTER_GRID_W - marginX; x += 1) {
       const tl = luma[rowAbove + x - 1]!;
@@ -1282,27 +1296,17 @@ export function extractAutoPinsFromRaster(
       const bc = luma[rowBelow + x]!;
       const br = luma[rowBelow + x + 1]!;
 
-      const gx = -tl + tr - 2 * ml + 2 * mr - bl + br;
-      const gy = -tl - 2 * tc - tr + bl + 2 * bc + br;
-      const rawEdge = Math.abs(gx) + Math.abs(gy);
-      const rawContrast = Math.abs(mc - medianLuma);
-      const edge = rawEdge > 0.02 ? rawEdge : 0;
-      const contrast = rawContrast > 0.015 ? rawContrast : 0;
-      pixelSal[rowCur + x] = edge * 0.65 + contrast * 0.35;
-    }
-  }
-
-  // Aggregate saliency over 8x6 cell grid
-  const cellW = RASTER_GRID_W / SALIENCY_COLS;
-  const cellH = RASTER_GRID_H / SALIENCY_ROWS;
-  const cellEnergy = new Float32Array(SALIENCY_COLS * SALIENCY_ROWS);
-
-  for (let y = 0; y < RASTER_GRID_H; y += 1) {
-    const r = Math.min(SALIENCY_ROWS - 1, Math.floor(y / cellH));
-    const rowOff = y * RASTER_GRID_W;
-    for (let x = 0; x < RASTER_GRID_W; x += 1) {
-      const c = Math.min(SALIENCY_COLS - 1, Math.floor(x / cellW));
-      cellEnergy[r * SALIENCY_COLS + c]! += pixelSal[rowOff + x] ?? 0;
+      const gx = -tl + tr - (ml << 1) + (mr << 1) - bl + br;
+      const gy = -tl - (tc << 1) - tr + bl + (bc << 1) + br;
+      const rawEdge = (gx < 0 ? -gx : gx) + (gy < 0 ? -gy : gy);
+      const rawContrast = mc > medianBin ? mc - medianBin : medianBin - mc;
+      const edge = rawEdge > 5 ? rawEdge * inv255 : 0;
+      const contrast = rawContrast > 4 ? rawContrast * inv255 : 0;
+      const sal = edge * 0.65 + contrast * 0.35;
+      if (sal > 0) {
+        pixelSal[rowCur + x] = sal;
+        cellEnergy[cellRowBase + cellColLut[x]!]! += sal;
+      }
     }
   }
 

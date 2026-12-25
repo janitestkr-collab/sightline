@@ -38,7 +38,28 @@ function wireRealV2EnginesForTest(): void {
       ),
     extractAutoPinsFromSvg: (sanitizedSvg, title) => v2.extractAutoPinsFromSvg(sanitizedSvg, title),
     extractAutoPinsFromCanvas: (canvas, title) => v2.extractAutoPinsFromCanvas(canvas, title),
-    createTourController: (hooks) => v2.createTourController(hooks),
+    createTourController: (hooks) => {
+      const ctrl = v2.createTourController(hooks);
+      return {
+        setSteps: (steps) => ctrl.setSteps(steps),
+        play: (startIndex) => ctrl.play(startIndex),
+        pause: (reason) => ctrl.pause(reason),
+        resume: () => ctrl.resume(),
+        toggle: () => ctrl.toggle(),
+        next: () => ctrl.next(),
+        prev: () => ctrl.prev(),
+        jumpTo: (index) => ctrl.jumpTo(index),
+        stop: () => ctrl.stop(),
+        notifySlgRenderDone: (status) => ctrl.notifySlgRenderDone(status),
+        setHoverFocusPaused: (paused) => ctrl.setHoverFocusPaused(paused),
+        getSnapshot: () => ctrl.getSnapshot(),
+        subscribeProgress: (listener) =>
+          ctrl.subscribeProgress((stepProgress, overallProgress) =>
+            listener({ stepProgress, overallProgress }),
+          ),
+        dispose: () => ctrl.dispose(),
+      };
+    },
     computeAttentionSplitMetrics: (input) => v2.computeAttentionSplitMetrics(input),
     generateInteractiveHtmlBundle: (payload) => v2.generateInteractiveHtmlBundle(payload),
     deckStore: {
