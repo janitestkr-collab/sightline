@@ -5,7 +5,7 @@
 Sightline eliminates Visual Attention Split for Deaf and hard-of-hearing learners, museum visitors, and teams exploring dense visual material. Instead of trapping American Sign Language inside an opaque corner box disconnected from what it explains, Sightline composites Sign-Speak's live transparent `slg.3` WebRTC avatar directly onto interactive spatial pins over any diagram, architectural blueprint, slide, or uploaded PDF—complete with bidirectional `IRIS 5` continuous signing, `iris.5.gaze` refinement diffing, karaoke voice confirmation, `$0` multilingual captions, and offline WCAG AAA Braille-ready bundles.
 
 - **Live Web App:** https://sightline.quiet-ledger-27a12e8884b5.workers.dev
-- **Demo Video (≤ 3 min):** *(linked upon YouTube publish)*
+- **Demo Video (1 min 24 sec, 1080p60):** https://youtu.be/Jhx5uvNo91M
 - **License:** MIT (100% open source)
 
 ---
