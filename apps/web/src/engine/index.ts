@@ -12,6 +12,8 @@ export * from "./tour-controller";
 export * from "./deck-store";
 export * from "./attention-metrics";
 export * from "./bundle-exporter";
+export * from "./matte-kernel";
+export * from "./synthetic-preview";
 export * from "./live-adapter";
 export * from "./study-engine";
 export * from "./qr-svg";

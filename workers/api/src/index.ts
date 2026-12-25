@@ -61,11 +61,22 @@ const STATIC_SECURITY_HEADERS: Record<string, string> = {
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; worker-src 'self' blob:; connect-src 'self' https://api.sign-speak.com data: blob:; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
 };
 
+const HTML_PRELOAD_LINK_HEADER =
+  "</exhibits/noaa-lightning.webp>; rel=preload; as=image; fetchpriority=high, </samples/noaa-poster.webp>; rel=preload; as=image";
+
 function withStaticSecurityHeaders(response: Response): Response {
   const headers = new Headers(response.headers);
   for (const [key, value] of Object.entries(STATIC_SECURITY_HEADERS)) {
     if (!headers.has(key)) {
       headers.set(key, value);
+    }
+  }
+  const contentType = headers.get("Content-Type")?.toLowerCase() ?? "";
+  if (response.status >= 200 && response.status < 300 && contentType.includes("text/html")) {
+    if (!headers.has("Link")) {
+      headers.set("Link", HTML_PRELOAD_LINK_HEADER);
+    } else {
+      headers.append("Link", HTML_PRELOAD_LINK_HEADER);
     }
   }
   return new Response(response.body, {

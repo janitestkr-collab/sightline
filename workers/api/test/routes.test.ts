@@ -1120,7 +1120,71 @@ describe("Sightline Cloudflare Worker API routes", () => {
     expect(spaCsp).toContain("https://api.sign-speak.com");
     expect(spaCsp).not.toContain("fonts.googleapis.com");
     expect(spaCsp).not.toContain("fonts.gstatic.com");
+    expect(spaRes.headers.get("Link")).toBe(
+      "</exhibits/noaa-lightning.webp>; rel=preload; as=image; fetchpriority=high, </samples/noaa-poster.webp>; rel=preload; as=image",
+    );
     expect(await spaRes.text()).toContain("SPA");
+  });
+
+  it("emits HTTP Link preload header strictly on successful HTML responses while preserving security headers on all static assets", async () => {
+    const workerModule = await import("../src/index.js");
+    const assetsFetch = vi.fn(async (req: Request) => {
+      const pathname = new URL(req.url).pathname;
+      if (pathname === "/") {
+        return new Response("<!doctype html><html><body>Sightline</body></html>", {
+          status: 200,
+          headers: { "Content-Type": "text/html; charset=utf-8" },
+        });
+      }
+      if (pathname === "/samples/noaa-poster-portrait.webp") {
+        return new Response(new Uint8Array([0x52, 0x49, 0x46, 0x46]), {
+          status: 200,
+          headers: { "Content-Type": "image/webp" },
+        });
+      }
+      return new Response("<!doctype html><html>Not Found</html>", {
+        status: 404,
+        headers: { "Content-Type": "text/html; charset=utf-8" },
+      });
+    });
+
+    const staticEnv = {
+      ...env,
+      ASSETS: { fetch: assetsFetch },
+    };
+
+    const htmlRes = await workerModule.default.fetch(
+      new Request("https://sightline-api.workers.dev/", { method: "GET" }),
+      staticEnv,
+    );
+    expect(htmlRes.status).toBe(200);
+    expect(htmlRes.headers.get("Link")).toBe(
+      "</exhibits/noaa-lightning.webp>; rel=preload; as=image; fetchpriority=high, </samples/noaa-poster.webp>; rel=preload; as=image",
+    );
+    expect(htmlRes.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(htmlRes.headers.get("X-Frame-Options")).toBe("DENY");
+    expect(htmlRes.headers.get("Referrer-Policy")).toBe("strict-origin-when-cross-origin");
+    expect(htmlRes.headers.get("Permissions-Policy")).toBe("camera=(self), microphone=(self)");
+    expect(htmlRes.headers.get("Content-Security-Policy")).toContain("default-src 'self'");
+
+    const webpRes = await workerModule.default.fetch(
+      new Request("https://sightline-api.workers.dev/samples/noaa-poster-portrait.webp", {
+        method: "GET",
+      }),
+      staticEnv,
+    );
+    expect(webpRes.status).toBe(200);
+    expect(webpRes.headers.get("Link")).toBeNull();
+    expect(webpRes.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(webpRes.headers.get("Content-Security-Policy")).toContain("frame-ancestors 'none'");
+
+    const notFoundHtmlRes = await workerModule.default.fetch(
+      new Request("https://sightline-api.workers.dev/missing", { method: "GET" }),
+      staticEnv,
+    );
+    expect(notFoundHtmlRes.status).toBe(404);
+    expect(notFoundHtmlRes.headers.get("Link")).toBeNull();
+    expect(notFoundHtmlRes.headers.get("X-Frame-Options")).toBe("DENY");
   });
 
   it("ignores client durationSec on demo POST /api/translations and reserves full 1.2 cr (60s) from server-verified upload (P1-1 / SEC-P1-1)", async () => {
