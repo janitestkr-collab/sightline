@@ -193,6 +193,11 @@ export function useWorkspaceStore() {
   activeExhibitIdRef.current = activeExhibitId;
   const activePinIdRef = useRef(activePinId);
   activePinIdRef.current = activePinId;
+  const stageModeRef = useRef<StageMode>(stageMode);
+  stageModeRef.current = stageMode;
+  const biometricConsentedRef = useRef<boolean>(biometricConsented);
+  biometricConsentedRef.current = biometricConsented;
+  const activeSessionModalitiesRef = useRef<Array<'slr' | 'slg' | 'asr'>>([]);
 
   // Derived active exhibit & active pin
   const activeExhibit = useMemo(
@@ -276,9 +281,29 @@ export function useWorkspaceStore() {
     void refreshUsageSummary();
   }, [refreshUsageSummary]);
 
-  // Active caption segments: live IRIS 5 segments when present, otherwise active pin signing script
-  // Sanitize synthetic built-in seg_* IDs so they never expose feedbackEligible: true to live API
+  // Active caption segments:
+  // - In Explore mode, strictly display activePin.signingScript (or explicit hearing reply) so background
+  //   sample SLR deltas (e.g. "Thank you.") never overwrite the spatial pin caption.
+  // - In Bidirectional mode, show live IRIS 5 SLR/Gaze segments with synthetic built-in IDs sanitized.
   const activeSegments: TranscriptSegment[] = useMemo(() => {
+    if (stageMode === 'explore') {
+      const hearingReplySegments = engineState.segments.filter(
+        (seg) => seg.source === 'asr_realtime',
+      );
+      if (hearingReplySegments.length > 0) {
+        return hearingReplySegments;
+      }
+      return [
+        {
+          id: `seg_pin_${activePin.id}`,
+          text: activePin.signingScript,
+          state: 'final',
+          source: 'avatar_script',
+          feedbackEligible: false,
+        },
+      ];
+    }
+
     if (engineState.segments.length > 0) {
       return engineState.segments.map((seg) =>
         SYNTHETIC_SAMPLE_SEG_RE.test(seg.id) && engineState.sessionOrigin !== 'live_api'
@@ -295,7 +320,7 @@ export function useWorkspaceStore() {
         feedbackEligible: false,
       },
     ];
-  }, [engineState.segments, engineState.sessionOrigin, activePin]);
+  }, [stageMode, engineState.segments, engineState.sessionOrigin, activePin]);
 
   const activeCaptionText = useMemo(
     () => activeSegments.map((s) => s.text).join(' ').trim(),
@@ -826,77 +851,9 @@ export function useWorkspaceStore() {
     }
   }, [micActive, stopHearingMic, guardrail]);
 
-  const requestWebcamSource = useCallback(async () => {
-    const startCam = async () => {
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } },
-          audio: false,
-        });
-        webcamStreamRef.current?.getTracks().forEach((t) => t.stop());
-        webcamStreamRef.current = stream;
-        setWebcamStream(stream);
-        setVideoSource('webcam');
-        setStageMode('bidirectional');
-        const videoTrack = stream.getVideoTracks()[0] ?? null;
-        if (engineState.sessionOrigin === 'live_api') {
-          await getSightlineEngine().replaceVideoTrack?.(videoTrack);
-        }
-        setPoliteAnnouncement('Webcam ready at 640 by 480.');
-      } catch {
-        setAssertiveAnnouncement('Camera access unavailable. Switched to zero-biometric Public Domain 18s sample.');
-        setVideoSource('sample');
-        setStageMode('bidirectional');
-      }
-    };
-
-    if (!biometricConsented) {
-      setPendingConsentAction(() => startCam);
-      setConsentOpen(true);
-      return;
-    }
-    await startCam();
-  }, [biometricConsented, engineState.sessionOrigin]);
-
-  const confirmBiometricConsent = useCallback(() => {
-    setBiometricConsented(true);
-    setConsentOpen(false);
-    const fn = pendingConsentAction;
-    setPendingConsentAction(null);
-    if (fn) fn();
-  }, [pendingConsentAction]);
-
-  const chooseZeroBiometricSample = useCallback(() => {
-    setConsentOpen(false);
-    setPendingConsentAction(null);
-    stopWebcam();
-    setVideoSource('sample');
-    setStageMode('bidirectional');
-    if (engineState.sessionOrigin === 'live_api') {
-      void getSightlineEngine().replaceVideoTrack?.(null, activeExhibit.sampleVideo);
-    }
-    setPoliteAnnouncement('Switched to zero-biometric Public Domain 18-second ASL sample.');
-  }, [stopWebcam, engineState.sessionOrigin, activeExhibit.sampleVideo]);
-
-  // Manual Push-to-Sign SLR controls (when SAD beta degrades or user overrides)
-  const startManualSigning = useCallback(async () => {
-    if (guardrail.blocked) return;
-    setManualSigningActive(true);
-    await getSightlineEngine().startManualSigning?.();
-    setEngineState((prev) => ({ ...prev, sadState: 'signing' }));
-    setPoliteAnnouncement('Manual ASL signing capture started.');
-  }, [guardrail.blocked]);
-
-  const stopManualSigning = useCallback(async () => {
-    setManualSigningActive(false);
-    await getSightlineEngine().stopManualSigning?.();
-    setEngineState((prev) => ({ ...prev, sadState: 'idle' }));
-    setPoliteAnnouncement('Finished manual ASL signing capture.');
-  }, []);
-
   // Live IRIS 5 Session Lifecycle
   const startLiveSession = useCallback(
-    async (overrideSource?: VideoSourceMode) => {
+    async (overrideSource?: VideoSourceMode, overrideStageMode?: StageMode) => {
       if (guardrail.blocked) {
         setAssertiveAnnouncement(
           `${guardrail.title ?? 'Blocked domain'}: Sign-Speak transmission blocked under ${guardrail.policyClause}.`,
@@ -904,10 +861,11 @@ export function useWorkspaceStore() {
         return;
       }
 
+      const targetMode = overrideStageMode ?? stageModeRef.current;
       const source = overrideSource ?? videoSource;
-      if (source === 'webcam' && !biometricConsented) {
+      if (targetMode === 'bidirectional' && source === 'webcam' && !biometricConsentedRef.current) {
         setPendingConsentAction(() => () => {
-          void startLiveSession('webcam');
+          void startLiveSession('webcam', 'bidirectional');
         });
         setConsentOpen(true);
         return;
@@ -927,9 +885,27 @@ export function useWorkspaceStore() {
         ]
       ).map((seg) => ({ ...seg, feedbackEligible: false }));
 
-      const activeModalities: Array<'slr' | 'slg' | 'asr'> = micActive
-        ? ['slr', 'slg', 'asr']
-        : ['slr', 'slg'];
+      // Explore mode mints SLG-only ['slg'] (or ['slg', 'asr'] if mic active) so no background
+      // sample SLR stream runs; Bidirectional Ask in ASL upgrades cleanly to ['slr', 'slg'].
+      const activeModalities: Array<'slr' | 'slg' | 'asr'> =
+        targetMode === 'explore'
+          ? micActive
+            ? ['slg', 'asr']
+            : ['slg']
+          : micActive
+            ? ['slr', 'slg', 'asr']
+            : ['slr', 'slg'];
+
+      activeSessionModalitiesRef.current = activeModalities;
+
+      if (targetMode === 'explore') {
+        setEngineState((prev) => ({
+          ...prev,
+          segments: prev.segments.filter(
+            (seg) => seg.source !== 'slr_realtime' && seg.source !== 'slr_batch',
+          ),
+        }));
+      }
 
       await getSightlineEngine().startRealtimeSession(
         {
@@ -941,7 +917,8 @@ export function useWorkspaceStore() {
           videoSource: source,
           sampleVideoUrl: activeExhibit.sampleVideo,
           sampleVideoCrop: activeExhibit.id === 'noaa-lightning' ? 'noaa' : 'center',
-          webcamStream: source === 'webcam' ? webcamStreamRef.current : null,
+          webcamStream:
+            targetMode === 'bidirectional' && source === 'webcam' ? webcamStreamRef.current : null,
           byokKey,
           modalities: activeModalities,
         },
@@ -962,6 +939,7 @@ export function useWorkspaceStore() {
               const nextOrigin = patch.sessionOrigin ?? prev.sessionOrigin;
               const enteringActive = patch.phase === 'active' && prev.phase !== 'active';
               const injectLocalSample =
+                targetMode === 'bidirectional' &&
                 patch.segments === undefined &&
                 enteringActive &&
                 prev.segments.length === 0 &&
@@ -994,7 +972,6 @@ export function useWorkspaceStore() {
     [
       guardrail,
       videoSource,
-      biometricConsented,
       activeExhibit,
       activePin.signingScript,
       micActive,
@@ -1006,11 +983,89 @@ export function useWorkspaceStore() {
     ],
   );
 
+  const requestWebcamSource = useCallback(async () => {
+    const startCam = async () => {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } },
+          audio: false,
+        });
+        webcamStreamRef.current?.getTracks().forEach((t) => t.stop());
+        webcamStreamRef.current = stream;
+        setWebcamStream(stream);
+        setVideoSource('webcam');
+        setStageMode('bidirectional');
+        const videoTrack = stream.getVideoTracks()[0] ?? null;
+        if (engineState.sessionOrigin === 'live_api') {
+          if (activeSessionModalitiesRef.current.includes('slr')) {
+            await getSightlineEngine().replaceVideoTrack?.(videoTrack);
+          } else {
+            await startLiveSession('webcam', 'bidirectional');
+          }
+        }
+        setPoliteAnnouncement('Webcam ready at 640 by 480.');
+      } catch {
+        setAssertiveAnnouncement('Camera access unavailable. Switched to zero-biometric Public Domain 18s sample.');
+        setVideoSource('sample');
+        setStageMode('bidirectional');
+      }
+    };
+
+    if (!biometricConsentedRef.current) {
+      setPendingConsentAction(() => startCam);
+      setConsentOpen(true);
+      return;
+    }
+    await startCam();
+  }, [engineState.sessionOrigin, startLiveSession]);
+
+  const confirmBiometricConsent = useCallback(() => {
+    biometricConsentedRef.current = true;
+    setBiometricConsented(true);
+    setConsentOpen(false);
+    const fn = pendingConsentAction;
+    setPendingConsentAction(null);
+    if (fn) fn();
+  }, [pendingConsentAction]);
+
+  const chooseZeroBiometricSample = useCallback(() => {
+    setConsentOpen(false);
+    setPendingConsentAction(null);
+    stopWebcam();
+    setVideoSource('sample');
+    setStageMode('bidirectional');
+    if (engineState.sessionOrigin === 'live_api') {
+      if (activeSessionModalitiesRef.current.includes('slr')) {
+        void getSightlineEngine().replaceVideoTrack?.(null, activeExhibit.sampleVideo);
+      } else {
+        void startLiveSession('sample', 'bidirectional');
+      }
+    }
+    setPoliteAnnouncement('Switched to zero-biometric Public Domain 18-second ASL sample.');
+  }, [stopWebcam, engineState.sessionOrigin, activeExhibit.sampleVideo, startLiveSession]);
+
+  // Manual Push-to-Sign SLR controls (when SAD beta degrades or user overrides)
+  const startManualSigning = useCallback(async () => {
+    if (guardrail.blocked) return;
+    setManualSigningActive(true);
+    await getSightlineEngine().startManualSigning?.();
+    setEngineState((prev) => ({ ...prev, sadState: 'signing' }));
+    setPoliteAnnouncement('Manual ASL signing capture started.');
+  }, [guardrail.blocked]);
+
+  const stopManualSigning = useCallback(async () => {
+    setManualSigningActive(false);
+    await getSightlineEngine().stopManualSigning?.();
+    setEngineState((prev) => ({ ...prev, sadState: 'idle' }));
+    setPoliteAnnouncement('Finished manual ASL signing capture.');
+  }, []);
+
   const endLiveSession = useCallback(async () => {
     if (pinRenderTimerRef.current) {
       clearTimeout(pinRenderTimerRef.current);
       pinRenderTimerRef.current = null;
     }
+    activeSessionModalitiesRef.current = [];
     setManualSigningActive(false);
     await getSightlineEngine().stopRealtimeSession();
     stopWebcam();
@@ -1020,6 +1075,7 @@ export function useWorkspaceStore() {
   }, [stopWebcam, stopHearingMic]);
 
   // Bidirectional Ask in ASL entry (zero-biometric sample by default, webcam optional via consent)
+  // Cleanly upgrades an Explore SLG-only session to ['slr', 'slg'] + sample/webcam playback.
   const openAskInAsl = useCallback(
     async (source: VideoSourceMode) => {
       if (guardrail.blocked) {
@@ -1035,8 +1091,15 @@ export function useWorkspaceStore() {
       stopWebcam();
       setVideoSource('sample');
       setStageMode('bidirectional');
-      if (engineState.phase !== 'active' && engineState.phase !== 'admitted') {
-        await startLiveSession('sample');
+      const sessionRunning =
+        engineState.phase === 'active' ||
+        engineState.phase === 'admitted' ||
+        engineState.phase === 'connecting' ||
+        engineState.phase === 'minting' ||
+        engineState.phase === 'waiting';
+      const hasSlr = activeSessionModalitiesRef.current.includes('slr');
+      if (!sessionRunning || !hasSlr) {
+        await startLiveSession('sample', 'bidirectional');
       }
     },
     [guardrail, requestWebcamSource, stopWebcam, engineState.phase, startLiveSession],

@@ -1,5 +1,10 @@
-import { useState } from 'react';
-import type { EngineSessionSnapshot, TargetLanguage, TranscriptSegment } from '../state/types';
+import { useMemo, useState } from 'react';
+import type {
+  EngineSessionSnapshot,
+  StageMode,
+  TargetLanguage,
+  TranscriptSegment,
+} from '../state/types';
 import { CheckIcon, EditIcon } from './Icons';
 
 export interface CaptionKaraokeRailProps {
@@ -9,6 +14,7 @@ export interface CaptionKaraokeRailProps {
   targetLanguage: TargetLanguage;
   engineState: EngineSessionSnapshot;
   apiAvailable: boolean;
+  stageMode?: StageMode;
   onSubmitFeedback: (segmentId: string, rating: 'good' | 'bad', correction?: string) => Promise<boolean>;
   onOpenByok: () => void;
 }
@@ -20,6 +26,7 @@ export function CaptionKaraokeRail({
   targetLanguage,
   engineState,
   apiAvailable,
+  stageMode = 'explore',
   onSubmitFeedback,
   onOpenByok,
 }: CaptionKaraokeRailProps) {
@@ -28,8 +35,19 @@ export function CaptionKaraokeRail({
   const [sending, setSending] = useState(false);
   const [feedbackNotice, setFeedbackNotice] = useState<string | null>(null);
 
-  // Strict Sign-Speak API rule: only eligible live SLR seg_* IDs support POST /v1/feedback (never ASR)
-  const feedbackTarget = [...segments].reverse().find((s) => s.feedbackEligible) ?? null;
+  // Defense-in-depth Explore isolation: never let background SLR deltas overwrite pin captions
+  const visibleSegments = useMemo(() => {
+    if (stageMode !== 'explore') return segments;
+    return segments.filter(
+      (seg) => seg.source !== 'slr_realtime' && seg.source !== 'slr_batch',
+    );
+  }, [segments, stageMode]);
+
+  // Strict Sign-Speak API rule: only eligible live SLR seg_* IDs support POST /v1/feedback (never ASR or Explore scripts)
+  const feedbackTarget =
+    stageMode === 'explore'
+      ? null
+      : ([...visibleSegments].reverse().find((s) => s.feedbackEligible) ?? null);
 
   const statusLabel = (() => {
     if (engineState.phase === 'error') return 'Session Paused';
@@ -40,8 +58,8 @@ export function CaptionKaraokeRail({
       return engineState.ttsOrigin === 'live_api' ? 'Voice Playing' : 'Visual Sweep';
     }
     if (engineState.sessionOrigin === 'live_api') {
-      if (engineState.sadState === 'signing') return 'Live Signing';
       if (engineState.slgState === 'signing') return 'Avatar Signing';
+      if (stageMode !== 'explore' && engineState.sadState === 'signing') return 'Live Signing';
       return 'Live Ready';
     }
     if (engineState.sessionOrigin === 'local_preview') {
@@ -50,7 +68,7 @@ export function CaptionKaraokeRail({
     return apiAvailable ? 'API Ready' : 'Exhibit Preview';
   })();
 
-  const fullText = segments.map((s) => s.text).join(' ').trim();
+  const fullText = visibleSegments.map((s) => s.text).join(' ').trim();
   const words = fullText.split(/\s+/).filter(Boolean);
 
   const openEditor = () => {
@@ -120,7 +138,7 @@ export function CaptionKaraokeRail({
             </p>
           ) : (
             <p className="caption-live-line">
-              {segments.map((seg) => (
+              {visibleSegments.map((seg) => (
                 <span
                   key={seg.id}
                   className={
