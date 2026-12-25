@@ -28,8 +28,14 @@ export interface TourControllerHooks {
   readonly tickIntervalMs?: number; // default 80 ms
 }
 
+export type TourProgressListener = (
+  stepProgress: number,
+  overallProgress: number,
+) => void;
+
 export interface TourControllerHandle {
   getSnapshot(): TourSnapshot;
+  subscribeProgress(cb: TourProgressListener): () => void;
   setSteps(steps: readonly TourStep[]): void;
   play(startIndex?: number): void;
   pause(reason?: "user" | "guardrail"): void;
@@ -84,6 +90,7 @@ export class TourController implements TourControllerHandle {
 
   private advanceTimerId: ReturnType<typeof setTimeout> | null = null;
   private tickIntervalId: ReturnType<typeof setInterval> | null = null;
+  private readonly progressListeners = new Set<TourProgressListener>();
   private runGeneration = 0;
   private disposed = false;
 
@@ -122,9 +129,31 @@ export class TourController implements TourControllerHandle {
     }
   }
 
+  public subscribeProgress(cb: TourProgressListener): () => void {
+    if (this.disposed) {
+      return () => {};
+    }
+    this.progressListeners.add(cb);
+    return () => {
+      this.progressListeners.delete(cb);
+    };
+  }
+
+  private emitProgress(): void {
+    if (this.disposed) return;
+    for (const cb of this.progressListeners) {
+      try {
+        cb(this.stepProgress, this.overallProgress);
+      } catch {
+        // Isolate subscriber exceptions from the 80ms progress channel
+      }
+    }
+  }
+
   private emit(): void {
     if (this.disposed) return;
     this.hooks.onStateChange(this.getSnapshot());
+    this.emitProgress();
   }
 
   private updateProgressMetrics(stepFraction: number): void {
@@ -150,7 +179,7 @@ export class TourController implements TourControllerHandle {
         const delta = Math.max(0, Date.now() - this.timerStartedAtMs);
         const totalElapsed = this.elapsedInStepMs + delta;
         this.updateProgressMetrics(totalElapsed / Math.max(1, this.stepDurationMs));
-        this.emit();
+        this.emitProgress();
       }, this.tickMs);
     }
 
@@ -403,6 +432,7 @@ export class TourController implements TourControllerHandle {
 
   public dispose(): void {
     this.clearTimers();
+    this.progressListeners.clear();
     this.runGeneration += 1;
     this.disposed = true;
   }

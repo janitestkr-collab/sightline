@@ -6,6 +6,8 @@ import { sanitizeSvgMarkup } from "./artifact-loader";
 export const DECK_STORE_DB_NAME = "sightline-studio-v2";
 export const DECK_STORE_DB_VERSION = 1;
 export const LEGACY_CUSTOM_EXHIBITS_KEY = "sightline.customExhibits.v1";
+export const EDIT_TOKEN_HEADER_NAME = "X-Sightline-Edit-Token" as const;
+const EDIT_TOKEN_META_PREFIX = "editToken:";
 
 export const MAX_DECK_PAYLOAD_BYTES = 262_144;
 export const CLIENT_TARGET_PAYLOAD_BYTES = 245_760;
@@ -118,6 +120,7 @@ export interface InitialThreadSeed {
 
 export interface CreateDeckRequest {
   readonly deckId?: string;
+  readonly editToken?: string;
   readonly deck: CloudDeckPayload;
   readonly initialThreads?: readonly InitialThreadSeed[];
 }
@@ -125,6 +128,7 @@ export interface CreateDeckRequest {
 export interface CreateDeckResponse {
   readonly deckId: string;
   readonly sharePath: string;
+  readonly editToken?: string;
   readonly payloadBytes: number;
   readonly threadCount: number;
   readonly forked: boolean;
@@ -165,6 +169,7 @@ export interface StoredCustomExhibitRecord {
   readonly exhibit: ExhibitAsset;
   readonly pdfBuffer?: ArrayBuffer;
   readonly cloudDeckId?: string;
+  readonly editToken?: string;
   readonly updatedAtMs: number;
 }
 
@@ -174,6 +179,7 @@ export interface StoredExhibitPatchRecord {
   readonly glossary: readonly string[];
   readonly threads?: readonly PinThreadMessage[];
   readonly cloudDeckId?: string;
+  readonly editToken?: string;
   readonly updatedAtMs: number;
 }
 
@@ -284,6 +290,14 @@ export function sanitizeDeckText(raw: string): string {
     .replace(/\r\n?/g, "\n")
     .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, "")
     .trim();
+}
+
+function sanitizeEditToken(raw?: string | null): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const cleaned = raw.replace(/[\r\n\x00-\x1F\x7F]/g, "").trim();
+  if (!cleaned || cleaned.length > 256) return undefined;
+  if (EMBEDDED_BYOK_KEY_REGEX.test(cleaned)) return undefined;
+  return cleaned;
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -737,6 +751,7 @@ export async function publishCloudDeck(params: {
   readonly apiBaseUrl?: string;
   readonly deck: CloudDeckPayload;
   readonly deckId?: string;
+  readonly editToken?: string;
   readonly initialThreads?: readonly InitialThreadSeed[];
   readonly fetchFn?: typeof fetch;
 }): Promise<CreateDeckResponse> {
@@ -776,8 +791,10 @@ export async function publishCloudDeck(params: {
     );
   }
 
+  const cleanEditToken = sanitizeEditToken(params.editToken);
   const bodyObj: CreateDeckRequest = {
     ...(params.deckId ? { deckId: params.deckId } : {}),
+    ...(cleanEditToken ? { editToken: cleanEditToken } : {}),
     deck: normalizedDeck,
     ...(params.initialThreads && params.initialThreads.length > 0
       ? { initialThreads: params.initialThreads }
@@ -793,11 +810,16 @@ export async function publishCloudDeck(params: {
     );
   }
 
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...(cleanEditToken ? { [EDIT_TOKEN_HEADER_NAME]: cleanEditToken } : {}),
+  };
+
   const doFetch = params.fetchFn ?? fetch;
   const base = resolveApiBase(params.apiBaseUrl);
   const resp = await doFetch(`${base}/api/decks`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: serialized,
   });
 
@@ -1282,6 +1304,16 @@ export interface SightlineDeckStore {
   saveCustomExhibit(
     record: Omit<StoredCustomExhibitRecord, "updatedAtMs"> & { readonly updatedAtMs?: number },
   ): Promise<void>;
+  saveDirtyCustomExhibits(
+    records: readonly (Omit<StoredCustomExhibitRecord, "updatedAtMs"> & {
+      readonly updatedAtMs?: number;
+    })[],
+  ): Promise<readonly string[]>;
+  renameCustomExhibit(
+    id: string,
+    title: string,
+    shortLabel?: string,
+  ): Promise<StoredCustomExhibitRecord | null>;
   getCustomExhibit(id: string): Promise<StoredCustomExhibitRecord | null>;
   listCustomExhibits(): Promise<StoredCustomExhibitRecord[]>;
   deleteCustomExhibit(id: string): Promise<void>;
@@ -1291,6 +1323,9 @@ export interface SightlineDeckStore {
   getExhibitPatch(exhibitId: string): Promise<StoredExhibitPatchRecord | null>;
   listExhibitPatches(): Promise<StoredExhibitPatchRecord[]>;
   deleteExhibitPatch(exhibitId: string): Promise<void>;
+  getEditToken(deckId: string): Promise<string | null>;
+  setEditToken(deckId: string, editToken: string): Promise<void>;
+  deleteEditToken(deckId: string): Promise<void>;
   getMeta<T = unknown>(key: string): Promise<T | null>;
   setMeta(key: string, value: unknown): Promise<void>;
   clearAll(): Promise<void>;
@@ -1351,6 +1386,18 @@ export function createDeckStore(options: CreateDeckStoreOptions = {}): Sightline
   const memCustom = new Map<string, StoredCustomExhibitRecord>();
   const memPatches = new Map<string, StoredExhibitPatchRecord>();
   const memMeta = new Map<string, { readonly key: string; readonly value: unknown; readonly updatedAtMs: number }>();
+  const customFingerprints = new Map<string, string>();
+
+  const computeCustomFingerprint = (
+    rec: Omit<StoredCustomExhibitRecord, "updatedAtMs"> & { readonly updatedAtMs?: number },
+  ): string =>
+    JSON.stringify({
+      id: rec.id,
+      exhibit: rec.exhibit,
+      cloudDeckId: rec.cloudDeckId ?? null,
+      editToken: sanitizeEditToken(rec.editToken) ?? null,
+      pdfByteLength: rec.pdfBuffer ? rec.pdfBuffer.byteLength : null,
+    });
 
   const openDb = async (): Promise<void> => {
     if (!idbFactory) {
@@ -1513,6 +1560,54 @@ export function createDeckStore(options: CreateDeckStoreOptions = {}): Sightline
     await initPromise;
   };
 
+  const saveSingleCustomExhibit = async (
+    record: Omit<StoredCustomExhibitRecord, "updatedAtMs"> & { readonly updatedAtMs?: number },
+  ): Promise<StoredCustomExhibitRecord> => {
+    await ensureInit();
+    const needsExisting = record.pdfBuffer === undefined || record.editToken === undefined;
+    const existing = needsExisting
+      ? await getRecord<StoredCustomExhibitRecord>(STORE_CUSTOM, record.id)
+      : null;
+
+    const resolvedPdfBuffer =
+      record.pdfBuffer !== undefined
+        ? record.pdfBuffer.slice(0)
+        : existing?.pdfBuffer;
+
+    const sameCloudDeck =
+      record.cloudDeckId === undefined || record.cloudDeckId === existing?.cloudDeckId;
+    const resolvedCloudDeckId = record.cloudDeckId ?? existing?.cloudDeckId;
+    const resolvedEditToken = sanitizeEditToken(
+      record.editToken !== undefined
+        ? record.editToken
+        : sameCloudDeck
+          ? existing?.editToken
+          : undefined,
+    );
+
+    const nextRecord: StoredCustomExhibitRecord = {
+      id: record.id,
+      exhibit: record.exhibit,
+      ...(resolvedPdfBuffer ? { pdfBuffer: resolvedPdfBuffer } : {}),
+      ...(resolvedCloudDeckId ? { cloudDeckId: resolvedCloudDeckId } : {}),
+      ...(resolvedEditToken ? { editToken: resolvedEditToken } : {}),
+      updatedAtMs: record.updatedAtMs ?? Date.now(),
+    };
+
+    await putRecord<StoredCustomExhibitRecord>(STORE_CUSTOM, nextRecord);
+    customFingerprints.set(nextRecord.id, computeCustomFingerprint(nextRecord));
+
+    if (resolvedCloudDeckId && resolvedEditToken) {
+      await putRecord(STORE_META, {
+        key: `${EDIT_TOKEN_META_PREFIX}${resolvedCloudDeckId}`,
+        value: resolvedEditToken,
+        updatedAtMs: nextRecord.updatedAtMs,
+      });
+    }
+
+    return nextRecord;
+  };
+
   return {
     init: ensureInit,
 
@@ -1521,36 +1616,131 @@ export function createDeckStore(options: CreateDeckStoreOptions = {}): Sightline
     },
 
     async saveCustomExhibit(record) {
+      await saveSingleCustomExhibit(record);
+    },
+
+    async saveDirtyCustomExhibits(records) {
       await ensureInit();
-      await putRecord<StoredCustomExhibitRecord>(STORE_CUSTOM, {
-        ...record,
-        ...(record.pdfBuffer ? { pdfBuffer: record.pdfBuffer.slice(0) } : {}),
-        updatedAtMs: record.updatedAtMs ?? Date.now(),
-      });
+      const writtenIds: string[] = [];
+      for (const rec of records) {
+        const nextFp = computeCustomFingerprint(rec);
+        if (customFingerprints.get(rec.id) === nextFp) {
+          continue;
+        }
+        await saveSingleCustomExhibit(rec);
+        writtenIds.push(rec.id);
+      }
+      return writtenIds;
+    },
+
+    async renameCustomExhibit(id, title, shortLabel) {
+      await ensureInit();
+      const existing = await getRecord<StoredCustomExhibitRecord>(STORE_CUSTOM, id);
+      if (!existing) {
+        return null;
+      }
+
+      const cleanTitle = sanitizeDeckText(title).slice(0, 140);
+      if (!cleanTitle) {
+        throw new DeckStoreError("invalid_parameter", "Exhibit title cannot be empty.", 400);
+      }
+
+      const rawShort = typeof shortLabel === "string" ? sanitizeDeckText(shortLabel) : "";
+      const cleanShortLabel = rawShort
+        ? rawShort.slice(0, 32)
+        : cleanTitle.length > 24
+          ? `${cleanTitle.slice(0, 23)}…`
+          : cleanTitle;
+
+      if (hasEmbeddedSecret([cleanTitle, cleanShortLabel])) {
+        throw new DeckStoreError(
+          "secret_detected",
+          "Remove Sign-Speak API keys before renaming an exhibit.",
+          400,
+        );
+      }
+
+      const guardrail = evaluateSafetyGuardrail([cleanTitle, cleanShortLabel]);
+      if (guardrail.blocked) {
+        throw new DeckStoreError(
+          "prohibited_domain",
+          guardrail.userMessage ?? "Exhibit title violates Sign-Speak Terms §3.5.",
+          400,
+          guardrail.policyReference,
+        );
+      }
+
+      const updated: StoredCustomExhibitRecord = {
+        ...existing,
+        exhibit: {
+          ...existing.exhibit,
+          title: cleanTitle,
+          shortLabel: cleanShortLabel,
+        },
+        updatedAtMs: Date.now(),
+      };
+
+      await putRecord<StoredCustomExhibitRecord>(STORE_CUSTOM, updated);
+      customFingerprints.set(updated.id, computeCustomFingerprint(updated));
+      return updated;
     },
 
     async getCustomExhibit(id) {
       await ensureInit();
-      return getRecord<StoredCustomExhibitRecord>(STORE_CUSTOM, id);
+      const rec = await getRecord<StoredCustomExhibitRecord>(STORE_CUSTOM, id);
+      if (rec) {
+        customFingerprints.set(rec.id, computeCustomFingerprint(rec));
+      }
+      return rec;
     },
 
     async listCustomExhibits() {
       await ensureInit();
       const rows = await getAllRecords<StoredCustomExhibitRecord>(STORE_CUSTOM);
+      for (const rec of rows) {
+        customFingerprints.set(rec.id, computeCustomFingerprint(rec));
+      }
       return rows.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
     },
 
     async deleteCustomExhibit(id) {
       await ensureInit();
       await deleteRecord(STORE_CUSTOM, id);
+      customFingerprints.delete(id);
     },
 
     async saveExhibitPatch(patch) {
       await ensureInit();
-      await putRecord<StoredExhibitPatchRecord>(STORE_PATCHES, {
+      const existing =
+        patch.editToken === undefined
+          ? await getRecord<StoredExhibitPatchRecord>(STORE_PATCHES, patch.exhibitId)
+          : null;
+      const sameCloudDeck =
+        patch.cloudDeckId === undefined || patch.cloudDeckId === existing?.cloudDeckId;
+      const resolvedCloudDeckId = patch.cloudDeckId ?? existing?.cloudDeckId;
+      const resolvedEditToken = sanitizeEditToken(
+        patch.editToken !== undefined
+          ? patch.editToken
+          : sameCloudDeck
+            ? existing?.editToken
+            : undefined,
+      );
+
+      const nextPatch: StoredExhibitPatchRecord = {
         ...patch,
+        ...(resolvedCloudDeckId ? { cloudDeckId: resolvedCloudDeckId } : {}),
+        ...(resolvedEditToken ? { editToken: resolvedEditToken } : {}),
         updatedAtMs: patch.updatedAtMs ?? Date.now(),
-      });
+      };
+
+      await putRecord<StoredExhibitPatchRecord>(STORE_PATCHES, nextPatch);
+      if (resolvedCloudDeckId && resolvedEditToken) {
+        await putRecord(STORE_META, {
+          key: `${EDIT_TOKEN_META_PREFIX}${resolvedCloudDeckId}`,
+          value: resolvedEditToken,
+          updatedAtMs: nextPatch.updatedAtMs,
+        });
+      }
     },
 
     async getExhibitPatch(exhibitId) {
@@ -1569,6 +1759,66 @@ export function createDeckStore(options: CreateDeckStoreOptions = {}): Sightline
       await deleteRecord(STORE_PATCHES, exhibitId);
     },
 
+    async getEditToken(deckId: string): Promise<string | null> {
+      await ensureInit();
+      const trimmedId = deckId.trim();
+      if (!trimmedId) return null;
+
+      const metaRec = await getRecord<{ readonly value: unknown }>(
+        STORE_META,
+        `${EDIT_TOKEN_META_PREFIX}${trimmedId}`,
+      );
+      const fromMeta = sanitizeEditToken(
+        typeof metaRec?.value === "string" ? metaRec.value : undefined,
+      );
+      if (fromMeta) {
+        return fromMeta;
+      }
+
+      const customRows = await getAllRecords<StoredCustomExhibitRecord>(STORE_CUSTOM);
+      for (const row of customRows) {
+        if (row.cloudDeckId === trimmedId) {
+          const token = sanitizeEditToken(row.editToken);
+          if (token) return token;
+        }
+      }
+
+      const patchRows = await getAllRecords<StoredExhibitPatchRecord>(STORE_PATCHES);
+      for (const row of patchRows) {
+        if (row.cloudDeckId === trimmedId) {
+          const token = sanitizeEditToken(row.editToken);
+          if (token) return token;
+        }
+      }
+
+      return null;
+    },
+
+    async setEditToken(deckId: string, editToken: string): Promise<void> {
+      await ensureInit();
+      const trimmedId = deckId.trim();
+      const cleanToken = sanitizeEditToken(editToken);
+      if (!trimmedId || !cleanToken) {
+        throw new DeckStoreError(
+          "invalid_parameter",
+          "Both deckId and a valid editToken are required.",
+          400,
+        );
+      }
+      await putRecord(STORE_META, {
+        key: `${EDIT_TOKEN_META_PREFIX}${trimmedId}`,
+        value: cleanToken,
+        updatedAtMs: Date.now(),
+      });
+    },
+
+    async deleteEditToken(deckId: string): Promise<void> {
+      await ensureInit();
+      const trimmedId = deckId.trim();
+      if (!trimmedId) return;
+      await deleteRecord(STORE_META, `${EDIT_TOKEN_META_PREFIX}${trimmedId}`);
+    },
+
     async getMeta<T = unknown>(key: string): Promise<T | null> {
       await ensureInit();
       const rec = await getRecord<{ readonly value: T }>(STORE_META, key);
@@ -1582,6 +1832,7 @@ export function createDeckStore(options: CreateDeckStoreOptions = {}): Sightline
 
     async clearAll(): Promise<void> {
       await ensureInit();
+      customFingerprints.clear();
       if (db && !usingFallback) {
         const tx = db.transaction([STORE_CUSTOM, STORE_PATCHES, STORE_META], "readwrite");
         await Promise.all([

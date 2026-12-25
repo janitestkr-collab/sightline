@@ -1,5 +1,7 @@
 import { describe, it, expect } from "vitest";
+import { computeAttentionSplitMetrics } from "../attention-metrics";
 import {
+  ADJACENT_HALO_GAP,
   FOCUS_HALO_HEIGHT_RATIO,
   FOCUS_HALO_WIDTH_RATIO,
   computeRectOverlapArea,
@@ -7,14 +9,16 @@ import {
 } from "../safe-quadrant";
 
 describe("safe-quadrant auto-anchoring & sightline tether solver", () => {
-  it("places avatar in Right Safe Quadrant when pin is in left half and Left Safe Quadrant when pin is in right half", () => {
+  it("places avatar tightly adjacent to the active pin halo in Right Safe Quadrant for left pins and Left Safe Quadrant for right pins", () => {
     const leftPin = solveSafeQuadrant({
       pin: { x: 0.24, y: 0.42 },
       stageWidthPx: 1440,
       stageHeightPx: 620,
     });
     expect(leftPin.side).toBe("right");
-    expect(leftPin.avatarRect.x).toBeGreaterThanOrEqual(0.60);
+    const leftGap = leftPin.avatarRect.x - (leftPin.focusHaloRect.x + leftPin.focusHaloRect.width);
+    expect(leftGap).toBeGreaterThanOrEqual(0.03);
+    expect(leftGap).toBeLessThanOrEqual(0.05);
     expect(leftPin.haloOverlapArea).toBe(0);
     expect(leftPin.tether.strokeWidthPx).toBe(1);
     expect(leftPin.tether.end.x).toBeCloseTo(leftPin.avatarRect.x, 5);
@@ -25,7 +29,9 @@ describe("safe-quadrant auto-anchoring & sightline tether solver", () => {
       stageHeightPx: 620,
     });
     expect(rightPin.side).toBe("left");
-    expect(rightPin.avatarRect.x).toBeCloseTo(0.03, 5);
+    const rightGap = rightPin.focusHaloRect.x - (rightPin.avatarRect.x + rightPin.avatarRect.width);
+    expect(rightGap).toBeGreaterThanOrEqual(0.03);
+    expect(rightGap).toBeLessThanOrEqual(0.05);
     expect(rightPin.haloOverlapArea).toBe(0);
     expect(rightPin.tether.end.x).toBeCloseTo(
       rightPin.avatarRect.x + rightPin.avatarRect.width,
@@ -77,5 +83,58 @@ describe("safe-quadrant auto-anchoring & sightline tether solver", () => {
     expect(manual.avatarRect.x).toBeCloseTo(0.45, 5);
     expect(manual.avatarRect.y).toBeCloseTo(0.12, 5);
     expect(manual.tether.svgPath).toMatch(/^M /);
+  });
+
+  it("cuts measured eye-travel vs bottom-right Legacy PiP by >= 35-60% across left/upper exhibit pins without overlapping large spotlight circles", () => {
+    const stageW = 1200;
+    const stageH = 675;
+    const testPins = [
+      { label: "NOAA Pin 1 Charge Separation", x: 0.31, y: 0.23, radius: 0.14 },
+      { label: "NOAA Pin 2 Stepped Leader", x: 0.34, y: 0.61, radius: 0.12 },
+      { label: "JWST Pin 1 Primary Mirror", x: 0.32, y: 0.36, radius: 0.14 },
+      { label: "JWST Pin 2 Secondary Mirror", x: 0.11, y: 0.44, radius: 0.11 },
+      { label: "DNA Pin 1 Helicase", x: 0.27, y: 0.46, radius: 0.13 },
+    ];
+
+    expect(ADJACENT_HALO_GAP).toBeGreaterThanOrEqual(0.03);
+    expect(ADJACENT_HALO_GAP).toBeLessThanOrEqual(0.05);
+
+    for (const p of testPins) {
+      const solved = solveSafeQuadrant({
+        pin: { x: p.x, y: p.y },
+        pinRadius: p.radius,
+        stageWidthPx: stageW,
+        stageHeightPx: stageH,
+        avatarBaseWidthRatio: 0.31,
+      });
+
+      expect(solved.haloOverlapArea, p.label).toBe(0);
+      expect(solved.avatarRect.x, p.label).toBeGreaterThanOrEqual(0.01);
+      expect(solved.avatarRect.x + solved.avatarRect.width, p.label).toBeLessThanOrEqual(0.99);
+
+      const metrics = computeAttentionSplitMetrics({
+        stageRect: { x: 0, y: 0, width: stageW, height: stageH },
+        pinCenterPx: { x: p.x * stageW, y: p.y * stageH },
+        spatialAvatarRectPx: {
+          x: solved.avatarRect.x * stageW,
+          y: solved.avatarRect.y * stageH,
+          width: solved.avatarRect.width * stageW,
+          height: solved.avatarRect.height * stageH,
+        },
+      });
+
+      expect(metrics.reductionPercent, `${p.label} reduction`).toBeGreaterThanOrEqual(35);
+      expect(metrics.savedPixelsPx, `${p.label} saved px`).toBeGreaterThan(220);
+    }
+
+    // Large custom spotlight radius on a square stage must never be overlapped by avatar
+    const largeSpot = solveSafeQuadrant({
+      pin: { x: 0.25, y: 0.4 },
+      pinRadius: 0.22,
+      stageWidthPx: 800,
+      stageHeightPx: 800,
+    });
+    expect(largeSpot.haloOverlapArea).toBe(0);
+    expect(largeSpot.avatarRect.x).toBeGreaterThanOrEqual(0.25 + 0.22);
   });
 });

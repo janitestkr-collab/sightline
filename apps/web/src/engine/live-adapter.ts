@@ -19,8 +19,10 @@ import type {
 } from '../state/types';
 import {
   AlphaCompositor,
+  DEFAULT_MATTE_STAGE_BG_HEX,
   clamp01,
   generateSyntheticDoubleHeightFrame,
+  normalizeStageBgHex,
   smoothstep,
   type CompositorCanvasLike,
   type VideoFrameSourceLike,
@@ -228,8 +230,8 @@ function resolveDefaultApiBaseUrl(): string {
   return '';
 }
 
-function normalizeStageBg(hex: string): StageSurfaceHex {
-  return hex.toLowerCase() === '#000000' ? '#000000' : '#272729';
+export function normalizeStageBg(hex: string): StageSurfaceHex {
+  return normalizeStageBgHex(hex, DEFAULT_MATTE_STAGE_BG_HEX);
 }
 
 function buildAuthHeaders(byokKey?: string | null): Record<string, string> {
@@ -650,7 +652,7 @@ export function createSightlineLiveAdapter(
   let compositorCanvasEl: HTMLCanvasElement | null = null;
   let avatarVideoEl: HTMLVideoElement | null = null;
   let remoteAvatarStream: MediaStream | null = null;
-  let currentStageBg: StageSurfaceHex = '#272729';
+  let currentStageBg: StageSurfaceHex = DEFAULT_MATTE_STAGE_BG_HEX;
   let currentHighContrastBacking = false;
   let currentSessionOrigin: 'idle' | 'live_api' | 'local_preview' = 'idle';
   let currentCallbacks: {
@@ -830,7 +832,7 @@ export function createSightlineLiveAdapter(
           avatar: opts.avatar,
           slgBackground: opts.slgBackground,
           ...(opts.slgBackground === 'solid' && opts.stageBgHex
-            ? { slgBackgroundColor: opts.stageBgHex }
+            ? { slgBackgroundColor: normalizeStageBg(opts.stageBgHex) }
             : {}),
           eagerness: 'balanced',
           sadEnabled: opts.modalities.includes('slr'),
@@ -913,7 +915,7 @@ export function createSightlineLiveAdapter(
       await cleanupSessionResources();
       activeByokKey = opts.byokKey ?? null;
       currentCallbacks = callbacks;
-      currentStageBg = normalizeStageBg(opts.stageBgHex ?? '#272729');
+      currentStageBg = normalizeStageBg(opts.stageBgHex ?? currentStageBg);
       currentHighContrastBacking = opts.slgBackground === 'solid';
       currentSampleVideoUrl = opts.sampleVideoUrl ?? null;
       hasActiveMic = Boolean(

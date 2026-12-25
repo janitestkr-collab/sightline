@@ -3,6 +3,7 @@ import type { ExhibitAsset } from "../../state/types";
 import {
   CLIENT_TARGET_PAYLOAD_BYTES,
   DeckStoreError,
+  EDIT_TOKEN_HEADER_NAME,
   LEGACY_CUSTOM_EXHIBITS_KEY,
   compactDeckForCloud,
   createDeckStore,
@@ -349,5 +350,143 @@ describe("deck-store: IndexedDB autosave, cloud compaction, REST client, and .si
     if (!secretRes.ok) {
       expect(secretRes.code).toBe("secret_detected");
     }
+  });
+
+  it("persists editToken per deck in IndexedDB, forwards body + X-Sightline-Edit-Token on publishCloudDeck, renames single custom exhibit, and writes only dirty records", async () => {
+    const store = createDeckStore({ indexedDB: null, localStorage: null });
+    await store.init();
+
+    const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37]).buffer;
+    const exhibitA = makeSampleExhibit({ id: "custom-a", title: "Deck A Original", shortLabel: "Deck A" });
+    const exhibitB = makeSampleExhibit({ id: "custom-b", title: "Deck B Original", shortLabel: "Deck B" });
+
+    // Save with cloudDeckId + editToken
+    await store.saveCustomExhibit({
+      id: exhibitA.id,
+      exhibit: exhibitA,
+      pdfBuffer: pdfBytes,
+      cloudDeckId: "deck_owner123456",
+      editToken: "sltk_owner_secret_token_987654",
+    });
+    await store.saveCustomExhibit({
+      id: exhibitB.id,
+      exhibit: exhibitB,
+    });
+
+    expect(await store.getEditToken("deck_owner123456")).toBe("sltk_owner_secret_token_987654");
+    expect(await store.getEditToken("deck_unknown0000")).toBeNull();
+
+    // Subsequent single-record pin edit omitting editToken & pdfBuffer preserves BOTH cleanly
+    await store.saveCustomExhibit({
+      id: exhibitA.id,
+      exhibit: { ...exhibitA, subtitle: "Updated subtitle after pin edit" },
+    });
+    const reloadedA = await store.getCustomExhibit(exhibitA.id);
+    expect(reloadedA?.editToken).toBe("sltk_owner_secret_token_987654");
+    expect(reloadedA?.cloudDeckId).toBe("deck_owner123456");
+    expect(reloadedA?.pdfBuffer?.byteLength).toBe(8);
+
+    // Built-in exhibit patch also persists & resolves editToken via getEditToken
+    await store.saveExhibitPatch({
+      exhibitId: "noaa-lightning",
+      pins: exhibitA.pins,
+      glossary: ["NOAA"],
+      cloudDeckId: "deck_patch123456",
+      editToken: "sltk_patch_token_abcdef123456",
+    });
+    expect(await store.getEditToken("deck_patch123456")).toBe("sltk_patch_token_abcdef123456");
+
+    // Direct setEditToken / deleteEditToken works cleanly
+    await store.setEditToken("deck_direct12345", "sltk_direct_token_xyz1234567");
+    expect(await store.getEditToken("deck_direct12345")).toBe("sltk_direct_token_xyz1234567");
+    await store.deleteEditToken("deck_direct12345");
+    expect(await store.getEditToken("deck_direct12345")).toBeNull();
+
+    // renameCustomExhibit updates ONLY the target exhibit, preserves pdfBuffer/editToken/cloudDeckId
+    const renamed = await store.renameCustomExhibit(
+      exhibitA.id,
+      "James Webb Mirror Guide",
+      "JWST Mirror",
+    );
+    expect(renamed?.exhibit.title).toBe("James Webb Mirror Guide");
+    expect(renamed?.exhibit.shortLabel).toBe("JWST Mirror");
+    expect(renamed?.editToken).toBe("sltk_owner_secret_token_987654");
+    expect(renamed?.pdfBuffer?.byteLength).toBe(8);
+    expect((await store.getCustomExhibit(exhibitB.id))?.exhibit.title).toBe("Deck B Original");
+    expect(await store.renameCustomExhibit("missing-id", "Nope")).toBeNull();
+
+    // Rejects empty title or prohibited EULA §3.5 title on rename
+    await expect(store.renameCustomExhibit(exhibitA.id, "   ")).rejects.toMatchObject({
+      code: "invalid_parameter",
+    });
+    await expect(
+      store.renameCustomExhibit(exhibitA.id, "Clinical CBC blood panel leukemia diagnosis guide"),
+    ).rejects.toMatchObject({ code: "prohibited_domain" });
+
+    // Dirty single-record batch saver writes ONLY changed custom exhibits
+    const unchangedWritten = await store.saveDirtyCustomExhibits([
+      {
+        id: exhibitA.id,
+        exhibit: renamed!.exhibit,
+        cloudDeckId: renamed!.cloudDeckId,
+        editToken: renamed!.editToken,
+        pdfBuffer: renamed!.pdfBuffer,
+      },
+      { id: exhibitB.id, exhibit: exhibitB },
+    ]);
+    expect(unchangedWritten).toEqual([]);
+
+    const dirtyWritten = await store.saveDirtyCustomExhibits([
+      {
+        id: exhibitA.id,
+        exhibit: renamed!.exhibit,
+        cloudDeckId: renamed!.cloudDeckId,
+        editToken: renamed!.editToken,
+        pdfBuffer: renamed!.pdfBuffer,
+      },
+      {
+        id: exhibitB.id,
+        exhibit: { ...exhibitB, subtitle: "Only Deck B changed" },
+      },
+    ]);
+    expect(dirtyWritten).toEqual(["custom-b"]);
+
+    // publishCloudDeck forwards editToken in BOTH request body and X-Sightline-Edit-Token header
+    let capturedHeaders: Record<string, string> = {};
+    let capturedBody: Record<string, unknown> = {};
+    const fetchFn = vi.fn(async (_input: string | URL | Request, init: RequestInit = {}) => {
+      capturedHeaders = (init.headers ?? {}) as Record<string, string>;
+      capturedBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          deckId: "deck_owner123456",
+          sharePath: "/?deck=deck_owner123456",
+          editToken: "sltk_owner_secret_token_987654",
+          payloadBytes: 900,
+          threadCount: 0,
+          forked: false,
+          createdAtMs: 1796161000000,
+          updatedAtMs: 1796161100000,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    const published = await publishCloudDeck({
+      apiBaseUrl: "https://sightline.test",
+      deck: exhibitToCloudDeckPayload(renamed!.exhibit),
+      deckId: "deck_owner123456",
+      editToken: "sltk_owner_secret_token_987654",
+      fetchFn: fetchFn as unknown as typeof fetch,
+    });
+
+    expect(capturedHeaders[EDIT_TOKEN_HEADER_NAME]).toBe("sltk_owner_secret_token_987654");
+    expect(capturedBody["editToken"]).toBe("sltk_owner_secret_token_987654");
+    expect(capturedBody["deckId"]).toBe("deck_owner123456");
+    expect(published.editToken).toBe("sltk_owner_secret_token_987654");
+
+    // Shareable .sightline.json export must NEVER leak editToken
+    const exportedJson = serializeDeckFileV2(renamed!.exhibit);
+    expect(exportedJson).not.toContain("sltk_owner_secret_token_987654");
   });
 });

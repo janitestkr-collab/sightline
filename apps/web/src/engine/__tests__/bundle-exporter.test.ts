@@ -251,4 +251,53 @@ describe("bundle-exporter WebVTT, timed MP3, and standalone WCAG AAA HTML bundle
     expect(html).toContain('<main id="main-content"');
     expect(html).toContain('<th scope="col">');
   });
+
+  it("preserves round spotlight circles on portrait PDFs via aspectWidth/aspectHeight viewBox and preserveAspectRatio xMidYMid meet while honoring pin radius", () => {
+    const html = generateStandaloneHtmlBundle({
+      exhibitTitle: "Portrait PDF Architectural Elevation",
+      exhibitSlug: "portrait-elevation",
+      exhibitAlt: "US Letter portrait elevation drawing.",
+      aspectWidth: 816,
+      aspectHeight: 1056,
+      diagramDataUrl: "data:image/png;base64,iVBORw0KGgo=",
+      pins: [
+        {
+          id: "pin-portrait-1",
+          index: 1,
+          title: "North Roof Truss",
+          explanation: "Upper truss assembly.",
+          x: 0.5,
+          y: 0.25,
+          radius: 0.18,
+        },
+        {
+          id: "pin-portrait-2",
+          index: 2,
+          title: "Entry Ramp",
+          explanation: "Accessible entry ramp.",
+          x: 0.25,
+          y: 0.75,
+          radius: 0.1,
+        },
+      ],
+    });
+
+    // Exact portrait SVG viewBox & aspect-preserving meet (never stretched 'none')
+    expect(html).toContain('viewBox="0 0 816 1056"');
+    expect(html).toContain('preserveAspectRatio="xMidYMid meet"');
+    expect(html).not.toContain('preserveAspectRatio="none"');
+    expect(html).toContain('width="816" height="1056"');
+
+    // Pin 1: cx=408, cy=264, r=round(0.18 * min(816, 1056)) = 147
+    expect(html).toContain('cx="408" cy="264" r="147"');
+    // Pin 2: cx=204, cy=792, r=round(0.10 * 816) = 82
+    expect(html).toContain('cx="204" cy="792" r="82"');
+
+    // Strict zero-script / zero-gradient / zero-shadow / zero-weight-500 invariants preserved
+    expect(html).not.toMatch(/<script/i);
+    expect(html).not.toMatch(/\bon[a-z]+\s*=/i);
+    expect(html).not.toMatch(/linear-gradient|radial-gradient/i);
+    expect(html).not.toMatch(/box-shadow|text-shadow/i);
+    expect(html).not.toMatch(/font-weight:\s*500/i);
+  });
 });

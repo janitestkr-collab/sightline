@@ -27,6 +27,13 @@ import {
   type SightlineDeckStore,
 } from "./deck-store";
 import {
+  buildGlossaryFlashcards,
+  createAslFlashcardDeck,
+  createSpatialPinQuiz,
+  createStudyEngine,
+  type SightlineStudyEngine,
+} from "./study-engine";
+import {
   computeTourStepDurationMs,
   createTourController,
 } from "./tour-controller";
@@ -53,6 +60,11 @@ export interface SightlineV2Engines {
   readonly computeLegacyPipRect: typeof computeLegacyPipRect;
   readonly computeVisualAngleDeg: typeof computeVisualAngleDeg;
   readonly generateInteractiveHtmlBundle: typeof generateStandaloneHtmlBundle;
+  readonly studyEngine: SightlineStudyEngine;
+  readonly createStudyEngine: typeof createStudyEngine;
+  readonly createSpatialPinQuiz: typeof createSpatialPinQuiz;
+  readonly createAslFlashcardDeck: typeof createAslFlashcardDeck;
+  readonly buildGlossaryFlashcards: typeof buildGlossaryFlashcards;
 }
 
 export interface CreateV2EngineBundleOptions {
@@ -69,6 +81,7 @@ export function createV2EngineBundle(
   const store = options.deckStoreOptions
     ? createDeckStore(options.deckStoreOptions)
     : deckStore;
+  const studyEngine = createStudyEngine(store);
 
   return {
     extractAutoPinsFromPdfDocument,
@@ -92,5 +105,10 @@ export function createV2EngineBundle(
     computeLegacyPipRect,
     computeVisualAngleDeg,
     generateInteractiveHtmlBundle: generateStandaloneHtmlBundle,
+    studyEngine,
+    createStudyEngine,
+    createSpatialPinQuiz,
+    createAslFlashcardDeck,
+    buildGlossaryFlashcards,
   };
 }

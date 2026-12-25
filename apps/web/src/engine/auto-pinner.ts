@@ -1218,21 +1218,30 @@ export function extractAutoPinsFromRaster(
   // Downsample RGBA to 160x90 grayscale luminance [0..1] + histogram for fast exact median
   const luma = new Float32Array(RASTER_GRID_W * RASTER_GRID_H);
   const hist = new Uint32Array(256);
+  const sxOffset = new Int32Array(RASTER_GRID_W);
+  for (let gx = 0; gx < RASTER_GRID_W; gx += 1) {
+    sxOffset[gx] = Math.min(srcW - 1, Math.floor(((gx + 0.5) * srcW) / RASTER_GRID_W)) * 4;
+  }
+  const rgbaLen = rgba.length;
+  const inv255 = 1 / 255;
 
   for (let gy = 0; gy < RASTER_GRID_H; gy += 1) {
     const sy = Math.min(srcH - 1, Math.floor(((gy + 0.5) * srcH) / RASTER_GRID_H));
-    const rowOffset = sy * srcW;
+    const rowBase = sy * srcW * 4;
     const dstRow = gy * RASTER_GRID_W;
     for (let gx = 0; gx < RASTER_GRID_W; gx += 1) {
-      const sx = Math.min(srcW - 1, Math.floor(((gx + 0.5) * srcW) / RASTER_GRID_W));
-      const idx = (rowOffset + sx) * 4;
-      const r = rgba[idx] ?? 0;
-      const g = rgba[idx + 1] ?? 0;
-      const b = rgba[idx + 2] ?? 0;
-      const a = (rgba[idx + 3] ?? 255) / 255;
-      const lum = ((0.299 * r + 0.587 * g + 0.114 * b) * a) / 255;
+      const idx = rowBase + sxOffset[gx]!;
+      const r = idx < rgbaLen ? rgba[idx]! : 0;
+      const g = idx + 1 < rgbaLen ? rgba[idx + 1]! : 0;
+      const b = idx + 2 < rgbaLen ? rgba[idx + 2]! : 0;
+      const aByte = idx + 3 < rgbaLen ? rgba[idx + 3]! : 255;
+      const lum =
+        aByte === 255
+          ? (0.299 * r + 0.587 * g + 0.114 * b) * inv255
+          : (0.299 * r + 0.587 * g + 0.114 * b) * (aByte * inv255) * inv255;
       luma[dstRow + gx] = lum;
-      hist[Math.min(255, Math.max(0, Math.round(lum * 255)))]! += 1;
+      const bin = Math.round(lum * 255);
+      hist[bin < 0 ? 0 : bin > 255 ? 255 : bin]! += 1;
     }
   }
 
@@ -1241,41 +1250,37 @@ export function extractAutoPinsFromRaster(
   let accum = 0;
   let medianBin = 128;
   for (let b = 0; b < 256; b += 1) {
-    accum += hist[b] ?? 0;
+    accum += hist[b]!;
     if (accum >= halfPixels) {
       medianBin = b;
       break;
     }
   }
-  const medianLuma = medianBin / 255;
+  const medianLuma = medianBin * inv255;
 
   // 3x3 Sobel edge magnitude |Gx| + |Gy| + contrast delta vs median background
   const pixelSal = new Float32Array(RASTER_GRID_W * RASTER_GRID_H);
   const marginX = Math.ceil(RASTER_GRID_W * 0.04); // 4% outer margin
   const marginY = Math.ceil(RASTER_GRID_H * 0.04);
+  const pillMaskXLimit = Math.floor(0.22 * RASTER_GRID_W - 0.5);
 
   for (let y = marginY; y < RASTER_GRID_H - marginY; y += 1) {
     const rowAbove = (y - 1) * RASTER_GRID_W;
     const rowCur = y * RASTER_GRID_W;
     const rowBelow = (y + 1) * RASTER_GRID_W;
-    const ny = (y + 0.5) / RASTER_GRID_H;
+    const inBottomMaskRow = (y + 0.5) / RASTER_GRID_H > 0.82;
+    const startX = inBottomMaskRow ? Math.max(marginX, pillMaskXLimit + 1) : marginX;
 
-    for (let x = marginX; x < RASTER_GRID_W - marginX; x += 1) {
-      const nx = (x + 0.5) / RASTER_GRID_W;
-      // Mask bottom-left floating pill zone (x < 0.22 && y > 0.82)
-      if (nx < 0.22 && ny > 0.82) {
-        continue;
-      }
-
-      const tl = luma[rowAbove + x - 1] ?? 0;
-      const tc = luma[rowAbove + x] ?? 0;
-      const tr = luma[rowAbove + x + 1] ?? 0;
-      const ml = luma[rowCur + x - 1] ?? 0;
-      const mc = luma[rowCur + x] ?? 0;
-      const mr = luma[rowCur + x + 1] ?? 0;
-      const bl = luma[rowBelow + x - 1] ?? 0;
-      const bc = luma[rowBelow + x] ?? 0;
-      const br = luma[rowBelow + x + 1] ?? 0;
+    for (let x = startX; x < RASTER_GRID_W - marginX; x += 1) {
+      const tl = luma[rowAbove + x - 1]!;
+      const tc = luma[rowAbove + x]!;
+      const tr = luma[rowAbove + x + 1]!;
+      const ml = luma[rowCur + x - 1]!;
+      const mc = luma[rowCur + x]!;
+      const mr = luma[rowCur + x + 1]!;
+      const bl = luma[rowBelow + x - 1]!;
+      const bc = luma[rowBelow + x]!;
+      const br = luma[rowBelow + x + 1]!;
 
       const gx = -tl + tr - 2 * ml + 2 * mr - bl + br;
       const gy = -tl - 2 * tc - tr + bl + 2 * bc + br;

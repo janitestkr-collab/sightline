@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import {
   AlphaCompositor,
+  DEFAULT_MATTE_STAGE_BG_HEX,
   SLG3_ALPHA_FRAGMENT_SHADER,
   SLG3_ALPHA_VERTEX_SHADER,
   compositeDoubleHeightFrameCpu,
@@ -8,6 +9,7 @@ import {
   computeSeamClampedUvs,
   generateSyntheticDoubleHeightFrame,
   hexToNormalizedRgb,
+  normalizeStageBgHex,
   smoothstep,
   type CompositorCanvasLike,
   type VideoFrameSourceLike,
@@ -140,6 +142,34 @@ describe("alpha-compositor shader & pixel math", () => {
       solidBacking: true,
     });
     expect(solidBlack).toEqual([0, 0, 0, 1]);
+  });
+
+  it("supports Architectural Matte obsidian-slate hex colors (#11151e, #0c1018) alongside #000000 and #272729 without clamping", () => {
+    expect(DEFAULT_MATTE_STAGE_BG_HEX).toBe("#11151e");
+    expect(normalizeStageBgHex("#11151e")).toBe("#11151e");
+    expect(normalizeStageBgHex("#0C1018")).toBe("#0c1018");
+    expect(normalizeStageBgHex("#000000")).toBe("#000000");
+    expect(normalizeStageBgHex("#272729")).toBe("#272729");
+    expect(normalizeStageBgHex("invalid-bg")).toBe("#11151e");
+
+    const obsidianRgb = hexToNormalizedRgb("#11151e");
+    expect(obsidianRgb[0]).toBeCloseTo(17 / 255, 6);
+    expect(obsidianRgb[1]).toBeCloseTo(21 / 255, 6);
+    expect(obsidianRgb[2]).toBeCloseTo(30 / 255, 6);
+
+    const deepSlateRgb = hexToNormalizedRgb("#0c1018");
+    expect(deepSlateRgb[0]).toBeCloseTo(12 / 255, 6);
+    expect(deepSlateRgb[1]).toBeCloseTo(16 / 255, 6);
+    expect(deepSlateRgb[2]).toBeCloseTo(24 / 255, 6);
+
+    const solidObsidian = compositeDoubleHeightPixel([0.8, 0.5, 0.3], [0.02, 0.02, 0.02], {
+      stageBg: "#11151e",
+      solidBacking: true,
+    });
+    expect(solidObsidian[0]).toBeCloseTo(17 / 255, 6);
+    expect(solidObsidian[1]).toBeCloseTo(21 / 255, 6);
+    expect(solidObsidian[2]).toBeCloseTo(30 / 255, 6);
+    expect(solidObsidian[3]).toBe(1);
   });
 });
 
@@ -367,6 +397,88 @@ describe("AlphaCompositor lifecycle & fallback ladder", () => {
     expect(preventDefault).toHaveBeenCalledTimes(1);
     expect(compositor.getMetrics().tier).toBe("canvas2d");
     expect(tierChanges).toContainEqual({ tier: "canvas2d", reason: "webgl_context_lost" });
+    compositor.dispose();
+  });
+
+  it("uploads exact obsidian-slate #11151e and #0c1018 u_stageBg uniforms on WebGL2 without coercing to #272729", () => {
+    const uniforms: Record<string, number[]> = {};
+    const fakeGl = {
+      VERTEX_SHADER: 35633,
+      FRAGMENT_SHADER: 35632,
+      COMPILE_STATUS: 35713,
+      LINK_STATUS: 35714,
+      ARRAY_BUFFER: 34962,
+      STATIC_DRAW: 35044,
+      FLOAT: 5126,
+      TEXTURE_2D: 3553,
+      TEXTURE0: 33984,
+      TEXTURE_WRAP_S: 10242,
+      TEXTURE_WRAP_T: 10243,
+      TEXTURE_MIN_FILTER: 10241,
+      TEXTURE_MAG_FILTER: 10240,
+      CLAMP_TO_EDGE: 33071,
+      LINEAR: 9729,
+      UNPACK_FLIP_Y_WEBGL: 37440,
+      COLOR_BUFFER_BIT: 16384,
+      RGBA: 6408,
+      UNSIGNED_BYTE: 5121,
+      TRIANGLE_STRIP: 5,
+      createShader: vi.fn(() => ({})),
+      shaderSource: vi.fn(),
+      compileShader: vi.fn(),
+      getShaderParameter: vi.fn(() => true),
+      deleteShader: vi.fn(),
+      createProgram: vi.fn(() => ({})),
+      attachShader: vi.fn(),
+      linkProgram: vi.fn(),
+      getProgramParameter: vi.fn(() => true),
+      deleteProgram: vi.fn(),
+      createVertexArray: vi.fn(() => ({})),
+      bindVertexArray: vi.fn(),
+      deleteVertexArray: vi.fn(),
+      createBuffer: vi.fn(() => ({})),
+      bindBuffer: vi.fn(),
+      bufferData: vi.fn(),
+      deleteBuffer: vi.fn(),
+      enableVertexAttribArray: vi.fn(),
+      vertexAttribPointer: vi.fn(),
+      createTexture: vi.fn(() => ({})),
+      bindTexture: vi.fn(),
+      texParameteri: vi.fn(),
+      pixelStorei: vi.fn(),
+      deleteTexture: vi.fn(),
+      getUniformLocation: vi.fn((_prog: unknown, name: string) => name),
+      viewport: vi.fn(),
+      clearColor: vi.fn(),
+      clear: vi.fn(),
+      useProgram: vi.fn(),
+      activeTexture: vi.fn(),
+      texImage2D: vi.fn(),
+      uniform1i: vi.fn(),
+      uniform1f: vi.fn(),
+      uniform2f: vi.fn(),
+      uniform3f: vi.fn((loc: string, a: number, b: number, c: number) => {
+        uniforms[loc] = [a, b, c];
+      }),
+      drawArrays: vi.fn(),
+    } as unknown as WebGL2RenderingContext;
+
+    const canvas = makeMockCanvas((kind) => (kind === "webgl2" ? fakeGl : null));
+    const compositor = new AlphaCompositor(canvas, { stageBg: "#11151e" });
+    const video: VideoFrameSourceLike = { videoWidth: 640, videoHeight: 960, readyState: 2 };
+
+    expect(compositor.getMetrics().stageBg).toBe("#11151e");
+    expect(compositor.renderFrame(video, 100)).toBe(true);
+    expect(uniforms["u_stageBg"]?.[0]).toBeCloseTo(17 / 255, 6);
+    expect(uniforms["u_stageBg"]?.[1]).toBeCloseTo(21 / 255, 6);
+    expect(uniforms["u_stageBg"]?.[2]).toBeCloseTo(30 / 255, 6);
+
+    compositor.setStageBg("#0c1018");
+    expect(compositor.getMetrics().stageBg).toBe("#0c1018");
+    expect(compositor.renderFrame(video, 140)).toBe(true);
+    expect(uniforms["u_stageBg"]?.[0]).toBeCloseTo(12 / 255, 6);
+    expect(uniforms["u_stageBg"]?.[1]).toBeCloseTo(16 / 255, 6);
+    expect(uniforms["u_stageBg"]?.[2]).toBeCloseTo(24 / 255, 6);
     compositor.dispose();
   });
 });
