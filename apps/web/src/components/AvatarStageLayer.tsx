@@ -42,6 +42,7 @@ export interface AvatarStageLayerProps {
   slgBacking: SlgBackingMode;
   alphaTuner: AlphaTunerParams;
   contrastMode: ContrastMode;
+  quadrantSide?: 'left' | 'right' | 'bottom';
   dockedBelowStage: boolean;
   showLiveCanvas: boolean;
   previewPlaying: boolean;
@@ -63,6 +64,7 @@ export function AvatarStageLayer({
   slgBacking,
   alphaTuner,
   contrastMode,
+  quadrantSide = 'right',
   dockedBelowStage,
   showLiveCanvas,
   previewPlaying,
@@ -363,6 +365,7 @@ export function AvatarStageLayer({
           liveCardRef={liveCardRef}
           exhibit={exhibit}
           activePin={activePin}
+          side={quadrantSide}
           dockedBelowStage={dockedBelowStage}
           previewPlaybackRate={previewPlaybackRate}
           resetSignal={glossResetSignal}

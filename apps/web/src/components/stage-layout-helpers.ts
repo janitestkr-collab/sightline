@@ -99,30 +99,56 @@ export function applyClampedGhostRect(
   ghostEl.style.setProperty('--ghost-h', `${Math.round(gH)}px`);
 }
 
+export function computeSpatialAvatarRect(params: {
+  quadrant: SafeQuadrantLayout;
+  stageDims: { width: number; height: number };
+  hasManualAnchor: boolean;
+  isLiveFirstCard: boolean;
+}): { x: number; y: number; width: number; height: number } {
+  const { quadrant, stageDims, hasManualAnchor, isLiveFirstCard } = params;
+  const baseW = Math.round(quadrant.avatarW * stageDims.width);
+  const baseH = Math.round(quadrant.avatarH * stageDims.height);
+  const width =
+    isLiveFirstCard && !quadrant.dockedBelowStage
+      ? Math.min(Math.max(0, stageDims.width - 24), Math.max(baseW, 300))
+      : baseW;
+  const height =
+    isLiveFirstCard && !quadrant.dockedBelowStage
+      ? Math.min(Math.max(0, stageDims.height - 16), Math.max(baseH, 260))
+      : baseH;
+  const baseX = Math.round(quadrant.avatarX * stageDims.width);
+  const x =
+    isLiveFirstCard && !hasManualAnchor && !quadrant.dockedBelowStage
+      ? quadrant.side === 'left'
+        ? Math.min(baseX, 12)
+        : Math.max(baseX, Math.max(12, stageDims.width - width - 12))
+      : baseX;
+  const y = hasManualAnchor
+    ? Math.round(quadrant.avatarY * stageDims.height)
+    : isLiveFirstCard && !quadrant.dockedBelowStage
+      ? Math.max(8, Math.round((stageDims.height - height) * 0.5))
+      : Math.max(0, stageDims.height - height);
+  return { x, y, width, height };
+}
+
 export function computeDesktopShoulderClient(params: {
   box: DOMRect;
-  exhibitId: string;
   isLiveFirstCard: boolean;
   liveCardEl: HTMLDivElement | null;
   quadrant: SafeQuadrantLayout;
   spatialRect: { x: number; y: number; width: number; height: number };
   transparentSigner: boolean;
 }): { x: number; y: number } {
-  const { box, exhibitId, isLiveFirstCard, liveCardEl, quadrant, spatialRect, transparentSigner } =
-    params;
+  const { box, isLiveFirstCard, liveCardEl, quadrant, spatialRect, transparentSigner } = params;
   if (isLiveFirstCard) {
     const pad = 12;
-    const topPad = exhibitId === 'jwst-optics' ? 16 : pad;
-    const cardW = liveCardEl?.offsetWidth || Math.min(Math.max(0, spatialRect.width - pad * 2), 268);
-    const cardH = liveCardEl?.offsetHeight || 292;
+    const cardW = liveCardEl?.offsetWidth || Math.min(Math.max(0, spatialRect.width - pad * 2), 276);
+    const cardH = liveCardEl?.offsetHeight || 224;
     const cardLeft =
       quadrant.side === 'left'
         ? spatialRect.x + pad
         : spatialRect.x + spatialRect.width - pad - cardW;
-    const cardTop =
-      exhibitId === 'jwst-optics'
-        ? spatialRect.y + topPad
-        : spatialRect.y + Math.max(pad, (spatialRect.height - cardH) / 2);
+    const cardTop = spatialRect.y + Math.max(pad, (spatialRect.height - cardH) / 2);
     return {
       x: box.left + (quadrant.side === 'left' ? cardLeft + cardW : cardLeft),
       y: box.top + cardTop + cardH * 0.46,

@@ -119,13 +119,14 @@ export function useWorkspaceStore() {
         return;
       }
 
-      const targetEl = e.target as HTMLElement | null;
-      const tag = targetEl?.tagName;
+      const targetEl = e.target;
+      const htmlTarget = targetEl instanceof HTMLElement ? targetEl : null;
+      const tag = htmlTarget?.tagName;
       if (
         tag === 'INPUT' ||
         tag === 'TEXTAREA' ||
         tag === 'SELECT' ||
-        targetEl?.isContentEditable
+        htmlTarget?.isContentEditable
       ) {
         return;
       }
@@ -139,7 +140,7 @@ export function useWorkspaceStore() {
 
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (modal.activeModal !== 'none') return;
-      if (targetEl?.closest('[role="tablist"], [role="menu"], dialog[open]')) return;
+      if (targetEl instanceof Element && targetEl.closest('[role="tablist"], [role="menu"], dialog[open]')) return;
 
       if (e.key.toLowerCase() === 'p' && session.stageModeRef.current === 'explore') {
         e.preventDefault();

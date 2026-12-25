@@ -1711,6 +1711,12 @@ dialog.autopin-review-dialog {
   }
 }
 
+@media (max-height: 760px) and (min-width: 641px) {
+  .stage-controls-popover[data-tuner-open="true"] {
+    grid-template-columns: minmax(436px, 460px) 268px;
+  }
+}
+
 .spatial-anchor-ghost {
   position: absolute;
   top: 0;
@@ -2434,6 +2440,12 @@ dialog.session-lifecycle-dialog {
   .qr-placard-badge {
     margin: 0 auto;
   }
+
+  .saccade-compare-hud {
+    top: var(--space-xs);
+    right: var(--space-xs);
+    padding: var(--space-2xs) var(--space-xs);
+  }
 }
 
 @media (max-width: 380px) {
@@ -2645,9 +2657,15 @@ dialog.session-lifecycle-dialog {
 }
 
 @media (prefers-reduced-motion: no-preference) {
+  .saccade-mode-btn:active { transform: scale(var(--press-md)); }
+
   .app-shell[data-modal-open="true"] .tts-waveform .wave-bar {
     animation-play-state: paused;
   }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .saccade-compare-hud { background-color: var(--t2-elevated); }
 }
 
 @media (forced-colors: active) {
