@@ -27,11 +27,12 @@ import {
   CheckIcon,
   EditIcon,
   MoveIcon,
+  PinIcon,
   PlayIcon,
   ScaleIcon,
   SlidersIcon,
   StopIcon,
-  VolumeIcon,
+  WaveformIcon,
 } from './Icons';
 
 export interface SpatialStageProps {
@@ -79,7 +80,7 @@ export interface SpatialStageProps {
 }
 
 const DARK_STAGE_POSTER =
-  'data:image/svg+xml;charset=utf-8,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 16 9%22%3E%3Crect width=%2216%22 height=%229%22 fill=%22%23252527%22/%3E%3C/svg%3E';
+  'data:image/svg+xml;charset=utf-8,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 16 9%22%3E%3Crect width=%2216%22 height=%229%22 fill=%22%230c1018%22/%3E%3C/svg%3E';
 
 const AVATAR_LABELS: Record<AvatarSubjectId, string> = {
   'v2-subject-1': 'Avatar 1',
@@ -224,7 +225,7 @@ export function SpatialStage({
 
   // Attach W3-B WebGL2 / Canvas2D alpha compositor refs cleanly
   useEffect(() => {
-    const stageBgHex = contrastMode === 'theater' ? '#000000' : '#272729';
+    const stageBgHex = contrastMode === 'theater' ? '#000000' : '#11151e';
     getSightlineEngine().attachAvatarElements(
       avatarVideoRef.current,
       avatarCanvasRef.current,
@@ -270,9 +271,11 @@ export function SpatialStage({
       const avatarLeft = box.left + avatarTranslateX;
       const avatarRight = avatarLeft + avatarWidthPx;
       const avatarTop = box.top + avatarTopPx;
-      // Offset projected transparent slg.3 tether inward by +0.11 * width (0.15 + 0.11 = 0.26)
-      // past transparent canvas padding so the #2997ff dot lands right beside the near shoulder
-      const insetPx = showLiveCanvas && slgBacking === 'transparent' ? avatarWidthPx * 0.26 : 2;
+      // Offset projected transparent slg.3 / curtain-keyed idle poster tether inward by 0.26 * width
+      // past transparent canvas padding so the #74b3ff dot lands right beside the near shoulder
+      const transparentSigner =
+        (showLiveCanvas && slgBacking === 'transparent') || (!showLiveCanvas && posterReady);
+      const insetPx = transparentSigner ? avatarWidthPx * 0.26 : 2;
       const shoulderX =
         quadrant.side === 'right' ? avatarLeft + insetPx : avatarRight - insetPx;
       const shoulderY = avatarTop + avatarHeightPx * 0.36;
@@ -295,6 +298,7 @@ export function SpatialStage({
     avatarWidthPx,
     avatarHeightPx,
     showLiveCanvas,
+    posterReady,
     slgBacking,
     stageDims.width,
     stageDims.height,
@@ -551,6 +555,17 @@ export function SpatialStage({
     const heavyRewrite = changedTokens / totalTokens > 0.5;
     const renderInlineDiff = showWordDiff || !heavyRewrite;
 
+    // Group adjacent equal/add/remove tokens into cohesive editorial phrase chips
+    const groupedDiffTokens: Array<{ op: 'equal' | 'add' | 'remove'; text: string }> = [];
+    for (const tok of diffTokens) {
+      const prev = groupedDiffTokens[groupedDiffTokens.length - 1];
+      if (prev && prev.op === tok.op) {
+        prev.text = `${prev.text} ${tok.text}`;
+      } else {
+        groupedDiffTokens.push({ op: tok.op, text: tok.text });
+      }
+    }
+
     const feedbackTarget = [...segments].reverse().find((s) => s.feedbackEligible) ?? null;
 
     const statusBadgeText =
@@ -621,12 +636,15 @@ export function SpatialStage({
       <section className="bidirectional-stage" aria-label="Bidirectional ASL live workspace">
         <div className="bidirectional-grid">
           <div className="bidirectional-camera-pane">
-            <div className="camera-frame-box">
-              <div className="camera-status-pill" aria-live="polite">
-                <CameraIcon size={16} />
+            <div className="camera-pane-header">
+              <h2 className="camera-pane-title">Camera Input (ASL)</h2>
+              <span className="camera-live-indicator" aria-live="polite">
+                <span className="status-dot-dark" aria-hidden="true" />
                 <span>{statusBadgeText}</span>
-              </div>
+              </span>
+            </div>
 
+            <div className="camera-frame-box">
               <video
                 ref={bidirectionalVideoRef}
                 poster={DARK_STAGE_POSTER}
@@ -640,31 +658,20 @@ export function SpatialStage({
                 }
               />
 
-              {/* Full upper-torso, face & hands non-manual-marker framing brackets */}
+              {/* Architectural corner framing reticle for 640x480 upper-torso ASL */}
               <svg className="torso-guide-svg" viewBox="0 0 640 480" aria-hidden="true">
-                <path d="M24 58V24h34" fill="none" stroke="var(--color-body-on-dark)" strokeOpacity="0.65" strokeWidth="2" />
-                <path d="M582 24h34v34" fill="none" stroke="var(--color-body-on-dark)" strokeOpacity="0.65" strokeWidth="2" />
-                <path d="M24 422v34h34" fill="none" stroke="var(--color-body-on-dark)" strokeOpacity="0.65" strokeWidth="2" />
-                <path d="M582 456h34v-34" fill="none" stroke="var(--color-body-on-dark)" strokeOpacity="0.65" strokeWidth="2" />
-                <ellipse
-                  cx="320"
-                  cy="248"
-                  rx="210"
-                  ry="194"
-                  fill="none"
-                  stroke="var(--color-primary-on-dark)"
-                  strokeOpacity="0.28"
-                  strokeWidth="1.25"
-                  strokeDasharray="6 6"
-                />
+                <path d="M22 60V22h38" fill="none" stroke="var(--ink-1)" strokeOpacity="0.68" strokeWidth="2" strokeLinecap="round" />
+                <path d="M580 22h38v38" fill="none" stroke="var(--ink-1)" strokeOpacity="0.68" strokeWidth="2" strokeLinecap="round" />
+                <path d="M22 420v38h38" fill="none" stroke="var(--ink-1)" strokeOpacity="0.68" strokeWidth="2" strokeLinecap="round" />
+                <path d="M580 458h38v-38" fill="none" stroke="var(--ink-1)" strokeOpacity="0.68" strokeWidth="2" strokeLinecap="round" />
               </svg>
             </div>
 
-            <div className="camera-controls-bar">
-              <div className="camera-controls-group">
+            <div className="camera-capsule-wrap">
+              <div className="camera-toggle-pill" role="group" aria-label="Signing camera source">
                 <button
                   type="button"
-                  className="btn-pearl"
+                  className="camera-capsule-btn"
                   aria-pressed={videoSource === 'sample'}
                   onClick={onSwitchToSample}
                 >
@@ -672,7 +679,7 @@ export function SpatialStage({
                 </button>
                 <button
                   type="button"
-                  className="btn-pearl"
+                  className="camera-capsule-btn"
                   aria-pressed={videoSource === 'webcam'}
                   onClick={onRequestWebcam}
                 >
@@ -682,7 +689,7 @@ export function SpatialStage({
                 {videoSource === 'webcam' ? (
                   <button
                     type="button"
-                    className="btn-pearl"
+                    className="camera-capsule-btn"
                     aria-pressed={mirrorCamera}
                     onClick={() => setMirrorCamera((m) => !m)}
                   >
@@ -692,33 +699,30 @@ export function SpatialStage({
                 {/* P0-1: Manual Push-to-Sign slr.start / slr.stop fallback when SAD degrades or user overrides */}
                 <button
                   type="button"
-                  className="btn-pearl"
+                  className="camera-capsule-btn"
                   aria-pressed={manualSigningActive}
                   onClick={manualSigningActive ? onStopManualSigning : onStartManualSigning}
                 >
                   {manualSigningActive ? 'Finish Signing' : 'Start Signing'}
                 </button>
               </div>
-
-              <span className="form-hint tabular-nums">640×480 torso frame</span>
             </div>
           </div>
 
           <div className="bidirectional-context-pane">
             <div className="pin-context-card">
-              <div className="pin-context-header">
-                <h2 className="pin-context-title">
-                  Pin {activePin.index}: {activePin.title}
-                </h2>
-                <span className="pin-context-meta tabular-nums">
-                  {activePin.metricsLabel
-                    ? `${activePin.metricsLabel} · (${Math.round(activePin.x * 100)}%, ${Math.round(activePin.y * 100)}%)`
-                    : `(${Math.round(activePin.x * 100)}%, ${Math.round(activePin.y * 100)}%)`}
-                </span>
-              </div>
-
-              {/* PRUNE-1 / F16: Zoomed exhibit pin thumbnail for spatial grounding matching Shot B */}
+              {/* Zoomed exhibit pin thumbnail framed inside Warm Matte Cream card */}
               <div className="pin-context-thumb">
+                <span className="cream-pin-badge">
+                  <PinIcon size={13} />
+                  <span>
+                    Pin {activePin.index}: {activePin.title}
+                  </span>
+                </span>
+                <span className="cream-pin-tag tabular-nums">
+                  {Math.round(activePin.x * 100)}%, {Math.round(activePin.y * 100)}%
+                </span>
+
                 <svg
                   className="pin-thumb-svg"
                   viewBox={`${thumbX} ${thumbY} ${thumbW} ${thumbH}`}
@@ -738,13 +742,14 @@ export function SpatialStage({
                     cx={Math.round(activePin.x * 1600)}
                     cy={Math.round(activePin.y * 900)}
                     r="22"
-                    fill="var(--color-primary)"
-                    stroke="var(--color-body-on-dark)"
+                    fill="var(--accent-sky)"
+                    stroke="var(--ink-1)"
                     strokeWidth="2.5"
                   />
                   <text
                     x={Math.round(activePin.x * 1600)}
                     y={Math.round(activePin.y * 900)}
+                    fill="var(--on-sky)"
                     className="exhibit-pin-number"
                   >
                     {activePin.index}
@@ -763,12 +768,13 @@ export function SpatialStage({
                   <div className="dual-pass-heading-row">
                     <h3 className="dual-pass-heading">
                       <CheckIcon size={15} />
-                      <span>Gaze Refined ({gazeSourceBadge})</span>
+                      <span>Gaze Refined</span>
                     </h3>
+                    <span className="dual-pass-source">{gazeSourceBadge}</span>
                     {heavyRewrite ? (
                       <button
                         type="button"
-                        className="btn-inline-toggle"
+                        className="btn-cream-inline"
                         aria-pressed={showWordDiff}
                         onClick={() => setShowWordDiff((v) => !v)}
                       >
@@ -779,18 +785,19 @@ export function SpatialStage({
 
                   {renderInlineDiff ? (
                     <p className="dual-pass-text">
-                      {diffTokens.map((tok, i) => (
-                        <span
-                          key={`${tok.op}-${i}`}
-                          className={
-                            tok.op === 'remove'
-                              ? 'diff-removed'
-                              : tok.op === 'add'
-                                ? 'diff-added'
-                                : undefined
-                          }
-                        >
-                          {tok.text}{' '}
+                      {groupedDiffTokens.map((tok, i) => (
+                        <span key={`${tok.op}-${i}`}>
+                          <span
+                            className={
+                              tok.op === 'remove'
+                                ? 'diff-removed'
+                                : tok.op === 'add'
+                                  ? 'diff-added'
+                                  : undefined
+                            }
+                          >
+                            {tok.text}
+                          </span>{' '}
                         </span>
                       ))}
                     </p>
@@ -802,13 +809,13 @@ export function SpatialStage({
                     {isRefining ? (
                       <button
                         type="button"
-                        className="btn-pearl"
+                        className="btn-cream-inline"
                         onClick={() => onCancelGaze(latestAnnotation?.gazeJobId)}
                       >
                         Cancel Gaze
                       </button>
                     ) : (
-                      <button type="button" className="btn-pearl" onClick={onTriggerGaze}>
+                      <button type="button" className="btn-cream-inline" onClick={onTriggerGaze}>
                         Refine with Gaze
                       </button>
                     )}
@@ -816,14 +823,14 @@ export function SpatialStage({
                       <>
                         <button
                           type="button"
-                          className="btn-pearl"
+                          className="btn-cream-inline"
                           onClick={() => onAcceptGaze(latestAnnotation.id)}
                         >
                           Accept
                         </button>
                         <button
                           type="button"
-                          className="btn-pearl"
+                          className="btn-cream-inline"
                           onClick={() => onRevertGaze(latestAnnotation.id)}
                         >
                           Revert
@@ -835,34 +842,39 @@ export function SpatialStage({
               </div>
             </div>
 
-            {/* Sole 21:1 TTS Voice Confirmation Black Bar in Bidirectional Mode (PRUNE-1) */}
+            {/* Dark Matte Inner Voice Confirmation Karaoke Capsule */}
             <div className="tts-confirm-bar" aria-label="Voice confirmation karaoke">
-              <div className="bidirectional-footer-actions">
-                <span className="tts-confirm-label">
-                  <span className="accent-icon-dark">
-                    <VolumeIcon size={16} />
-                  </span>
-                  <span>{ttsSourceBadge}</span>
-                </span>
+              <div className="tts-confirm-header">
+                <span className="tts-confirm-label">{ttsSourceBadge}</span>
+              </div>
+              <div className="tts-confirm-row">
                 <button
                   type="button"
-                  className="btn-feedback-dark"
+                  className="tts-play-pill"
                   onClick={engineState.isSpeakingTts ? onStopKaraoke : onPlayKaraoke}
                 >
-                  {engineState.isSpeakingTts ? 'Stop Voice' : 'Play Voice'}
+                  {engineState.isSpeakingTts ? <StopIcon size={14} /> : <PlayIcon size={14} />}
+                  <span>{engineState.isSpeakingTts ? 'Stop Voice' : 'Play Voice'}</span>
                 </button>
+                <span
+                  className="tts-waveform"
+                  data-speaking={engineState.isSpeakingTts ? 'true' : 'false'}
+                  aria-hidden="true"
+                >
+                  <WaveformIcon size={22} />
+                </span>
+                <p className="tts-confirm-text">
+                  {ttsWords.map((word, idx) => (
+                    <span
+                      key={`${word}-${idx}`}
+                      className="karaoke-word"
+                      data-spoken={idx === engineState.activeKaraokeWordIndex ? 'active' : 'idle'}
+                    >
+                      {word}{' '}
+                    </span>
+                  ))}
+                </p>
               </div>
-              <p className="tts-confirm-text">
-                {ttsWords.map((word, idx) => (
-                  <span
-                    key={`${word}-${idx}`}
-                    className="karaoke-word"
-                    data-spoken={idx === engineState.activeKaraokeWordIndex ? 'active' : 'idle'}
-                  >
-                    {word}{' '}
-                  </span>
-                ))}
-              </p>
             </div>
 
             {/* Inline Bidirectional Feedback Card when opened from footer */}
@@ -912,19 +924,19 @@ export function SpatialStage({
               </form>
             ) : null}
 
-            {/* Footer actions: Feedback + Navigation + Sole #0066cc Pin Annotation CTA (Shot B / F7) */}
+            {/* Footer actions: Warm Cream Pills left + Velvet Sky-Blue Pin Annotation CTA right */}
             <div className="bidirectional-footer-actions">
               <div className="camera-controls-group">
-                <button type="button" className="btn-pearl" onClick={onExitBidirectional}>
+                <button type="button" className="btn-cream-pill" onClick={onExitBidirectional}>
                   Back to Stage
                 </button>
-                <button type="button" className="btn-pearl" onClick={onOpenPinDrawer}>
+                <button type="button" className="btn-cream-pill" onClick={onOpenPinDrawer}>
                   Pin Studio
                 </button>
                 {feedbackTarget ? (
                   <button
                     type="button"
-                    className="btn-pearl"
+                    className="btn-cream-pill"
                     aria-expanded={biFeedbackOpen}
                     onClick={() => {
                       setBiFeedbackDraft(feedbackTarget.text);
@@ -1026,7 +1038,7 @@ export function SpatialStage({
             >
               <button
                 type="button"
-                className="avatar-play-overlay"
+                className="avatar-play-btn"
                 aria-label={
                   previewPlaying
                     ? 'Pause Public Domain ASL sample preview'
@@ -1055,83 +1067,94 @@ export function SpatialStage({
   const currentPage = exhibit.currentPage ?? 1;
 
   return (
-    <section
-      className={`stage-dark${isFileDragOver ? ' is-drag-over' : ''}`}
-      aria-label={`${exhibit.title} interactive spatial stage`}
-      onDragOver={(e) => {
-        e.preventDefault();
-        setIsFileDragOver(true);
-      }}
-      onDragLeave={() => setIsFileDragOver(false)}
-      onDrop={handleDrop}
-    >
-      <div className="stage-viewport" ref={stageBoxRef}>
-        {/* PRUNE-2: Zero stage-top-hint pills; show only active addPinMode banner or multi-page PDF stepper */}
-        {addPinMode ? (
-          <div className="stage-add-pin-banner" role="status">
-            <span>Click anywhere on exhibit to place a spatial pin</span>
-            <button type="button" className="btn-feedback-dark" onClick={onCancelAddPin}>
-              Cancel
-            </button>
-          </div>
-        ) : null}
+    <div className="stage-shell">
+      <section
+        className={`stage-dark${isFileDragOver ? ' is-drag-over' : ''}`}
+        aria-label={`${exhibit.title} interactive spatial stage`}
+        onDragOver={(e) => {
+          e.preventDefault();
+          setIsFileDragOver(true);
+        }}
+        onDragLeave={() => setIsFileDragOver(false)}
+        onDrop={handleDrop}
+      >
+        <div className="stage-viewport" ref={stageBoxRef}>
+          {/* PRUNE-2: Zero stage-top-hint pills; show only active addPinMode banner or multi-page PDF stepper */}
+          {addPinMode ? (
+            <div className="stage-add-pin-badge" role="status">
+              <span>Click anywhere on exhibit to place a spatial pin</span>
+              <button type="button" className="btn-feedback-dark" onClick={onCancelAddPin}>
+                Cancel
+              </button>
+            </div>
+          ) : null}
 
-        {pageCount > 1 && onSelectPdfPage ? (
-          <div className="stage-pdf-stepper" role="group" aria-label="Uploaded PDF pages">
-            <button
-              type="button"
-              className="stage-stepper-btn"
-              disabled={currentPage <= 1}
-              aria-label="Previous PDF page"
-              onClick={() => onSelectPdfPage(currentPage - 1)}
+          {pageCount > 1 && onSelectPdfPage ? (
+            <div className="stage-stepper-control" role="group" aria-label="Uploaded PDF pages">
+              <button
+                type="button"
+                className="stage-stepper-btn"
+                disabled={currentPage <= 1}
+                aria-label="Previous PDF page"
+                onClick={() => onSelectPdfPage(currentPage - 1)}
+              >
+                Prev
+              </button>
+              <span className="stage-stepper-label tabular-nums">
+                Page {currentPage} / {pageCount}
+              </span>
+              <button
+                type="button"
+                className="stage-stepper-btn"
+                disabled={currentPage >= pageCount}
+                aria-label="Next PDF page"
+                onClick={() => onSelectPdfPage(currentPage + 1)}
+              >
+                Next
+              </button>
+            </div>
+          ) : null}
+
+          {/* Interactive Museum Exhibit SVG Overlay Stage */}
+          {exhibit.id === 'noaa-lightning' ? (
+            <NoaaLightningSvg {...overlayProps} />
+          ) : exhibit.id === 'west-wing' ? (
+            <WestWingPlanSvg {...overlayProps} />
+          ) : exhibit.id === 'ada-capitol' ? (
+            <AdaCapitolSvg {...overlayProps} />
+          ) : (
+            <ExhibitStageOverlay {...overlayProps} />
+          )}
+
+          {/* Desktop Safe-Quadrant Transparent / Solid WebGL2 Avatar Stage */}
+          {!quadrant.dockedBelowStage ? (
+            <div
+              className={`avatar-stage-anchor${dragAnchorEnabled ? ' is-drag-enabled' : ''}${draggingAvatar ? ' is-dragging' : ''}`}
+              style={{
+                width: `${avatarWidthPx}px`,
+                height: `${avatarHeightPx}px`,
+                transform: `translate3d(${avatarTranslateX}px, ${avatarTranslateY}px, 0)`,
+              }}
+              onPointerDown={handleAvatarPointerDown}
+              onPointerMove={handleAvatarPointerMove}
+              onPointerUp={handleAvatarPointerUp}
+              onPointerCancel={handleAvatarPointerUp}
             >
-              Prev
-            </button>
-            <span className="stage-stepper-label tabular-nums">
-              Page {currentPage} / {pageCount}
-            </span>
-            <button
-              type="button"
-              className="stage-stepper-btn"
-              disabled={currentPage >= pageCount}
-              aria-label="Next PDF page"
-              onClick={() => onSelectPdfPage(currentPage + 1)}
-            >
-              Next
-            </button>
+              {avatarFrameContent}
+            </div>
+          ) : null}
+        </div>
+
+        {/* Mobile (<=640px) Compact Docked Avatar Strip fused cleanly inside stage card */}
+        {quadrant.dockedBelowStage ? (
+          <div className="avatar-mobile-dock">
+            <div className="avatar-stage-anchor is-mobile-docked">
+              {avatarFrameContent}
+            </div>
           </div>
         ) : null}
 
-        {/* Interactive Museum Exhibit SVG Overlay Stage */}
-        {exhibit.id === 'noaa-lightning' ? (
-          <NoaaLightningSvg {...overlayProps} />
-        ) : exhibit.id === 'west-wing' ? (
-          <WestWingPlanSvg {...overlayProps} />
-        ) : exhibit.id === 'ada-capitol' ? (
-          <AdaCapitolSvg {...overlayProps} />
-        ) : (
-          <ExhibitStageOverlay {...overlayProps} />
-        )}
-
-        {/* Desktop Safe-Quadrant Transparent / Solid WebGL2 Avatar Stage */}
-        {!quadrant.dockedBelowStage ? (
-          <div
-            className={`avatar-stage-anchor${dragAnchorEnabled ? ' is-drag-enabled' : ''}${draggingAvatar ? ' is-dragging' : ''}`}
-            style={{
-              width: `${avatarWidthPx}px`,
-              height: `${avatarHeightPx}px`,
-              transform: `translate3d(${avatarTranslateX}px, ${avatarTranslateY}px, 0)`,
-            }}
-            onPointerDown={handleAvatarPointerDown}
-            onPointerMove={handleAvatarPointerMove}
-            onPointerUp={handleAvatarPointerUp}
-            onPointerCancel={handleAvatarPointerUp}
-          >
-            {avatarFrameContent}
-          </div>
-        ) : null}
-
-        {/* PRUNE-3: 2 floating stage circles matching Shot A (Avatar Controls popover + Pin Studio) */}
+        {/* 2 Dark Matte Frosted Labeled Stage Pills (floating bottom-left on desktop, non-occluding footer row on mobile <=640px) */}
         <div
           className="stage-floating-controls"
           role="toolbar"
@@ -1141,14 +1164,15 @@ export function SpatialStage({
           <div className="stage-popover-anchor">
             <button
               type="button"
-              className="stage-chip-control"
+              className="stage-pill-control"
               aria-expanded={avatarMenuOpen}
               aria-haspopup="menu"
               aria-controls="avatar-controls-popover"
               aria-label="Avatar Controls: drag position, scale, signer subject, and 21 to 1 backing"
               onClick={() => setAvatarMenuOpen((prev) => !prev)}
             >
-              <AvatarIcon size={18} />
+              <AvatarIcon size={16} />
+              <span>Avatar</span>
             </button>
 
             {avatarMenuOpen ? (
@@ -1234,26 +1258,18 @@ export function SpatialStage({
 
           <button
             type="button"
-            className="stage-chip-control"
+            className="stage-pill-control"
             aria-label="Open Pin Studio drawer for pins, glossary, and undo history"
             onClick={() => {
               setAvatarMenuOpen(false);
               onOpenPinDrawer();
             }}
           >
-            <SlidersIcon size={18} />
+            <SlidersIcon size={16} />
+            <span>Pin Studio</span>
           </button>
         </div>
-      </div>
-
-      {/* Mobile (<=640px) Compact Docked Avatar Strip below exhibit diagram */}
-      {quadrant.dockedBelowStage ? (
-        <div className="avatar-mobile-dock">
-          <div className="avatar-stage-anchor is-mobile-docked">
-            {avatarFrameContent}
-          </div>
-        </div>
-      ) : null}
-    </section>
+      </section>
+    </div>
   );
 }

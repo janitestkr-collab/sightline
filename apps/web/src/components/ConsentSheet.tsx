@@ -158,7 +158,7 @@ export function ConsentSheet({
           </button>
           <button
             type="button"
-            className="utility-commit"
+            className="utility-commit-btn"
             disabled={!canProceed}
             onClick={onConfirmBiometric}
           >

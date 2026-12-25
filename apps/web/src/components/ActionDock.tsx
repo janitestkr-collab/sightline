@@ -218,27 +218,21 @@ export function ActionDock({
     }
   };
 
-  // On mobile (<=833px) in Explore mode, Ask in ASL is the SOLE #0066cc Action Blue primary pill CTA
-  const askIsPrimaryCta = isMobileViewport && stageMode === 'explore';
-
   return (
     <section className="action-dock" aria-label="Primary communication actions">
-      <div className="action-dock-inner">
-        {/* PRUNE-4: 3 balanced actions only (duplicate Sample 18s removed) */}
+      <div className="action-dock-pill">
         <div className="dock-group">
           <button
             type="button"
-            className={askIsPrimaryCta ? 'btn-primary-pill dock-primary-cta' : 'dock-action-btn'}
+            className="btn-primary-pill dock-ask-cta"
             aria-pressed={stageMode === 'bidirectional'}
             disabled={guardrailBlocked}
             onClick={onAskInAsl}
           >
-            <SigningHandIcon size={19} />
+            <SigningHandIcon size={18} />
             <span>Ask in ASL</span>
           </button>
         </div>
-
-        <span className="dock-divider" aria-hidden="true" />
 
         <div className="dock-group">
           <button
@@ -248,12 +242,10 @@ export function ActionDock({
             disabled={guardrailBlocked}
             onClick={onToggleReplyTray}
           >
-            <MicrophoneIcon size={18} />
+            <MicrophoneIcon size={17} />
             <span>{isMobileViewport ? 'Reply' : 'Hearing Reply'}</span>
           </button>
         </div>
-
-        <span className="dock-divider" aria-hidden="true" />
 
         <div className="dock-group export-menu-wrap" ref={exportWrapRef}>
           <button
@@ -263,7 +255,7 @@ export function ActionDock({
             aria-haspopup="menu"
             onClick={() => setExportOpen((prev) => !prev)}
           >
-            <ExportIcon size={18} />
+            <ExportIcon size={17} />
             <span>{isMobileViewport ? 'Export' : 'Export Bundle'}</span>
           </button>
 
@@ -339,7 +331,7 @@ export function ActionDock({
               onChange={(e) => onChangeReplyDraft(e.target.value)}
               required
             />
-            <button type="submit" className="utility-commit" disabled={guardrailBlocked}>
+            <button type="submit" className="utility-commit-btn" disabled={guardrailBlocked}>
               Sign on Avatar
             </button>
           </form>

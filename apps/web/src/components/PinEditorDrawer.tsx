@@ -191,7 +191,7 @@ export function PinEditorDrawer({
               </h3>
               <button
                 type="button"
-                className="utility-commit"
+                className="utility-commit-btn"
                 onClick={() => {
                   onStartAddPin();
                   dialogRef.current?.close();
@@ -405,7 +405,7 @@ export function PinEditorDrawer({
                 value={newTerm}
                 onChange={(e) => setNewTerm(e.target.value)}
               />
-              <button type="submit" className="utility-commit">
+              <button type="submit" className="utility-commit-btn">
                 Add
               </button>
             </form>
