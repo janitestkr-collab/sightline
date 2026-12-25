@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   SyntheticDoubleHeightPreviewSource,
@@ -931,5 +934,444 @@ describe('F3 clean preview crop, bottom-anchored dark-curtain key, and prefers-r
       (globalThis as unknown as { document: unknown }).document = origDocument;
       (globalThis as unknown as { window: unknown }).window = origWindow;
     }
+  });
+});
+
+describe('v1.6 Mandate #1 & #5: Cancel-During-Connecting guard, live WebGL2 alpha uniforms, exhibit clip clear & edge _headers', () => {
+  it('aborts delayed POST /api/realtime/session on immediate stopRealtimeSession(), leaves phase === idle with zero WHIP connect, zero local_preview resurrection, and hangs up late lease', async () => {
+    let resolveSessionFetch: ((resp: Response) => void) | null = null;
+    let capturedSessionSignal: AbortSignal | undefined;
+    const hangupPayloads: Array<Record<string, unknown>> = [];
+    const whipConnectSpy = vi.fn(async () => ({
+      callId: 'call_should_never_open',
+      callUrl: 'https://api.sign-speak.com/v1/realtime/calls/call_should_never_open',
+      sessionLeaseId: 'lease_late_cancel_1',
+      serverKillAt: Date.now() + 125_000,
+      dataChannel: { label: 'sign-speak-events', readyState: 'open', send: vi.fn(), close: vi.fn() },
+    }));
+    const createWhipSpy = vi.fn(() => ({
+      connect: whipConnectSpy,
+      hangup: vi.fn(async () => {}),
+      updateUsageTelemetry: vi.fn(),
+      replaceOutgoingVideoTrack: vi.fn(async () => true),
+      replaceOutgoingAudioTrack: vi.fn(async () => true),
+      sendEvent: vi.fn(),
+    }) as unknown as WhipClient);
+
+    const fetchFn = vi.fn((input: string | URL | Request, init: RequestInit = {}) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/api/usage-summary')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              signSpeakKeyConfigured: true,
+              demoWindow: { dailyCapCr: 64, dailyUsedCr: 0, ipCapCr: 10, ipUsedCr: 0, activeSessions: 0, maxSessions: 2 },
+              accountRolling30d: { inputSecondsUsed: 0, inputSecondsCap: 36000, creditsUsed: 0, creditsBudget: 400 },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        );
+      }
+      if (url.endsWith('/api/realtime/session')) {
+        capturedSessionSignal = init.signal ?? undefined;
+        // Simulate server latency where response arrives AFTER Cancel clicked (ignoring signal abort to test generation guard too)
+        return new Promise<Response>((resolve) => {
+          resolveSessionFetch = resolve;
+        });
+      }
+      if (url.endsWith('/api/realtime/hangup')) {
+        hangupPayloads.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+        return Promise.resolve(new Response(JSON.stringify({ ended: true }), { status: 200 }));
+      }
+      return Promise.resolve(new Response('{}', { status: 404 }));
+    });
+
+    const adapter = createSightlineLiveAdapter({
+      apiBaseUrl: 'https://api.sightline.test',
+      fetchFn: fetchFn as unknown as typeof fetch,
+      createWhipClient: createWhipSpy,
+    });
+
+    let currentPhase = 'idle';
+    let currentOrigin = 'idle';
+    const seenPhases: string[] = [];
+    const seenOrigins: string[] = [];
+
+    const startPromise = adapter.startRealtimeSession(
+      {
+        avatar: 'v2-subject-1',
+        slgBackground: 'transparent',
+        asrHint: 'NOAA',
+        videoSource: 'sample',
+        modalities: ['slg'],
+      },
+      {
+        onState: (patch) => {
+          if (patch.phase) {
+            currentPhase = patch.phase;
+            seenPhases.push(patch.phase);
+          }
+          if (patch.sessionOrigin) {
+            currentOrigin = patch.sessionOrigin;
+            seenOrigins.push(patch.sessionOrigin);
+          }
+        },
+      },
+    );
+
+    // Wait for /api/usage-summary microtasks to complete so POST /api/realtime/session is in flight
+    await vi.waitFor(() => {
+      expect(resolveSessionFetch).not.toBeNull();
+    });
+    expect(currentPhase).toBe('minting');
+    expect(capturedSessionSignal).toBeDefined();
+    expect(capturedSessionSignal?.aborted).toBe(false);
+
+    // User clicks Cancel while POST /api/realtime/session is still pending
+    await adapter.stopRealtimeSession();
+    expect(capturedSessionSignal?.aborted).toBe(true);
+    expect(currentPhase).toBe('idle');
+    expect(currentOrigin).toBe('idle');
+
+    // Now the delayed POST /api/realtime/session resolves with an already-minted lease
+    resolveSessionFetch!(
+      new Response(
+        JSON.stringify(createMintedResponse({ sessionLeaseId: 'lease_late_cancel_1' })),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    await startPromise;
+
+    // Must remain strictly idle with ZERO WHIP connect, ZERO local_preview resurrection, and best-effort hangup on late lease
+    expect(currentPhase).toBe('idle');
+    expect(currentOrigin).toBe('idle');
+    expect(createWhipSpy).not.toHaveBeenCalled();
+    expect(whipConnectSpy).not.toHaveBeenCalled();
+    expect(seenOrigins).not.toContain('local_preview');
+    expect(seenPhases).not.toContain('connecting');
+    expect(seenPhases).not.toContain('active');
+    expect(hangupPayloads).toEqual([
+      expect.objectContaining({ sessionLeaseId: 'lease_late_cancel_1' }),
+    ]);
+  });
+
+  it('prevents local_preview resurrection when delayed POST /api/realtime/session rejects/aborts after stopRealtimeSession() and preserves usage probe state on early abort', async () => {
+    let usageCallCount = 0;
+    let resolveFirstUsage: ((resp: Response) => void) | null = null;
+    let rejectSessionFetch: ((err: Error) => void) | null = null;
+    let firstUsageSignal: AbortSignal | undefined;
+
+    const fetchFn = vi.fn((input: string | URL | Request, init: RequestInit = {}) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/api/usage-summary')) {
+        usageCallCount += 1;
+        if (usageCallCount === 1) {
+          firstUsageSignal = init.signal ?? undefined;
+          return new Promise<Response>((resolve) => {
+            resolveFirstUsage = resolve;
+          });
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              signSpeakKeyConfigured: true,
+              demoWindow: { dailyCapCr: 64, dailyUsedCr: 0, ipCapCr: 10, ipUsedCr: 0, activeSessions: 0, maxSessions: 2 },
+              accountRolling30d: { inputSecondsUsed: 0, inputSecondsCap: 36000, creditsUsed: 0, creditsBudget: 400 },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        );
+      }
+      if (url.endsWith('/api/realtime/session')) {
+        return new Promise<Response>((_resolve, reject) => {
+          rejectSessionFetch = reject;
+        });
+      }
+      return Promise.resolve(new Response('{}', { status: 404 }));
+    });
+
+    const whipConnectSpy = vi.fn();
+    const adapter = createSightlineLiveAdapter({
+      apiBaseUrl: 'https://api.sightline.test',
+      fetchFn: fetchFn as unknown as typeof fetch,
+      createWhipClient: () => ({ connect: whipConnectSpy, hangup: vi.fn(async () => {}) }) as unknown as WhipClient,
+    });
+
+    let phase = 'idle';
+    let origin = 'idle';
+
+    // Scenario A: Cancel during /api/usage-summary must NOT poison serverKeyConfigured = false
+    const firstStart = adapter.startRealtimeSession(
+      { avatar: 'v2-subject-1', slgBackground: 'transparent', asrHint: 'NOAA', videoSource: 'sample', modalities: ['slg'] },
+      {
+        onState: (p) => {
+          if (p.phase) phase = p.phase;
+          if (p.sessionOrigin) origin = p.sessionOrigin;
+        },
+      },
+    );
+    await vi.waitFor(() => {
+      expect(resolveFirstUsage).not.toBeNull();
+    });
+    await adapter.stopRealtimeSession();
+    expect(firstUsageSignal?.aborted).toBe(true);
+    resolveFirstUsage!(new Response('{}', { status: 503 }));
+    await firstStart;
+    expect(phase).toBe('idle');
+    expect(origin).toBe('idle');
+
+    // Scenario B: Subsequent start still probes /api/usage-summary (not poisoned), reaches /api/realtime/session, and aborting prevents local_preview resurrection
+    const secondStart = adapter.startRealtimeSession(
+      { avatar: 'v2-subject-1', slgBackground: 'transparent', asrHint: 'NOAA', videoSource: 'sample', modalities: ['slg'] },
+      {
+        onState: (p) => {
+          if (p.phase) phase = p.phase;
+          if (p.sessionOrigin) origin = p.sessionOrigin;
+        },
+      },
+    );
+    await vi.waitFor(() => {
+      expect(rejectSessionFetch).not.toBeNull();
+    });
+    expect(usageCallCount).toBe(2);
+
+    await adapter.stopRealtimeSession();
+    rejectSessionFetch!(new DOMException('Aborted', 'AbortError'));
+    await secondStart;
+
+    expect(phase).toBe('idle');
+    expect(origin).toBe('idle');
+    expect(whipConnectSpy).not.toHaveBeenCalled();
+  });
+
+  it('forwards live alphaLow, alphaHigh, and despillStrength uniforms in attachAvatarElements() and clears NOAA clip when switching to DNA/JWST (sampleVideoUrl: undefined)', async () => {
+    const floatUniforms: Record<string, number[]> = {};
+    const fakeGl = {
+      VERTEX_SHADER: 35633,
+      FRAGMENT_SHADER: 35632,
+      COMPILE_STATUS: 35713,
+      LINK_STATUS: 35714,
+      ARRAY_BUFFER: 34962,
+      STATIC_DRAW: 35044,
+      FLOAT: 5126,
+      TEXTURE_2D: 3553,
+      TEXTURE0: 33984,
+      TEXTURE_WRAP_S: 10242,
+      TEXTURE_WRAP_T: 10243,
+      TEXTURE_MIN_FILTER: 10241,
+      TEXTURE_MAG_FILTER: 10240,
+      CLAMP_TO_EDGE: 33071,
+      LINEAR: 9729,
+      UNPACK_FLIP_Y_WEBGL: 37440,
+      COLOR_BUFFER_BIT: 16384,
+      RGBA: 6408,
+      UNSIGNED_BYTE: 5121,
+      TRIANGLE_STRIP: 5,
+      createShader: vi.fn(() => ({})),
+      shaderSource: vi.fn(),
+      compileShader: vi.fn(),
+      getShaderParameter: vi.fn(() => true),
+      deleteShader: vi.fn(),
+      createProgram: vi.fn(() => ({})),
+      attachShader: vi.fn(),
+      linkProgram: vi.fn(),
+      getProgramParameter: vi.fn(() => true),
+      deleteProgram: vi.fn(),
+      createVertexArray: vi.fn(() => ({})),
+      bindVertexArray: vi.fn(),
+      deleteVertexArray: vi.fn(),
+      createBuffer: vi.fn(() => ({})),
+      bindBuffer: vi.fn(),
+      bufferData: vi.fn(),
+      deleteBuffer: vi.fn(),
+      enableVertexAttribArray: vi.fn(),
+      vertexAttribPointer: vi.fn(),
+      createTexture: vi.fn(() => ({})),
+      bindTexture: vi.fn(),
+      texParameteri: vi.fn(),
+      pixelStorei: vi.fn(),
+      deleteTexture: vi.fn(),
+      getUniformLocation: vi.fn((_prog: unknown, name: string) => name),
+      viewport: vi.fn(),
+      clearColor: vi.fn(),
+      clear: vi.fn(),
+      useProgram: vi.fn(),
+      activeTexture: vi.fn(),
+      texImage2D: vi.fn(),
+      uniform1i: vi.fn(),
+      uniform1f: vi.fn((loc: string, val: number) => {
+        floatUniforms[loc] = [...(floatUniforms[loc] ?? []), val];
+      }),
+      uniform2f: vi.fn(),
+      uniform3f: vi.fn(),
+      drawArrays: vi.fn(),
+    } as unknown as WebGL2RenderingContext;
+
+    const fakeCanvas = {
+      width: 0,
+      height: 0,
+      getContext: vi.fn((kind: string) => (kind === 'webgl2' ? fakeGl : null)),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    } as unknown as HTMLCanvasElement;
+
+    const createdVideos: Array<{
+      src: string;
+      pause: ReturnType<typeof vi.fn>;
+      play: ReturnType<typeof vi.fn>;
+      readyState: number;
+      videoWidth: number;
+      videoHeight: number;
+    }> = [];
+    const drawImageSources: unknown[] = [];
+
+    const origDocument = globalThis.document;
+    const origWindow = globalThis.window;
+    const fake2dCtx = {
+      clearRect: vi.fn(),
+      fillRect: vi.fn(),
+      drawImage: vi.fn((src: unknown) => {
+        drawImageSources.push(src);
+      }),
+      createImageData: vi.fn((w: number, h: number) => ({
+        width: w,
+        height: h,
+        data: new Uint8ClampedArray(w * h * 4),
+      })),
+      getImageData: vi.fn((_x: number, _y: number, w: number, h: number) => ({
+        width: w,
+        height: h,
+        data: new Uint8ClampedArray(w * h * 4),
+      })),
+      putImageData: vi.fn(),
+    };
+
+    (globalThis as unknown as { document: unknown }).document = {
+      visibilityState: 'visible',
+      createElement: (tag: string) => {
+        if (tag === 'video') {
+          const vid = {
+            crossOrigin: '',
+            muted: false,
+            playsInline: false,
+            loop: false,
+            preload: '',
+            src: '',
+            readyState: 4,
+            videoWidth: 640,
+            videoHeight: 480,
+            pause: vi.fn(),
+            play: vi.fn(async () => {}),
+          };
+          createdVideos.push(vid);
+          return vid;
+        }
+        return {
+          width: 0,
+          height: 0,
+          getContext: () => fake2dCtx,
+        };
+      },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    (globalThis as unknown as { window: unknown }).window = {
+      matchMedia: vi.fn(() => ({
+        matches: true,
+        media: '(prefers-reduced-motion: reduce)',
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      })),
+    };
+
+    try {
+      const adapter = createSightlineLiveAdapter({
+        apiBaseUrl: 'https://api.sightline.test',
+        fetchFn: vi.fn(async () => new Response('{}', { status: 404 })) as unknown as typeof fetch,
+      });
+
+      // 1. Attach NOAA clip with custom Alpha Matte Tuner values and start local WebGL2 preview
+      adapter.attachAvatarElements(null, fakeCanvas, '#11151e', {
+        sampleVideoUrl: '/samples/noaa-lightning-asl-18s.mp4',
+        sampleVideoCrop: 'noaa',
+        alphaLow: 0.14,
+        alphaHigh: 0.88,
+        despillStrength: 0.45,
+      });
+      await adapter.startRealtimeSession(
+        {
+          avatar: 'v2-subject-1',
+          slgBackground: 'transparent',
+          stageBgHex: '#11151e',
+          asrHint: 'NOAA',
+          videoSource: 'sample',
+          sampleVideoUrl: '/samples/noaa-lightning-asl-18s.mp4',
+          sampleVideoCrop: 'noaa',
+          modalities: ['slg'],
+        },
+        { onState: vi.fn() },
+      );
+
+      expect(createdVideos).toHaveLength(1);
+      expect(createdVideos[0]!.src).toBe('/samples/noaa-lightning-asl-18s.mp4');
+      expect(floatUniforms['u_alphaLow']?.at(-1)).toBeCloseTo(0.14, 6);
+      expect(floatUniforms['u_alphaHigh']?.at(-1)).toBeCloseTo(0.88, 6);
+      expect(floatUniforms['u_despillStrength']?.at(-1)).toBeCloseTo(0.45, 6);
+
+      // 2. Tune Alpha Matte sliders live mid-session -> WebGL2 uniforms update immediately
+      adapter.attachAvatarElements(null, fakeCanvas, '#11151e', {
+        sampleVideoUrl: '/samples/noaa-lightning-asl-18s.mp4',
+        sampleVideoCrop: 'noaa',
+        alphaLow: 0.22,
+        alphaHigh: 0.81,
+        despillStrength: 0.65,
+      });
+      expect(floatUniforms['u_alphaLow']?.at(-1)).toBeCloseTo(0.22, 6);
+      expect(floatUniforms['u_alphaHigh']?.at(-1)).toBeCloseTo(0.81, 6);
+      expect(floatUniforms['u_despillStrength']?.at(-1)).toBeCloseTo(0.65, 6);
+
+      // 3. Switch exhibit NOAA -> DNA/JWST where sampleVideoUrl is undefined -> clears NOAA video cleanly
+      const drawsBeforeSwitch = drawImageSources.length;
+      adapter.attachAvatarElements(null, fakeCanvas, '#11151e', {
+        sampleVideoUrl: undefined,
+        sampleVideoCrop: 'center',
+        alphaLow: 0.22,
+        alphaHigh: 0.81,
+        despillStrength: 0.65,
+      });
+
+      expect(createdVideos[0]!.pause).toHaveBeenCalled();
+      expect(createdVideos[0]!.src).toBe('');
+      expect(createdVideos).toHaveLength(1);
+      const drawsAfterSwitch = drawImageSources.slice(drawsBeforeSwitch);
+      expect(drawsAfterSwitch.length).toBeGreaterThan(0);
+      expect(drawsAfterSwitch).not.toContain(createdVideos[0]);
+
+      await adapter.stopRealtimeSession();
+      adapter.attachAvatarElements(null, null, '#11151e');
+    } finally {
+      (globalThis as unknown as { document: unknown }).document = origDocument;
+      (globalThis as unknown as { window: unknown }).window = origWindow;
+    }
+  });
+
+  it('Mandate #5: apps/web/public/_headers emits production edge Link preload on / without desktop noaa-poster.webp while preserving all /* security headers', () => {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const headersPath = path.resolve(here, '../../../public/_headers');
+    const content = fs.readFileSync(headersPath, 'utf8');
+
+    expect(content).toContain('/*');
+    expect(content).toContain('X-Content-Type-Options: nosniff');
+    expect(content).toContain('Referrer-Policy: strict-origin-when-cross-origin');
+    expect(content).toContain('X-Frame-Options: DENY');
+    expect(content).toContain('Permissions-Policy: camera=(self), microphone=(self)');
+    expect(content).toContain("Content-Security-Policy: default-src 'self'");
+
+    const rootBlockMatch = content.match(/^\/\r?\n([\s\S]+)$/m);
+    expect(rootBlockMatch).toBeTruthy();
+    const expectedLink =
+      'Link: </exhibits/noaa-lightning.webp>; rel=preload; as=image; fetchpriority=high, </fonts/inter-400.woff2>; rel=preload; as=font; type=font/woff2; crossorigin, </fonts/inter-600.woff2>; rel=preload; as=font; type=font/woff2; crossorigin';
+    expect(rootBlockMatch![1]).toContain(expectedLink);
+    expect(rootBlockMatch![1]).not.toContain('noaa-poster.webp');
   });
 });

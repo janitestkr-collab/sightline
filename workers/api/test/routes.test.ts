@@ -1120,13 +1120,16 @@ describe("Sightline Cloudflare Worker API routes", () => {
     expect(spaCsp).toContain("https://api.sign-speak.com");
     expect(spaCsp).not.toContain("fonts.googleapis.com");
     expect(spaCsp).not.toContain("fonts.gstatic.com");
-    expect(spaRes.headers.get("Link")).toBe(
-      "</exhibits/noaa-lightning.webp>; rel=preload; as=image; fetchpriority=high, </samples/noaa-poster.webp>; rel=preload; as=image",
-    );
+    const expectedLink =
+      "</exhibits/noaa-lightning.webp>; rel=preload; as=image; fetchpriority=high, </fonts/inter-400.woff2>; rel=preload; as=font; type=font/woff2; crossorigin, </fonts/inter-600.woff2>; rel=preload; as=font; type=font/woff2; crossorigin";
+    expect(spaRes.headers.get("Link")).toBe(expectedLink);
+    expect(spaRes.headers.get("Link")).not.toContain("noaa-poster.webp");
     expect(await spaRes.text()).toContain("SPA");
   });
 
-  it("emits HTTP Link preload header strictly on successful HTML responses while preserving security headers on all static assets", async () => {
+  it("emits HTTP Link preload header strictly on successful HTML responses while preserving security headers and avoiding duplicate Link headers", async () => {
+    const expectedLink =
+      "</exhibits/noaa-lightning.webp>; rel=preload; as=image; fetchpriority=high, </fonts/inter-400.woff2>; rel=preload; as=font; type=font/woff2; crossorigin, </fonts/inter-600.woff2>; rel=preload; as=font; type=font/woff2; crossorigin";
     const workerModule = await import("../src/index.js");
     const assetsFetch = vi.fn(async (req: Request) => {
       const pathname = new URL(req.url).pathname;
@@ -1134,6 +1137,15 @@ describe("Sightline Cloudflare Worker API routes", () => {
         return new Response("<!doctype html><html><body>Sightline</body></html>", {
           status: 200,
           headers: { "Content-Type": "text/html; charset=utf-8" },
+        });
+      }
+      if (pathname === "/preheaded") {
+        return new Response("<!doctype html><html><body>Sightline Edge</body></html>", {
+          status: 200,
+          headers: {
+            "Content-Type": "text/html; charset=utf-8",
+            Link: expectedLink,
+          },
         });
       }
       if (pathname === "/samples/noaa-poster-portrait.webp") {
@@ -1158,14 +1170,21 @@ describe("Sightline Cloudflare Worker API routes", () => {
       staticEnv,
     );
     expect(htmlRes.status).toBe(200);
-    expect(htmlRes.headers.get("Link")).toBe(
-      "</exhibits/noaa-lightning.webp>; rel=preload; as=image; fetchpriority=high, </samples/noaa-poster.webp>; rel=preload; as=image",
-    );
+    expect(htmlRes.headers.get("Link")).toBe(expectedLink);
+    expect(htmlRes.headers.get("Link")).not.toContain("noaa-poster.webp");
     expect(htmlRes.headers.get("X-Content-Type-Options")).toBe("nosniff");
     expect(htmlRes.headers.get("X-Frame-Options")).toBe("DENY");
     expect(htmlRes.headers.get("Referrer-Policy")).toBe("strict-origin-when-cross-origin");
     expect(htmlRes.headers.get("Permissions-Policy")).toBe("camera=(self), microphone=(self)");
     expect(htmlRes.headers.get("Content-Security-Policy")).toContain("default-src 'self'");
+
+    // Pre-attached edge _headers Link header is preserved once (never duplicated)
+    const preheadedRes = await workerModule.default.fetch(
+      new Request("https://sightline-api.workers.dev/preheaded", { method: "GET" }),
+      staticEnv,
+    );
+    expect(preheadedRes.status).toBe(200);
+    expect(preheadedRes.headers.get("Link")).toBe(expectedLink);
 
     const webpRes = await workerModule.default.fetch(
       new Request("https://sightline-api.workers.dev/samples/noaa-poster-portrait.webp", {

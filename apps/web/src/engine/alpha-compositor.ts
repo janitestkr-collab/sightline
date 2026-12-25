@@ -676,17 +676,55 @@ export class AlphaCompositor {
       ...this.params,
       stageBg: normalizeStageBgHex(stageBg, this.params.stageBg),
     };
+    if (this.glRes) {
+      const { gl, program } = this.glRes;
+      const stageRgb = hexToNormalizedRgb(this.params.stageBg);
+      gl.useProgram(program);
+      gl.uniform3f(this.glRes.uStageBg, stageRgb[0], stageRgb[1], stageRgb[2]);
+    }
   }
 
   public setShaderParams(partial: Partial<AlphaShaderParams>): void {
+    const nextAlphaLow =
+      typeof partial.alphaLow === "number" && Number.isFinite(partial.alphaLow)
+        ? clamp01(partial.alphaLow)
+        : this.params.alphaLow;
+    const nextAlphaHigh =
+      typeof partial.alphaHigh === "number" && Number.isFinite(partial.alphaHigh)
+        ? clamp01(partial.alphaHigh)
+        : this.params.alphaHigh;
+    const nextDespillStrength =
+      typeof partial.despillStrength === "number" && Number.isFinite(partial.despillStrength)
+        ? clamp01(partial.despillStrength)
+        : this.params.despillStrength;
+    const nextStageBg =
+      partial.stageBg !== undefined
+        ? normalizeStageBgHex(partial.stageBg, this.params.stageBg)
+        : this.params.stageBg;
+    const nextSolidBacking =
+      partial.solidBacking !== undefined ? partial.solidBacking : this.params.solidBacking;
+
     this.params = {
-      ...this.params,
-      ...partial,
-      stageBg:
-        partial.stageBg !== undefined
-          ? normalizeStageBgHex(partial.stageBg, this.params.stageBg)
-          : this.params.stageBg,
+      alphaLow: nextAlphaLow,
+      alphaHigh: nextAlphaHigh,
+      stageBg: nextStageBg,
+      despillStrength: nextDespillStrength,
+      ...(nextSolidBacking !== undefined ? { solidBacking: nextSolidBacking } : {}),
     };
+
+    if (this.glRes) {
+      const { gl, program } = this.glRes;
+      const stageRgb = hexToNormalizedRgb(this.params.stageBg);
+      gl.useProgram(program);
+      gl.uniform1f(this.glRes.uAlphaLow, this.params.alphaLow);
+      gl.uniform1f(this.glRes.uAlphaHigh, this.params.alphaHigh);
+      gl.uniform3f(this.glRes.uStageBg, stageRgb[0], stageRgb[1], stageRgb[2]);
+      gl.uniform1f(this.glRes.uDespillStrength, this.params.despillStrength);
+    }
+  }
+
+  public getShaderParams(): AlphaShaderParams {
+    return { ...this.params };
   }
 
   public setHighContrastBacking(enabled: boolean): void {

@@ -88,6 +88,7 @@ export type SendBeaconLike = (url: string, data?: BodyInit | null) => boolean;
 export interface WhipConnectMediaOptions {
   readonly micTrack?: MediaStreamTrack | null;
   readonly videoTrack?: MediaStreamTrack | null;
+  readonly signal?: AbortSignal;
 }
 
 export interface WhipConnectResult {
@@ -232,9 +233,20 @@ function createMediaStreamSafe(track: MediaStreamTrack): MediaStream[] {
   return [];
 }
 
-function delayMs(ms: number): Promise<void> {
+function delayMs(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.resolve();
+  }
   return new Promise((resolve) => {
-    setTimeout(resolve, ms);
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
 
@@ -353,6 +365,56 @@ export class WhipClient {
     this.onHangup = options.onHangup;
   }
 
+  private throwIfAborted(signal?: AbortSignal): void {
+    if (this.closed || signal?.aborted) {
+      throw new WhipError("Realtime session canceled before WebRTC connection completed.", {
+        status: 499,
+        code: "session_aborted",
+      });
+    }
+  }
+
+  private async terminateCallBestEffort(
+    sessionLeaseId: string | null,
+    callId: string | null,
+    callUrl: string | null,
+    clientSecret: string | null,
+  ): Promise<void> {
+    let workerHangupOk = false;
+    if (sessionLeaseId) {
+      const payload: RealtimeHangupRequest = {
+        sessionLeaseId,
+        ...(callId ? { callId } : {}),
+        reportedInputSeconds: this.reportedInputSeconds,
+        reportedSlgSeconds: this.reportedSlgSeconds,
+      };
+      try {
+        const res = await this.fetchFn(`${this.apiBaseUrl}/api/realtime/hangup`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...buildOptionalByokHeaders(this.byokKeyProvider),
+          },
+          body: JSON.stringify(payload),
+          keepalive: true,
+        });
+        workerHangupOk = res.ok;
+      } catch {
+        workerHangupOk = false;
+      }
+    }
+
+    if (!workerHangupOk && callUrl && clientSecret) {
+      await this.fetchFn(callUrl, {
+        method: "DELETE",
+        headers: {
+          Authorization: `Bearer ${clientSecret}`,
+        },
+        keepalive: true,
+      }).catch(() => {});
+    }
+  }
+
   public async connect(
     session: RealtimeSessionResponse,
     media: WhipConnectMediaOptions = {}
@@ -369,6 +431,13 @@ export class WhipClient {
     this.audioSender = null;
     this.videoSender = null;
     this.videoTransceiver = null;
+
+    const signal = media.signal;
+    if (signal?.aborted) {
+      this.closed = true;
+      await this.terminateCallBestEffort(session.sessionLeaseId, null, null, session.clientSecret);
+      this.throwIfAborted(signal);
+    }
 
     // Attach pagehide guard immediately after storing sessionLeaseId so closing the tab
     // mid-WHIP-offer still releases the lease even when callId is null.
@@ -458,6 +527,12 @@ export class WhipClient {
     };
 
     const offer = await pc.createOffer();
+    if (this.closed || signal?.aborted) {
+      this.closed = true;
+      this.closePeerResources();
+      await this.terminateCallBestEffort(session.sessionLeaseId, null, null, session.clientSecret);
+      this.throwIfAborted(signal);
+    }
     const offerSdp = offer.sdp ?? "";
     const orderCheck = assertAudioBeforeVideoSdp(offerSdp);
     if (!orderCheck.ok) {
@@ -468,10 +543,17 @@ export class WhipClient {
       });
     }
     await pc.setLocalDescription(offer);
+    if (this.closed || signal?.aborted) {
+      this.closed = true;
+      this.closePeerResources();
+      await this.terminateCallBestEffort(session.sessionLeaseId, null, null, session.clientSecret);
+      this.throwIfAborted(signal);
+    }
 
     const response = await this.postOfferWithSingle503Retry(
       pc.localDescription?.sdp ?? offerSdp,
-      session.clientSecret
+      session.clientSecret,
+      signal
     );
 
     const location = response.headers.get("Location");
@@ -487,14 +569,40 @@ export class WhipClient {
     this.callUrl = callUrl;
     this.callId = callId;
 
+    if (this.closed || signal?.aborted) {
+      this.closed = true;
+      this.closePeerResources();
+      await this.terminateCallBestEffort(session.sessionLeaseId, callId, callUrl, session.clientSecret);
+      this.throwIfAborted(signal);
+    }
+
     // Immediately arm T+125s server-side Durable Object kill-switch
     const serverKillAt = await this.registerServerKillSwitch({
       sessionLeaseId: session.sessionLeaseId,
       callId,
     });
 
+    if (this.closed || signal?.aborted) {
+      this.closed = true;
+      this.closePeerResources();
+      await this.terminateCallBestEffort(session.sessionLeaseId, callId, callUrl, session.clientSecret);
+      this.throwIfAborted(signal);
+    }
+
     const answerSdp = await response.text();
+    if (this.closed || signal?.aborted) {
+      this.closed = true;
+      this.closePeerResources();
+      await this.terminateCallBestEffort(session.sessionLeaseId, callId, callUrl, session.clientSecret);
+      this.throwIfAborted(signal);
+    }
     await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
+    if (this.closed || signal?.aborted) {
+      this.closed = true;
+      this.closePeerResources();
+      await this.terminateCallBestEffort(session.sessionLeaseId, callId, callUrl, session.clientSecret);
+      this.throwIfAborted(signal);
+    }
 
     this.attachPageHideGuard();
     this.startTimers(session.maxDurationSec || DEFAULT_MAX_DURATION_SEC);
@@ -511,10 +619,15 @@ export class WhipClient {
 
   private async postOfferWithSingle503Retry(
     sdp: string,
-    clientSecret: string
+    clientSecret: string,
+    signal?: AbortSignal
   ): Promise<Response> {
     let attempt = 0;
     while (attempt < 2) {
+      if (this.closed || signal?.aborted) {
+        this.closePeerResources();
+        this.throwIfAborted(signal);
+      }
       attempt += 1;
       const res = await this.fetchFn(this.callsUrl, {
         method: "POST",
@@ -523,13 +636,14 @@ export class WhipClient {
           "Content-Type": "application/sdp",
         },
         body: sdp,
+        ...(signal ? { signal } : {}),
       });
 
       if (res.status === 201) {
         return res;
       }
       if (res.status === 503 && attempt === 1) {
-        await delayMs(this.retryDelayMs);
+        await delayMs(this.retryDelayMs, signal);
         continue;
       }
 
@@ -775,42 +889,7 @@ export class WhipClient {
 
     this.closePeerResources();
 
-    // Let Worker /api/realtime/hangup perform server-side DELETE (eliminates duplicate browser
-    // DELETE 401/404 noise with short-lived s8k_cs_ token); fall back to browser DELETE only if
-    // Worker hangup fails or no lease exists.
-    let workerHangupOk = false;
-    if (sessionLeaseId) {
-      const payload: RealtimeHangupRequest = {
-        sessionLeaseId,
-        ...(callId ? { callId } : {}),
-        reportedInputSeconds: this.reportedInputSeconds,
-        reportedSlgSeconds: this.reportedSlgSeconds,
-      };
-      try {
-        const res = await this.fetchFn(`${this.apiBaseUrl}/api/realtime/hangup`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            ...buildOptionalByokHeaders(this.byokKeyProvider),
-          },
-          body: JSON.stringify(payload),
-          keepalive: true,
-        });
-        workerHangupOk = res.ok;
-      } catch {
-        workerHangupOk = false;
-      }
-    }
-
-    if (!workerHangupOk && callUrl && clientSecret) {
-      await this.fetchFn(callUrl, {
-        method: "DELETE",
-        headers: {
-          Authorization: `Bearer ${clientSecret}`,
-        },
-        keepalive: true,
-      }).catch(() => {});
-    }
+    await this.terminateCallBestEffort(sessionLeaseId, callId, callUrl, clientSecret);
 
     this.clientSecret = null;
     this.callUrl = null;

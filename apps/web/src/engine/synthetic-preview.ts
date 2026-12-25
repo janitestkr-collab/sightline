@@ -14,6 +14,7 @@ import {
   computeDarkCurtainMatteAlpha,
   computePreviewSourceCrop,
   type PreviewCropMode,
+  type PreviewMatteTuning,
 } from './matte-kernel';
 import type {
   SampleStreamController,
@@ -53,6 +54,7 @@ export class SyntheticDoubleHeightPreviewSource {
   private previewVideo: HTMLVideoElement | null = null;
   private sampleUrl: string | null = null;
   private cropMode: PreviewCropMode = 'center';
+  private matteTuning: PreviewMatteTuning = {};
   private rafId: number | null = null;
   private running = false;
   private pausedByVisibility = false;
@@ -148,30 +150,69 @@ export class SyntheticDoubleHeightPreviewSource {
     return true;
   }
 
-  public configure(sampleUrl?: string, cropMode: PreviewCropMode = 'center'): void {
+  public configure(sampleUrl?: string | null, cropMode: PreviewCropMode = 'center'): void {
+    const normalizedUrl = sampleUrl ?? null;
+    const urlChanged = normalizedUrl !== this.sampleUrl;
+    const cropChanged = cropMode !== this.cropMode;
     this.cropMode = cropMode;
-    if (sampleUrl === this.sampleUrl) return;
-    this.sampleUrl = sampleUrl ?? null;
 
-    if (this.previewVideo) {
-      this.previewVideo.pause();
-      this.previewVideo.src = '';
-      this.previewVideo = null;
-    }
+    if (urlChanged) {
+      this.sampleUrl = normalizedUrl;
 
-    if (sampleUrl && typeof document !== 'undefined') {
-      const video = document.createElement('video');
-      video.crossOrigin = 'anonymous';
-      video.muted = true;
-      video.playsInline = true;
-      video.loop = true;
-      video.preload = 'auto';
-      video.src = sampleUrl;
-      this.previewVideo = video;
-      if (this.running && !this.pausedByReducedMotion) {
-        void video.play().catch(() => {});
+      if (this.previewVideo) {
+        this.previewVideo.pause();
+        this.previewVideo.src = '';
+        this.previewVideo = null;
+      }
+
+      if (normalizedUrl && typeof document !== 'undefined') {
+        const video = document.createElement('video');
+        video.crossOrigin = 'anonymous';
+        video.muted = true;
+        video.playsInline = true;
+        video.loop = true;
+        video.preload = 'auto';
+        video.src = normalizedUrl;
+        this.previewVideo = video;
+        if (this.running && !this.pausedByReducedMotion) {
+          void video.play().catch(() => {});
+        }
       }
     }
+
+    if ((urlChanged || cropChanged) && this.running && this.onFrame) {
+      this.renderOnce(this.onFrame);
+    }
+  }
+
+  public setMatteTuning(tuning: PreviewMatteTuning): void {
+    const next: PreviewMatteTuning = {
+      ...(typeof tuning.alphaLow === 'number' && Number.isFinite(tuning.alphaLow)
+        ? { alphaLow: tuning.alphaLow }
+        : {}),
+      ...(typeof tuning.alphaHigh === 'number' && Number.isFinite(tuning.alphaHigh)
+        ? { alphaHigh: tuning.alphaHigh }
+        : {}),
+      ...(typeof tuning.despillStrength === 'number' && Number.isFinite(tuning.despillStrength)
+        ? { despillStrength: tuning.despillStrength }
+        : {}),
+    };
+    const changed =
+      next.alphaLow !== this.matteTuning.alphaLow ||
+      next.alphaHigh !== this.matteTuning.alphaHigh ||
+      next.despillStrength !== this.matteTuning.despillStrength;
+    this.matteTuning = next;
+    if (changed && this.running && this.onFrame) {
+      this.renderOnce(this.onFrame);
+    }
+  }
+
+  public getSampleUrl(): string | null {
+    return this.sampleUrl;
+  }
+
+  public getMatteTuning(): PreviewMatteTuning {
+    return { ...this.matteTuning };
   }
 
   public renderOnce(callback: (source: VideoFrameSourceLike, nowMs: number) => void): void {
@@ -216,6 +257,7 @@ export class SyntheticDoubleHeightPreviewSource {
             y,
             contentLeft,
             contentRight,
+            this.matteTuning,
           );
           const byte = Math.round(alpha * 255);
           out[idx] = byte;
@@ -374,13 +416,15 @@ export interface LocalPreviewFallbackParams {
   ) => SampleStreamController;
   readonly createClipRecorder: typeof createLocalClipRecorder;
   readonly onState: (patch: Partial<EngineSessionSnapshot>) => void;
+  readonly signal?: AbortSignal;
 }
 
 export interface LocalPreviewFallbackResources {
   readonly sampleStreamController: SampleStreamController | null;
   readonly activeClipSourceStream: MediaStream | null;
   readonly clipRecorder: LocalClipRecorderHandle | null;
-  readonly timerId: ReturnType<typeof setInterval>;
+  readonly timerId: ReturnType<typeof setInterval> | undefined;
+  readonly aborted?: boolean;
 }
 
 /**
@@ -397,7 +441,18 @@ export async function startLocalPreviewFallback(
     createSampleStreamController,
     createClipRecorder,
     onState,
+    signal,
   } = params;
+
+  if (signal?.aborted) {
+    return {
+      sampleStreamController: null,
+      activeClipSourceStream: null,
+      clipRecorder: null,
+      timerId: undefined,
+      aborted: true,
+    };
+  }
 
   const slrRequested = opts.modalities.includes('slr');
   let sampleStreamController: SampleStreamController | null = null;
@@ -413,6 +468,16 @@ export async function startLocalPreviewFallback(
     try {
       const ctrl = createSampleStreamController({});
       const handle = await ctrl.prepare(opts.sampleVideoUrl);
+      if (signal?.aborted) {
+        await ctrl.dispose();
+        return {
+          sampleStreamController: null,
+          activeClipSourceStream: null,
+          clipRecorder: null,
+          timerId: undefined,
+          aborted: true,
+        };
+      }
       sampleStreamController = ctrl;
       activeClipSourceStream = handle.stream;
       try {
@@ -423,6 +488,18 @@ export async function startLocalPreviewFallback(
     } catch {
       // Keep preview running cleanly even if captureStream is unavailable
     }
+  }
+
+  if (signal?.aborted) {
+    clipRecorder?.cancel();
+    await sampleStreamController?.dispose();
+    return {
+      sampleStreamController: null,
+      activeClipSourceStream: null,
+      clipRecorder: null,
+      timerId: undefined,
+      aborted: true,
+    };
   }
 
   onState({
@@ -443,6 +520,10 @@ export async function startLocalPreviewFallback(
 
   const startedAt = Date.now();
   const timerId = setInterval(() => {
+    if (signal?.aborted) {
+      clearInterval(timerId);
+      return;
+    }
     onState({
       liveInputSeconds: Math.round(((Date.now() - startedAt) / 1000) * 10) / 10,
     });

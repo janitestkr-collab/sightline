@@ -4,6 +4,7 @@ import {
   BYOK_KEY_REGEX,
   DEMO_BUDGET_POLICY,
 } from '@sightline/shared/constants';
+import { evaluateSafetyGuardrail } from '@sightline/shared/safety-guardrail';
 import type {
   EngineSessionSnapshot,
   FeedbackSendResult,
@@ -25,9 +26,12 @@ import {
   buildKaraokeTimeline,
   requestSpeechMp3,
 } from './karaoke-tts';
+import type { SampleStreamController } from './sample-stream';
+import type { SessionFsmController } from './session-fsm';
 import type {
   RealtimeSessionResponse,
   SessionFsmState,
+  SlgRenderDoneEvent,
   StageSurfaceHex,
   TranscriptSegment as EngineTranscriptSegment,
 } from './types';
@@ -41,7 +45,8 @@ export interface RestClientContext {
 export type RealtimeTokenRequestResult =
   | { ok: true; data: RealtimeSessionResponse }
   | { ok: false; kind: 'budget_or_policy'; status: number; message: string; allowByok: boolean }
-  | { ok: false; kind: 'offline_or_unconfigured'; reason: string };
+  | { ok: false; kind: 'offline_or_unconfigured'; reason: string }
+  | { ok: false; kind: 'aborted'; reason: string };
 
 export function deriveClipFilename(blob: Blob, sourceUrl?: string): string {
   const mime = (blob.type || '').toLowerCase();
@@ -119,10 +124,163 @@ export function mapFsmStateToSnapshot(fsmState: SessionFsmState): Partial<Engine
   return patch;
 }
 
+export const IDLE_SESSION_SNAPSHOT_PATCH: Partial<EngineSessionSnapshot> = {
+  phase: 'idle',
+  sessionOrigin: 'idle',
+  queuePosition: null,
+  sadState: 'idle',
+  slgState: 'idle',
+  errorMessage: null,
+  statusMessage: null,
+};
+
+export function buildConnectionErrorPatch(kind: 'dropped' | 'failed'): Partial<EngineSessionSnapshot> {
+  return {
+    phase: 'error',
+    sessionOrigin: 'idle',
+    slgState: 'idle',
+    sadState: 'idle',
+    statusMessage: kind === 'dropped' ? 'WebRTC connection dropped.' : 'WebRTC connection failed.',
+    errorMessage:
+      kind === 'dropped'
+        ? 'WebRTC media connection dropped. Reconnect or continue with IRIS 5 Gaze refinement.'
+        : 'Direct WebRTC connection failed (network or firewall blocked media). Retry live session or use IRIS 5 Gaze refinement.',
+    allowByokRecovery: false,
+  };
+}
+
+export function routeLiveDataChannelMessage(params: {
+  readonly rawJson: string;
+  readonly fsmController: SessionFsmController | null;
+  readonly activeMinted: RealtimeSessionResponse;
+  readonly opts: StartSessionOptions;
+  readonly hasActiveMic: boolean;
+  readonly initialScript?: string;
+  readonly admittedHandled: { value: boolean };
+  readonly sampleStreamController: SampleStreamController | null;
+  readonly startSampleRecorder: () => void;
+  readonly callbacks: { readonly onSlgRenderDone?: (ev: SlgRenderDoneEvent) => void };
+  readonly slgRenderDoneListeners: ReadonlySet<(ev: SlgRenderDoneEvent) => void>;
+}): void {
+  const {
+    rawJson,
+    fsmController,
+    activeMinted,
+    opts,
+    hasActiveMic,
+    initialScript,
+    admittedHandled,
+    sampleStreamController,
+    startSampleRecorder,
+    callbacks,
+    slgRenderDoneListeners,
+  } = params;
+  const event = fsmController?.handleRawMessage(rawJson);
+  if (!event || !fsmController) return;
+
+  const modalities = activeMinted.lockedConfig.modalities;
+  const slrEnabled = modalities.includes('slr');
+  const slgEnabled = modalities.length === 0 || modalities.includes('slg');
+  const asrEnabled = modalities.includes('asr') || opts.modalities.includes('asr');
+  const sadEnabled =
+    activeMinted.betaMode?.sad !== undefined
+      ? Boolean(activeMinted.betaMode.sad)
+      : Boolean(activeMinted.lockedConfig.slr?.sign_activity_detection?.enabled);
+
+  if (event.type === 'session.admitted' && !admittedHandled.value) {
+    admittedHandled.value = true;
+    if (!hasActiveMic && asrEnabled) fsmController.requestAsrMute(true);
+    if (initialScript && slgEnabled) fsmController.requestSlgRender(initialScript);
+    if (slrEnabled) {
+      if (opts.videoSource === 'sample' && sampleStreamController) {
+        fsmController.requestSlrStart();
+        void sampleStreamController.play().catch(() => {});
+        startSampleRecorder();
+      } else if (!sadEnabled) {
+        fsmController.requestSlrStart();
+      }
+    }
+  }
+
+  if (event.type === 'asr.transcript.done' && slgEnabled) {
+    const spokenText = event.text.trim();
+    if (spokenText && !evaluateSafetyGuardrail(spokenText).blocked) {
+      fsmController.requestSlgRender(spokenText);
+    }
+  }
+
+  if (event.type === 'slg.render.done') {
+    const doneEv: SlgRenderDoneEvent = { itemId: event.item_id, status: event.status };
+    try {
+      callbacks.onSlgRenderDone?.(doneEv);
+    } catch {
+      // Isolate callback exceptions from WebRTC data channel dispatch
+    }
+    for (const listener of slgRenderDoneListeners) {
+      try {
+        listener(doneEv);
+      } catch {
+        // Isolate listener exceptions from WebRTC data channel dispatch
+      }
+    }
+  }
+}
+
+export function resolveFsmStatusMessage(nextState: SessionFsmState): string {
+  if (nextState.phase === 'waiting' && nextState.queuePosition !== null) {
+    return `Sign-Speak Waiting Room (#${nextState.queuePosition})`;
+  }
+  if (nextState.phase === 'active' || nextState.phase === 'admitted') {
+    return 'Sign-Speak IRIS 5 Live';
+  }
+  return 'Connecting to Sign-Speak...';
+}
+
+export function resolveHangupStatusMessage(reason: string): string {
+  if (reason === 'idle_timeout') {
+    return 'Sign-Speak session ended after 60s idle timeout.';
+  }
+  if (reason === 'max_duration') {
+    return 'Sign-Speak session reached 120s demo ceiling.';
+  }
+  return 'Sign-Speak session ended.';
+}
+
+export async function hangupRealtimeSession(
+  ctx: RestClientContext,
+  sessionLeaseId: string,
+  byokKey?: string | null,
+  callId?: string | null,
+): Promise<void> {
+  if (!sessionLeaseId) return;
+  try {
+    await ctx.fetchFn(`${ctx.apiBaseUrl}/api/realtime/hangup`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...buildAuthHeaders(byokKey ?? ctx.getActiveByokKey()),
+      },
+      body: JSON.stringify({
+        sessionLeaseId,
+        ...(callId ? { callId } : {}),
+        reportedInputSeconds: 0,
+        reportedSlgSeconds: 0,
+      }),
+      keepalive: true,
+    });
+  } catch {
+    // Best-effort lease hangup on canceled connect
+  }
+}
+
 export async function requestRealtimeSessionToken(
   ctx: RestClientContext,
   opts: StartSessionOptions,
+  signal?: AbortSignal,
 ): Promise<RealtimeTokenRequestResult> {
+  if (signal?.aborted) {
+    return { ok: false, kind: 'aborted', reason: 'Realtime session request aborted.' };
+  }
   try {
     const response = await ctx.fetchFn(`${ctx.apiBaseUrl}/api/realtime/session`, {
       method: 'POST',
@@ -141,6 +299,7 @@ export async function requestRealtimeSessionToken(
         sadEnabled: opts.modalities.includes('slr'),
         asrHint: opts.asrHint.slice(0, DEMO_BUDGET_POLICY.GLOSSARY_MAX_CHARS),
       }),
+      ...(signal ? { signal } : {}),
     });
 
     const contentType = response.headers.get('content-type') ?? '';
@@ -205,6 +364,13 @@ export async function requestRealtimeSessionToken(
 
     return { ok: true, data: payload as unknown as RealtimeSessionResponse };
   } catch {
+    if (signal?.aborted) {
+      return {
+        ok: false,
+        kind: 'aborted',
+        reason: 'Realtime session request aborted.',
+      };
+    }
     return {
       ok: false,
       kind: 'offline_or_unconfigured',
@@ -467,40 +633,45 @@ export async function executeSendFeedback(
 export async function executeFetchUsageSummary(
   ctx: RestClientContext,
   byokKey?: string | null,
-): Promise<{ summary: UsageSummary; serverKeyConfigured: boolean }> {
+  signal?: AbortSignal,
+): Promise<{ summary: UsageSummary; serverKeyConfigured: boolean; aborted?: boolean }> {
   const mode: 'demo' | 'byok' = byokKey ? 'byok' : 'demo';
-  try {
-    const resp = await ctx.fetchFn(`${ctx.apiBaseUrl}/api/usage-summary`, {
-      headers: buildAuthHeaders(byokKey),
-    });
-    const contentType = resp.headers.get('content-type') ?? '';
-    if (resp.ok && contentType.includes('application/json')) {
-      const data = (await resp.json()) as {
-        demoWindow?: UsageSummary['demoWindow'];
-        accountRolling30d?: UsageSummary['accountRolling30d'];
-        signSpeakKeyConfigured?: boolean;
-      };
-      if (data.demoWindow && data.accountRolling30d) {
-        const configured = data.signSpeakKeyConfigured ?? false;
-        return {
-          serverKeyConfigured: configured,
-          summary: {
-            mode,
-            available: true,
-            signSpeakKeyConfigured: configured,
-            liveSessionSeconds: 0,
-            demoWindow: data.demoWindow,
-            accountRolling30d: data.accountRolling30d,
-          },
+  if (!signal?.aborted) {
+    try {
+      const resp = await ctx.fetchFn(`${ctx.apiBaseUrl}/api/usage-summary`, {
+        headers: buildAuthHeaders(byokKey),
+        ...(signal ? { signal } : {}),
+      });
+      const contentType = resp.headers.get('content-type') ?? '';
+      if (resp.ok && contentType.includes('application/json')) {
+        const data = (await resp.json()) as {
+          demoWindow?: UsageSummary['demoWindow'];
+          accountRolling30d?: UsageSummary['accountRolling30d'];
+          signSpeakKeyConfigured?: boolean;
         };
+        if (data.demoWindow && data.accountRolling30d) {
+          const configured = data.signSpeakKeyConfigured ?? false;
+          return {
+            serverKeyConfigured: configured,
+            summary: {
+              mode,
+              available: true,
+              signSpeakKeyConfigured: configured,
+              liveSessionSeconds: 0,
+              demoWindow: data.demoWindow,
+              accountRolling30d: data.accountRolling30d,
+            },
+          };
+        }
       }
+    } catch {
+      // Worker offline or aborted — return honest unavailable telemetry matching policy caps
     }
-  } catch {
-    // Worker offline — return honest unavailable telemetry matching policy caps
   }
 
   return {
     serverKeyConfigured: false,
+    ...(signal?.aborted ? { aborted: true } : {}),
     summary: {
       mode,
       available: false,

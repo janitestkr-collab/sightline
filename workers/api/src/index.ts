@@ -62,7 +62,7 @@ const STATIC_SECURITY_HEADERS: Record<string, string> = {
 };
 
 const HTML_PRELOAD_LINK_HEADER =
-  "</exhibits/noaa-lightning.webp>; rel=preload; as=image; fetchpriority=high, </samples/noaa-poster.webp>; rel=preload; as=image";
+  "</exhibits/noaa-lightning.webp>; rel=preload; as=image; fetchpriority=high, </fonts/inter-400.woff2>; rel=preload; as=font; type=font/woff2; crossorigin, </fonts/inter-600.woff2>; rel=preload; as=font; type=font/woff2; crossorigin";
 
 function withStaticSecurityHeaders(response: Response): Response {
   const headers = new Headers(response.headers);
@@ -75,8 +75,6 @@ function withStaticSecurityHeaders(response: Response): Response {
   if (response.status >= 200 && response.status < 300 && contentType.includes("text/html")) {
     if (!headers.has("Link")) {
       headers.set("Link", HTML_PRELOAD_LINK_HEADER);
-    } else {
-      headers.append("Link", HTML_PRELOAD_LINK_HEADER);
     }
   }
   return new Response(response.body, {

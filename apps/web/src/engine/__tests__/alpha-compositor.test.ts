@@ -481,4 +481,99 @@ describe("AlphaCompositor lifecycle & fallback ladder", () => {
     expect(uniforms["u_stageBg"]?.[2]).toBeCloseTo(24 / 255, 6);
     compositor.dispose();
   });
+
+  it("updates u_alphaLow, u_alphaHigh, and u_despillStrength live via setShaderParams without clobbering undefined fields", () => {
+    const uniforms: Record<string, number[]> = {};
+    const fakeGl = {
+      VERTEX_SHADER: 35633,
+      FRAGMENT_SHADER: 35632,
+      COMPILE_STATUS: 35713,
+      LINK_STATUS: 35714,
+      ARRAY_BUFFER: 34962,
+      STATIC_DRAW: 35044,
+      FLOAT: 5126,
+      TEXTURE_2D: 3553,
+      TEXTURE0: 33984,
+      TEXTURE_WRAP_S: 10242,
+      TEXTURE_WRAP_T: 10243,
+      TEXTURE_MIN_FILTER: 10241,
+      TEXTURE_MAG_FILTER: 10240,
+      CLAMP_TO_EDGE: 33071,
+      LINEAR: 9729,
+      UNPACK_FLIP_Y_WEBGL: 37440,
+      COLOR_BUFFER_BIT: 16384,
+      RGBA: 6408,
+      UNSIGNED_BYTE: 5121,
+      TRIANGLE_STRIP: 5,
+      createShader: vi.fn(() => ({})),
+      shaderSource: vi.fn(),
+      compileShader: vi.fn(),
+      getShaderParameter: vi.fn(() => true),
+      deleteShader: vi.fn(),
+      createProgram: vi.fn(() => ({})),
+      attachShader: vi.fn(),
+      linkProgram: vi.fn(),
+      getProgramParameter: vi.fn(() => true),
+      deleteProgram: vi.fn(),
+      createVertexArray: vi.fn(() => ({})),
+      bindVertexArray: vi.fn(),
+      deleteVertexArray: vi.fn(),
+      createBuffer: vi.fn(() => ({})),
+      bindBuffer: vi.fn(),
+      bufferData: vi.fn(),
+      deleteBuffer: vi.fn(),
+      enableVertexAttribArray: vi.fn(),
+      vertexAttribPointer: vi.fn(),
+      createTexture: vi.fn(() => ({})),
+      bindTexture: vi.fn(),
+      texParameteri: vi.fn(),
+      pixelStorei: vi.fn(),
+      deleteTexture: vi.fn(),
+      getUniformLocation: vi.fn((_prog: unknown, name: string) => name),
+      viewport: vi.fn(),
+      clearColor: vi.fn(),
+      clear: vi.fn(),
+      useProgram: vi.fn(),
+      activeTexture: vi.fn(),
+      texImage2D: vi.fn(),
+      uniform1i: vi.fn(),
+      uniform1f: vi.fn((loc: string, val: number) => {
+        uniforms[loc] = [val];
+      }),
+      uniform2f: vi.fn(),
+      uniform3f: vi.fn((loc: string, a: number, b: number, c: number) => {
+        uniforms[loc] = [a, b, c];
+      }),
+      drawArrays: vi.fn(),
+    } as unknown as WebGL2RenderingContext;
+
+    const canvas = makeMockCanvas((kind) => (kind === "webgl2" ? fakeGl : null));
+    const compositor = new AlphaCompositor(canvas, { stageBg: "#11151e" });
+    const video: VideoFrameSourceLike = { videoWidth: 640, videoHeight: 960, readyState: 2 };
+
+    // Live update pushes uniforms immediately even before next renderFrame
+    compositor.setShaderParams({ alphaLow: 0.16, alphaHigh: 0.86, despillStrength: 0.55 });
+    expect(compositor.getShaderParams()).toMatchObject({
+      alphaLow: 0.16,
+      alphaHigh: 0.86,
+      despillStrength: 0.55,
+      stageBg: "#11151e",
+    });
+    expect(uniforms["u_alphaLow"]).toEqual([0.16]);
+    expect(uniforms["u_alphaHigh"]).toEqual([0.86]);
+    expect(uniforms["u_despillStrength"]).toEqual([0.55]);
+
+    // Partial update with undefined fields preserves existing finite values and clamps out-of-range inputs
+    compositor.setShaderParams({ alphaLow: undefined, alphaHigh: 1.4, despillStrength: -0.2 });
+    expect(compositor.getShaderParams()).toMatchObject({
+      alphaLow: 0.16,
+      alphaHigh: 1,
+      despillStrength: 0,
+    });
+    expect(compositor.renderFrame(video, 200)).toBe(true);
+    expect(uniforms["u_alphaLow"]).toEqual([0.16]);
+    expect(uniforms["u_alphaHigh"]).toEqual([1]);
+    expect(uniforms["u_despillStrength"]).toEqual([0]);
+    compositor.dispose();
+  });
 });

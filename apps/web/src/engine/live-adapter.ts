@@ -1,5 +1,4 @@
 import { BYOK_KEY_REGEX } from '@sightline/shared/constants';
-import { evaluateSafetyGuardrail } from '@sightline/shared/safety-guardrail';
 import type {
   AttachAvatarOptions,
   CompositorTier as UiCompositorTier,
@@ -9,6 +8,7 @@ import type {
 } from '../state/types';
 import {
   AlphaCompositor,
+  DEFAULT_ALPHA_SHADER_PARAMS,
   DEFAULT_MATTE_STAGE_BG_HEX,
   type CompositorCanvasLike,
 } from './alpha-compositor';
@@ -18,8 +18,10 @@ import {
   type LocalClipRecorderHandle,
 } from './gaze-refiner';
 import {
+  IDLE_SESSION_SNAPSHOT_PATCH,
   KaraokePlaybackController,
   type RestClientContext,
+  buildConnectionErrorPatch,
   deriveClipFilename,
   executeCancelGazeJob,
   executeExportVoiceoverMp3,
@@ -27,10 +29,14 @@ import {
   executeRefineWithGaze,
   executeSendFeedback,
   executeTranslateText,
+  hangupRealtimeSession,
   mapFsmStateToSnapshot,
   normalizeStageBg,
   requestRealtimeSessionToken,
   resolveDefaultApiBaseUrl,
+  resolveFsmStatusMessage,
+  resolveHangupStatusMessage,
+  routeLiveDataChannelMessage,
 } from './live-adapter-rest';
 import {
   computeBottomAnchoredPortraitAlpha,
@@ -120,7 +126,12 @@ export function createSightlineLiveAdapter(
   let remoteAvatarStream: MediaStream | null = null;
   let currentStageBg: StageSurfaceHex = DEFAULT_MATTE_STAGE_BG_HEX;
   let currentHighContrastBacking = false;
+  let currentAlphaLow = DEFAULT_ALPHA_SHADER_PARAMS.alphaLow;
+  let currentAlphaHigh = DEFAULT_ALPHA_SHADER_PARAMS.alphaHigh;
+  let currentDespillStrength = DEFAULT_ALPHA_SHADER_PARAMS.despillStrength;
   let currentSessionOrigin: 'idle' | 'live_api' | 'local_preview' = 'idle';
+  let sessionGeneration = 0;
+  let sessionAbortController: AbortController | null = null;
   let currentCallbacks: {
     onState: (patch: Partial<EngineSessionSnapshot>) => void;
     onAvatarStream?: (stream: MediaStream) => void;
@@ -136,6 +147,18 @@ export function createSightlineLiveAdapter(
     fetchFn,
     getActiveByokKey: () => activeByokKey,
   };
+
+  const abortActiveSessionConnect = (): number => {
+    sessionGeneration += 1;
+    if (sessionAbortController) {
+      sessionAbortController.abort();
+      sessionAbortController = null;
+    }
+    return sessionGeneration;
+  };
+
+  const isStaleSession = (gen: number, signal: AbortSignal): boolean =>
+    gen !== sessionGeneration || signal.aborted;
 
   const stopLocalPreviewTimer = (): void => {
     if (localPreviewTimerId !== null) {
@@ -153,7 +176,12 @@ export function createSightlineLiveAdapter(
 
   const syncCompositorPipeline = (): void => {
     if (!compositor || !compositorCanvasEl) return;
-    compositor.setStageBg(currentStageBg);
+    compositor.setShaderParams({
+      stageBg: currentStageBg,
+      alphaLow: currentAlphaLow,
+      alphaHigh: currentAlphaHigh,
+      despillStrength: currentDespillStrength,
+    });
     compositor.setHighContrastBacking(currentHighContrastBacking);
 
     if (currentSessionOrigin === 'live_api' && remoteAvatarStream && avatarVideoEl) {
@@ -166,25 +194,24 @@ export function createSightlineLiveAdapter(
         syntheticPreview.stop();
         compositor.start(avatarVideoEl);
       } else {
-        syntheticPreview.start((source, nowMs) => {
-          compositor?.renderFrame(source, nowMs);
-        });
-        const onFirstRemoteFrame = () => {
-          if (currentSessionOrigin === 'live_api' && avatarVideoEl && compositor) {
-            syntheticPreview.stop();
-            compositor.start(avatarVideoEl);
-          }
-        };
-        avatarVideoEl.addEventListener('loadeddata', onFirstRemoteFrame, { once: true });
+        syntheticPreview.start((source, nowMs) => compositor?.renderFrame(source, nowMs));
+        avatarVideoEl.addEventListener(
+          'loadeddata',
+          () => {
+            if (currentSessionOrigin === 'live_api' && avatarVideoEl && compositor) {
+              syntheticPreview.stop();
+              compositor.start(avatarVideoEl);
+            }
+          },
+          { once: true },
+        );
       }
       return;
     }
 
     if (currentSessionOrigin === 'local_preview') {
       compositor.stop();
-      syntheticPreview.start((source, nowMs) => {
-        compositor?.renderFrame(source, nowMs);
-      });
+      syntheticPreview.start((source, nowMs) => compositor?.renderFrame(source, nowMs));
       return;
     }
 
@@ -192,34 +219,45 @@ export function createSightlineLiveAdapter(
     compositor.stop();
   };
 
+  const disposeCompositor = (): void => {
+    syntheticPreview.stop();
+    compositor?.dispose();
+    compositor = null;
+  };
+
   const ensureCompositorOnCanvas = (canvasEl: HTMLCanvasElement | null): void => {
     if (!canvasEl) {
-      syntheticPreview.stop();
-      if (compositor) {
-        compositor.dispose();
-        compositor = null;
-      }
+      disposeCompositor();
       compositorCanvasEl = null;
       return;
     }
-
     if (compositorCanvasEl !== canvasEl) {
-      syntheticPreview.stop();
-      if (compositor) {
-        compositor.dispose();
-        compositor = null;
-      }
+      disposeCompositor();
       compositorCanvasEl = canvasEl;
       compositor = new AlphaCompositor(canvasEl as unknown as CompositorCanvasLike, {
         stageBg: currentStageBg,
+        alphaLow: currentAlphaLow,
+        alphaHigh: currentAlphaHigh,
+        despillStrength: currentDespillStrength,
         highContrastBacking: currentHighContrastBacking,
         onTierChange: (tier) => {
           currentCallbacks?.onState({ compositorTier: tier as UiCompositorTier });
         },
       });
     }
-
     syncCompositorPipeline();
+  };
+
+  const prepareSampleSource = async (sampleUrl: string, onEndedGuard?: () => boolean) => {
+    const ctrl = createSampleStreamController({
+      onEnded: () => {
+        if ((!onEndedGuard || onEndedGuard()) && currentSessionOrigin === 'live_api' && fsmController) {
+          fsmController.requestSlrStop();
+        }
+      },
+    });
+    const handle = await ctrl.prepare(sampleUrl);
+    return { ctrl, handle };
   };
 
   const startRecorderSafe = (stream: MediaStream | null): void => {
@@ -247,7 +285,10 @@ export function createSightlineLiveAdapter(
     return undefined;
   };
 
-  const cleanupSessionResources = async (): Promise<void> => {
+  const cleanupSessionResources = async (bumpGeneration = true): Promise<void> => {
+    if (bumpGeneration) {
+      abortActiveSessionConnect();
+    }
     clearDisconnectGraceTimer();
     stopLocalPreviewTimer();
     syntheticPreview.stop();
@@ -285,7 +326,14 @@ export function createSightlineLiveAdapter(
 
   return {
     async startRealtimeSession(opts, callbacks) {
-      await cleanupSessionResources();
+      const gen = abortActiveSessionConnect();
+      const abortController = new AbortController();
+      sessionAbortController = abortController;
+      const { signal } = abortController;
+
+      await cleanupSessionResources(false);
+      if (isStaleSession(gen, signal)) return;
+
       activeByokKey = opts.byokKey ?? null;
       currentCallbacks = callbacks;
       currentStageBg = normalizeStageBg(opts.stageBgHex ?? currentStageBg);
@@ -296,7 +344,7 @@ export function createSightlineLiveAdapter(
           (opts.videoSource === 'webcam' &&
             opts.webcamStream?.getAudioTracks().some((t) => t.readyState !== 'ended')),
       );
-      syntheticPreview.configure(opts.sampleVideoUrl, opts.sampleVideoCrop ?? 'center');
+      syntheticPreview.configure(opts.sampleVideoUrl ?? null, opts.sampleVideoCrop ?? 'center');
 
       callbacks.onState({
         phase: 'minting',
@@ -308,17 +356,29 @@ export function createSightlineLiveAdapter(
 
       const hasValidByok = Boolean(opts.byokKey && BYOK_KEY_REGEX.test(opts.byokKey.trim()));
       if (!hasValidByok && serverKeyConfigured === null) {
-        await this.fetchUsageSummary(null);
+        const usageResult = await executeFetchUsageSummary(restCtx, null, signal);
+        if (isStaleSession(gen, signal) || usageResult.aborted) return;
+        serverKeyConfigured = usageResult.serverKeyConfigured;
       }
+      if (isStaleSession(gen, signal)) return;
       const hasUsableKey = hasValidByok || serverKeyConfigured === true;
 
       const sessionResult = hasUsableKey
-        ? await requestRealtimeSessionToken(restCtx, opts)
+        ? await requestRealtimeSessionToken(restCtx, opts, signal)
         : ({
             ok: false,
             kind: 'offline_or_unconfigured',
             reason: 'No Sign-Speak API key configured on Worker or BYOK session.',
           } as const);
+
+      if (isStaleSession(gen, signal)) {
+        if (sessionResult.ok) {
+          await hangupRealtimeSession(restCtx, sessionResult.data.sessionLeaseId, opts.byokKey);
+        }
+        return;
+      }
+
+      if (!sessionResult.ok && sessionResult.kind === 'aborted') return;
 
       if (!sessionResult.ok && sessionResult.kind === 'budget_or_policy') {
         callbacks.onState({
@@ -332,8 +392,6 @@ export function createSightlineLiveAdapter(
       }
 
       if (!sessionResult.ok) {
-        currentSessionOrigin = 'local_preview';
-        sessionHasSlr = opts.modalities.includes('slr');
         const resolvedTier: UiCompositorTier = currentHighContrastBacking
           ? 'solid'
           : (compositor?.getMetrics().tier ?? 'webgl2');
@@ -344,108 +402,99 @@ export function createSightlineLiveAdapter(
           resolvedTier,
           createSampleStreamController,
           createClipRecorder,
-          onState: callbacks.onState,
+          onState: (patch) => {
+            if (!isStaleSession(gen, signal)) callbacks.onState(patch);
+          },
+          signal,
         });
+        if (isStaleSession(gen, signal) || localResources.aborted) {
+          if (localResources.timerId !== undefined) clearInterval(localResources.timerId);
+          localResources.clipRecorder?.cancel();
+          await localResources.sampleStreamController?.dispose();
+          return;
+        }
+        currentSessionOrigin = 'local_preview';
+        sessionHasSlr = opts.modalities.includes('slr');
         sampleStreamController = localResources.sampleStreamController;
         activeClipSourceStream = localResources.activeClipSourceStream;
         clipRecorder = localResources.clipRecorder;
-        localPreviewTimerId = localResources.timerId;
+        localPreviewTimerId = localResources.timerId ?? null;
         syncCompositorPipeline();
         return;
       }
 
       let activeMinted = sessionResult.data;
-      currentSessionOrigin = 'live_api';
       sessionHasSlr = activeMinted.lockedConfig.modalities.includes('slr');
       const initialScript = (
         opts as StartSessionOptions & { readonly initialScript?: string }
       ).initialScript?.trim();
-      let admittedHandled = false;
+      const admittedHandled = { value: false };
 
+      let videoTrack: MediaStreamTrack | null = null;
+      let micTrack: MediaStreamTrack | null = opts.audioTrack ?? null;
+
+      if (sessionHasSlr) {
+        if (opts.videoSource === 'sample' && opts.sampleVideoUrl) {
+          const { ctrl, handle } = await prepareSampleSource(
+            opts.sampleVideoUrl,
+            () => !isStaleSession(gen, signal),
+          );
+          if (isStaleSession(gen, signal)) {
+            await ctrl.dispose();
+            await hangupRealtimeSession(restCtx, activeMinted.sessionLeaseId, opts.byokKey);
+            return;
+          }
+          sampleStreamController = ctrl;
+          activeClipSourceStream = handle.stream;
+          videoTrack = handle.videoTrack;
+          if (!micTrack) micTrack = handle.audioTrack;
+        } else if (opts.webcamStream) {
+          videoTrack = opts.webcamStream.getVideoTracks()[0] ?? null;
+          if (!micTrack) micTrack = opts.webcamStream.getAudioTracks()[0] ?? null;
+          activeClipSourceStream = opts.webcamStream;
+          startRecorderSafe(opts.webcamStream);
+        }
+      }
+
+      if (isStaleSession(gen, signal)) {
+        await hangupRealtimeSession(restCtx, activeMinted.sessionLeaseId, opts.byokKey);
+        return;
+      }
+
+      currentSessionOrigin = 'live_api';
       const client = createWhipClient({
         apiBaseUrl,
         fetchFn,
         byokKeyProvider: () => activeByokKey,
         onMessage: (rawJson) => {
-          const event = fsmController?.handleRawMessage(rawJson);
-          if (!event || !fsmController) return;
-
-          const modalities = activeMinted.lockedConfig.modalities;
-          const slrEnabled = modalities.includes('slr');
-          const slgEnabled = modalities.length === 0 || modalities.includes('slg');
-          const asrEnabled = modalities.includes('asr') || opts.modalities.includes('asr');
-          const sadEnabled =
-            activeMinted.betaMode?.sad !== undefined
-              ? Boolean(activeMinted.betaMode.sad)
-              : Boolean(activeMinted.lockedConfig.slr?.sign_activity_detection?.enabled);
-
-          if (event.type === 'session.admitted' && !admittedHandled) {
-            admittedHandled = true;
-
-            if (!hasActiveMic && asrEnabled) {
-              fsmController.requestAsrMute(true);
-            }
-            if (initialScript && slgEnabled) {
-              fsmController.requestSlgRender(initialScript);
-            }
-            if (slrEnabled) {
-              if (opts.videoSource === 'sample' && sampleStreamController) {
-                fsmController.requestSlrStart();
-                void sampleStreamController.play().catch(() => {});
-                startRecorderSafe(activeClipSourceStream);
-              } else if (!sadEnabled) {
-                fsmController.requestSlrStart();
-              }
-            }
-          }
-
-          if (event.type === 'asr.transcript.done' && slgEnabled) {
-            const spokenText = event.text.trim();
-            if (spokenText && !evaluateSafetyGuardrail(spokenText).blocked) {
-              fsmController.requestSlgRender(spokenText);
-            }
-          }
-
-          if (event.type === 'slg.render.done') {
-            const doneEv: SlgRenderDoneEvent = {
-              itemId: event.item_id,
-              status: event.status,
-            };
-            try {
-              (
-                callbacks as {
-                  onSlgRenderDone?: (ev: SlgRenderDoneEvent) => void;
-                }
-              ).onSlgRenderDone?.(doneEv);
-            } catch {
-              // Isolate callback exceptions from WebRTC data channel dispatch
-            }
-            for (const listener of slgRenderDoneListeners) {
-              try {
-                listener(doneEv);
-              } catch {
-                // Isolate listener exceptions from WebRTC data channel dispatch
-              }
-            }
-          }
+          if (isStaleSession(gen, signal)) return;
+          routeLiveDataChannelMessage({
+            rawJson,
+            fsmController,
+            activeMinted,
+            opts,
+            hasActiveMic,
+            initialScript,
+            admittedHandled,
+            sampleStreamController,
+            startSampleRecorder: () => startRecorderSafe(activeClipSourceStream),
+            callbacks: callbacks as { onSlgRenderDone?: (ev: SlgRenderDoneEvent) => void },
+            slgRenderDoneListeners,
+          });
         },
         onTrack: (track, streams) => {
-          if (track.kind === 'video') {
-            const incomingStream = streams[0] ?? new MediaStream([track]);
-            remoteAvatarStream = incomingStream;
-            callbacks.onAvatarStream?.(incomingStream);
-            syncCompositorPipeline();
-          }
+          if (isStaleSession(gen, signal) || track.kind !== 'video') return;
+          const incomingStream = streams[0] ?? new MediaStream([track]);
+          remoteAvatarStream = incomingStream;
+          callbacks.onAvatarStream?.(incomingStream);
+          syncCompositorPipeline();
         },
         onConnectionStateChange: (connectionState) => {
-          if (currentSessionOrigin !== 'live_api') return;
+          if (isStaleSession(gen, signal) || currentSessionOrigin !== 'live_api') return;
 
           if (connectionState === 'connected') {
             clearDisconnectGraceTimer();
-            callbacks.onState({
-              statusMessage: 'Sign-Speak IRIS 5 Live',
-              errorMessage: null,
-            });
+            callbacks.onState({ statusMessage: 'Sign-Speak IRIS 5 Live', errorMessage: null });
             return;
           }
 
@@ -456,18 +505,9 @@ export function createSightlineLiveAdapter(
             if (disconnectGraceTimer === null) {
               disconnectGraceTimer = setTimeout(() => {
                 disconnectGraceTimer = null;
-                if (currentSessionOrigin !== 'live_api') return;
+                if (isStaleSession(gen, signal) || currentSessionOrigin !== 'live_api') return;
                 void cleanupSessionResources();
-                callbacks.onState({
-                  phase: 'error',
-                  sessionOrigin: 'idle',
-                  slgState: 'idle',
-                  sadState: 'idle',
-                  statusMessage: 'WebRTC connection dropped.',
-                  errorMessage:
-                    'WebRTC media connection dropped. Reconnect or continue with IRIS 5 Gaze refinement.',
-                  allowByokRecovery: false,
-                });
+                callbacks.onState(buildConnectionErrorPatch('dropped'));
               }, disconnectGraceMs);
             }
             return;
@@ -476,32 +516,18 @@ export function createSightlineLiveAdapter(
           if (connectionState === 'failed') {
             clearDisconnectGraceTimer();
             void cleanupSessionResources();
-            callbacks.onState({
-              phase: 'error',
-              sessionOrigin: 'idle',
-              slgState: 'idle',
-              sadState: 'idle',
-              statusMessage: 'WebRTC connection failed.',
-              errorMessage:
-                'Direct WebRTC connection failed (network or firewall blocked media). Retry live session or use IRIS 5 Gaze refinement.',
-              allowByokRecovery: false,
-            });
+            callbacks.onState(buildConnectionErrorPatch('failed'));
           }
         },
         onHangup: (reason) => {
           clearDisconnectGraceTimer();
-          if (reason !== 'user') {
+          if (reason !== 'user' && !isStaleSession(gen, signal)) {
             callbacks.onState({
               phase: 'ended',
               sessionOrigin: 'idle',
               slgState: 'idle',
               sadState: 'idle',
-              statusMessage:
-                reason === 'idle_timeout'
-                  ? 'Sign-Speak session ended after 60s idle timeout.'
-                  : reason === 'max_duration'
-                    ? 'Sign-Speak session reached 120s demo ceiling.'
-                    : 'Sign-Speak session ended.',
+              statusMessage: resolveHangupStatusMessage(reason),
             });
           }
         },
@@ -519,48 +545,14 @@ export function createSightlineLiveAdapter(
       fsm.markMinting();
 
       fsmUnsubscribe = fsm.subscribe((nextState) => {
+        if (isStaleSession(gen, signal)) return;
         client.updateUsageTelemetry(nextState.usageInputSeconds, 0);
-        const mapped = mapFsmStateToSnapshot(nextState);
         callbacks.onState({
-          ...mapped,
+          ...mapFsmStateToSnapshot(nextState),
           sessionOrigin: 'live_api',
-          statusMessage:
-            nextState.phase === 'waiting' && nextState.queuePosition !== null
-              ? `Sign-Speak Waiting Room (#${nextState.queuePosition})`
-              : nextState.phase === 'active' || nextState.phase === 'admitted'
-                ? 'Sign-Speak IRIS 5 Live'
-                : 'Connecting to Sign-Speak...',
+          statusMessage: resolveFsmStatusMessage(nextState),
         });
       });
-
-      let videoTrack: MediaStreamTrack | null = null;
-      let micTrack: MediaStreamTrack | null = opts.audioTrack ?? null;
-
-      if (sessionHasSlr) {
-        if (opts.videoSource === 'sample' && opts.sampleVideoUrl) {
-          const ctrl = createSampleStreamController({
-            onEnded: () => {
-              if (currentSessionOrigin === 'live_api' && fsmController) {
-                fsmController.requestSlrStop();
-              }
-            },
-          });
-          const handle = await ctrl.prepare(opts.sampleVideoUrl);
-          sampleStreamController = ctrl;
-          activeClipSourceStream = handle.stream;
-          videoTrack = handle.videoTrack;
-          if (!micTrack) {
-            micTrack = handle.audioTrack;
-          }
-        } else if (opts.webcamStream) {
-          videoTrack = opts.webcamStream.getVideoTracks()[0] ?? null;
-          if (!micTrack) {
-            micTrack = opts.webcamStream.getAudioTracks()[0] ?? null;
-          }
-          activeClipSourceStream = opts.webcamStream;
-          startRecorderSafe(opts.webcamStream);
-        }
-      }
 
       fsm.markConnecting();
       callbacks.onState({
@@ -573,17 +565,32 @@ export function createSightlineLiveAdapter(
       });
 
       try {
-        await client.connect(activeMinted, { micTrack, videoTrack });
+        await client.connect(activeMinted, { micTrack, videoTrack, signal });
       } catch (err) {
+        if (isStaleSession(gen, signal)) {
+          await client.hangup('user').catch(() => {});
+          return;
+        }
         if (err instanceof WhipError && err.needsRemint) {
-          const retrySession = await requestRealtimeSessionToken(restCtx, opts);
+          const retrySession = await requestRealtimeSessionToken(restCtx, opts, signal);
+          if (isStaleSession(gen, signal)) {
+            if (retrySession.ok) {
+              await hangupRealtimeSession(restCtx, retrySession.data.sessionLeaseId, opts.byokKey);
+            }
+            return;
+          }
           if (retrySession.ok) {
             activeMinted = retrySession.data;
-            await client.connect(activeMinted, { micTrack, videoTrack });
+            await client.connect(activeMinted, { micTrack, videoTrack, signal });
+            if (isStaleSession(gen, signal)) {
+              await client.hangup('user').catch(() => {});
+              return;
+            }
             syncCompositorPipeline();
             return;
           }
         }
+        if (isStaleSession(gen, signal)) return;
         await cleanupSessionResources();
         const message =
           err instanceof Error
@@ -598,27 +605,32 @@ export function createSightlineLiveAdapter(
         return;
       }
 
+      if (isStaleSession(gen, signal)) {
+        await client.hangup('user').catch(() => {});
+        return;
+      }
+
       syncCompositorPipeline();
     },
 
     async stopRealtimeSession() {
-      await cleanupSessionResources();
+      const cb = currentCallbacks;
+      const stopGen = abortActiveSessionConnect();
+      await cleanupSessionResources(false);
       karaokeController.stop();
+      if (sessionGeneration === stopGen) {
+        cb?.onState(IDLE_SESSION_SNAPSHOT_PATCH);
+      }
     },
 
     async renderAvatarScript(text: string) {
-      if (currentSessionOrigin === 'live_api' && fsmController) {
-        fsmController.requestSlgRender(text);
-      }
+      if (currentSessionOrigin === 'live_api') fsmController?.requestSlgRender(text);
     },
 
     async cancelAvatarSigning() {
-      if (currentSessionOrigin === 'live_api' && fsmController) {
-        const st = fsmController.getState();
-        if (st.slgState === 'signing' || st.pendingSlgText !== null) {
-          fsmController.requestSlgCancel();
-        }
-      }
+      if (currentSessionOrigin !== 'live_api' || !fsmController) return;
+      const st = fsmController.getState();
+      if (st.slgState === 'signing' || st.pendingSlgText !== null) fsmController.requestSlgCancel();
     },
 
     subscribeSlgRenderDone(listener: (ev: SlgRenderDoneEvent) => void): () => void {
@@ -629,26 +641,18 @@ export function createSightlineLiveAdapter(
     },
 
     async startManualSigning() {
-      if (currentSessionOrigin === 'live_api' && fsmController) {
-        fsmController.requestSlrStart();
-      } else if (currentSessionOrigin === 'local_preview') {
-        currentCallbacks?.onState({ sadState: 'signing' });
-      }
+      if (currentSessionOrigin === 'live_api') fsmController?.requestSlrStart();
+      else if (currentSessionOrigin === 'local_preview') currentCallbacks?.onState({ sadState: 'signing' });
     },
 
     async stopManualSigning() {
-      if (currentSessionOrigin === 'live_api' && fsmController) {
-        fsmController.requestSlrStop();
-      } else if (currentSessionOrigin === 'local_preview') {
-        currentCallbacks?.onState({ sadState: 'idle' });
-      }
+      if (currentSessionOrigin === 'live_api') fsmController?.requestSlrStop();
+      else if (currentSessionOrigin === 'local_preview') currentCallbacks?.onState({ sadState: 'idle' });
     },
 
     async replaceVideoTrack(track: MediaStreamTrack | null) {
       await stopAndHarvestRecorder();
-      if (currentSessionOrigin !== 'live_api' || !whipClient) {
-        return;
-      }
+      if (currentSessionOrigin !== 'live_api' || !whipClient) return;
 
       if (track) {
         sampleStreamController?.pause();
@@ -670,14 +674,7 @@ export function createSightlineLiveAdapter(
           await sampleStreamController.dispose();
           sampleStreamController = null;
         }
-        const ctrl = createSampleStreamController({
-          onEnded: () => {
-            if (currentSessionOrigin === 'live_api' && fsmController) {
-              fsmController.requestSlrStop();
-            }
-          },
-        });
-        const handle = await ctrl.prepare(currentSampleVideoUrl);
+        const { ctrl, handle } = await prepareSampleSource(currentSampleVideoUrl);
         sampleStreamController = ctrl;
         activeClipSourceStream = handle.stream;
         await whipClient.replaceOutgoingVideoTrack(handle.videoTrack);
@@ -702,9 +699,7 @@ export function createSightlineLiveAdapter(
     },
 
     setAsrMuted(muted: boolean) {
-      if (currentSessionOrigin === 'live_api' && fsmController) {
-        fsmController.requestAsrMute(muted);
-      }
+      if (currentSessionOrigin === 'live_api') fsmController?.requestAsrMute(muted);
     },
 
     updateAsrHint(_hint: string) {
@@ -719,15 +714,20 @@ export function createSightlineLiveAdapter(
     ) {
       avatarVideoEl = videoEl;
       currentStageBg = normalizeStageBg(stageBgHex);
-      if (attachOptions?.highContrastBacking !== undefined) {
-        currentHighContrastBacking = attachOptions.highContrastBacking;
-      }
-      if (attachOptions?.sampleVideoUrl !== undefined) {
-        syntheticPreview.configure(
-          attachOptions.sampleVideoUrl,
-          attachOptions.sampleVideoCrop ?? 'center',
-        );
-      }
+      if (attachOptions?.highContrastBacking !== undefined) currentHighContrastBacking = attachOptions.highContrastBacking;
+      if (attachOptions?.alphaLow !== undefined) currentAlphaLow = attachOptions.alphaLow;
+      if (attachOptions?.alphaHigh !== undefined) currentAlphaHigh = attachOptions.alphaHigh;
+      if (attachOptions?.despillStrength !== undefined) currentDespillStrength = attachOptions.despillStrength;
+      syntheticPreview.setMatteTuning({
+        alphaLow: currentAlphaLow,
+        alphaHigh: currentAlphaHigh,
+        despillStrength: currentDespillStrength,
+      });
+      currentSampleVideoUrl = attachOptions?.sampleVideoUrl ?? null;
+      syntheticPreview.configure(
+        attachOptions?.sampleVideoUrl ?? null,
+        attachOptions?.sampleVideoCrop ?? 'center',
+      );
       ensureCompositorOnCanvas(canvasEl);
     },
 
@@ -737,39 +737,22 @@ export function createSightlineLiveAdapter(
           const harvested = await stopAndHarvestRecorder();
           if (
             currentSessionOrigin === 'live_api' &&
-            activeClipSourceStream &&
-            activeClipSourceStream.getVideoTracks().some((t) => t.readyState !== 'ended')
+            activeClipSourceStream?.getVideoTracks().some((t) => t.readyState !== 'ended')
           ) {
             startRecorderSafe(activeClipSourceStream);
           }
           return harvested ?? lastRecordedClipBlob ?? undefined;
         },
-        setActiveRefiner: (refiner) => {
-          activeGazeRefiner = refiner;
-        },
+        setActiveRefiner: (refiner) => { activeGazeRefiner = refiner; },
         getActiveRefiner: () => activeGazeRefiner,
       });
     },
 
-    cancelGazeJob(jobId, byokKey) {
-      return executeCancelGazeJob(restCtx, activeGazeRefiner, jobId, byokKey);
-    },
-
-    speakKaraoke(params) {
-      return karaokeController.speak(restCtx, params);
-    },
-
-    stopKaraoke() {
-      karaokeController.stop();
-    },
-
-    translateText(params) {
-      return executeTranslateText(restCtx, params);
-    },
-
-    sendFeedback(params) {
-      return executeSendFeedback(restCtx, params);
-    },
+    cancelGazeJob: (jobId, byokKey) => executeCancelGazeJob(restCtx, activeGazeRefiner, jobId, byokKey),
+    speakKaraoke: (params) => karaokeController.speak(restCtx, params),
+    stopKaraoke: () => karaokeController.stop(),
+    translateText: (params) => executeTranslateText(restCtx, params),
+    sendFeedback: (params) => executeSendFeedback(restCtx, params),
 
     async fetchUsageSummary(byokKey) {
       const result = await executeFetchUsageSummary(restCtx, byokKey);
@@ -777,8 +760,6 @@ export function createSightlineLiveAdapter(
       return result.summary;
     },
 
-    exportVoiceoverMp3(params) {
-      return executeExportVoiceoverMp3(restCtx, params);
-    },
+    exportVoiceoverMp3: (params) => executeExportVoiceoverMp3(restCtx, params),
   };
 }
