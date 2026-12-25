@@ -107,7 +107,7 @@ All checks run locally with zero paid API calls and zero Playwright/Puppeteer de
 npm run typecheck      # Strict tsc across @sightline/shared, @sightline/api, @sightline/web
 npm run test           # Workspace Vitest suites (shared contracts, workerd DO/API, web/engine)
 npm run build          # Production Vite bundle with dynamic engine split & lazy PDF.js worker
-npm run test:craft     # Dukong Craft & Hygiene CI gate across apps/web/src, packages/shared/src, workers/api/src
+npm run test:craft     # Architectural Matte Craft & Hygiene CI gate across apps/web/src, packages/shared/src, workers/api/src
 npm run test:e2e:cdp   # Node 22+ headless Edge/Chrome CDP regression suite (1440x900, 390x844, 360x800)
 ```
 

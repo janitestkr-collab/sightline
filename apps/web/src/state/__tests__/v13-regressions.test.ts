@@ -39,7 +39,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-describe('Sightline v1.3 UI, Performance, Scale & Dukong Mastercraft Regressions', () => {
+describe('Sightline v1.3 UI, Performance, Scale & Matte Mastercraft Regressions', () => {
   it('Mandate #2: non-English offline HTML exports render strictly 4 items per language without duplicate Active Spatial Caption', async () => {
     const noaa = BUILTIN_EXHIBITS[0]!;
     const html = await buildStandaloneHtmlBundleAsync({
@@ -190,7 +190,7 @@ describe('Sightline v1.3 UI, Performance, Scale & Dukong Mastercraft Regressions
     expect(cmdHtml).toContain('Mobile QR Join &amp; Placard');
   });
 
-  it('Mandate #1/#6 & Dukong Craft: renders 3-layer SVG icons, separated <h1> accessible space, sibling Provenance link, and centralized clearTransientTimers()', () => {
+  it('Mandate #1/#6 & Matte Craft: renders 3-layer SVG icons, separated <h1> accessible space, sibling Provenance link, and centralized clearTransientTimers()', () => {
     const iconHtml = renderToStaticMarkup(
       createElement(
         'div',

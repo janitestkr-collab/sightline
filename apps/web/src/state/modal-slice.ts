@@ -14,7 +14,7 @@ export interface TransientTimerRegistry {
 }
 
 /**
- * Single centralized cleanup hub (Dukong v1.2 rule): cancels every scalar timeout,
+ * Single centralized cleanup hub: cancels every scalar timeout,
  * rAF handle, and sweeps transient data-* leaving/flash flags with 0 leaks across
  * rapid exhibit switches, modal closes, and pagehide events.
  */
@@ -93,7 +93,7 @@ const FOCUSABLE_SELECTOR = [
 
 /**
  * Circular keyboard focus trap with safe fallback focus restoration if the original
- * invoker element unmounted while the modal/sheet was open (Dukong 4-mode a11y).
+ * invoker element unmounted while the modal/sheet was open (4-mode a11y).
  */
 export function trapSheetFocus(
   container: HTMLElement | null,
@@ -155,7 +155,7 @@ export function trapSheetFocus(
 }
 
 /**
- * Single-open modal exclusivity slice (Mandate #2 / Dukong Single Modal Invariant):
+ * Single-open modal exclusivity slice (Mandate #2 / Single Modal Invariant):
  * guarantees at most ONE dialog/drawer is mounted and visible at any moment.
  */
 export function useModalSlice() {

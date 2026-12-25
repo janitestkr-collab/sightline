@@ -12,7 +12,7 @@ const ART_STROKE = {
 };
 
 /**
- * Compact 3-Layer Decomposed SVG Icon wrapper (Dukong v1.2):
+ * Compact 3-Layer Decomposed SVG Icon wrapper:
  * `.l-bg` (fillOpacity=0.16) + `.l-art` (strokeWidth=1.75) + `.l-stroke` (pathLength=1).
  */
 function LayerIcon({

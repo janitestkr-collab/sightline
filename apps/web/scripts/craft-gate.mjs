@@ -2,7 +2,7 @@
 /**
  * Sightline v1.3 Craft & Hygiene CI Gate
  *
- * Enforces zero-tolerance Dukong Gold materiality, motion, accessibility,
+ * Enforces zero-tolerance Architectural Matte materiality, motion, accessibility,
  * palette, and repository hygiene invariants across:
  *   - apps/web/src
  *   - packages/shared/src
@@ -521,7 +521,7 @@ function main() {
       [
         'Usage: node apps/web/scripts/craft-gate.mjs [--json]',
         '',
-        'Enforces Sightline v1.3 Dukong Gold Craft & Hygiene CI gates (= 0 violations)',
+        'Enforces Sightline v1.3 Architectural Matte Craft & Hygiene CI gates (= 0 violations)',
         'across apps/web/src, packages/shared/src, workers/api/src, and README.md.',
       ].join('\n'),
     );

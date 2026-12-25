@@ -3914,7 +3914,7 @@ dialog.autopin-review-dialog {
   color: var(--danger-ink);
 }
 
-/* Inline 2-Step Confirmation Card (Dukong safe destructive ops) */
+/* Inline 2-Step Confirmation Card (safe destructive ops) */
 .confirm-inline-card {
   padding: var(--space-sm);
   border-radius: var(--radius-md);
@@ -4244,7 +4244,7 @@ dialog.command-palette-dialog {
   gap: var(--space-sm);
 }
 
-/* Study Mastery Celebration Card (Dukong done-halo-in + trophy-pop-in) */
+/* Study Mastery Celebration Card (done-halo-in + trophy-pop-in) */
 .study-celebration-card {
   display: flex;
   align-items: center;
@@ -4289,7 +4289,7 @@ dialog.command-palette-dialog {
 }
 
 /* =========================================================
-   10. DUKONG M3 EXPRESSIVE MOTION (14+ Keyframes, 3-Layer SVG Stagger,
+   10. M3 EXPRESSIVE MOTION (14+ Keyframes, 3-Layer SVG Stagger,
        Live Calm Cap <=2 Paused When Modal Open, 3-Tier Reduced Motion)
    ========================================================= */
 @keyframes view-stage-enter {

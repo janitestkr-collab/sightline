@@ -44,7 +44,7 @@ export function App() {
 
   const modalOpen = store.activeModal !== 'none';
 
-  // Dukong 4-mode a11y: mark background chrome inert while any modal/drawer is open
+  // 4-mode accessibility: mark background chrome inert while any modal/drawer is open
   useEffect(() => {
     const el = chromeRef.current as (HTMLDivElement & { inert?: boolean }) | null;
     if (!el) return;
