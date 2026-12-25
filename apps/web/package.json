@@ -8,6 +8,8 @@
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "test:craft": "node ./scripts/craft-gate.mjs",
+    "test:e2e:cdp": "node ./scripts/cdp-e2e.mjs",
     "preview": "vite preview --port 4173"
   },
   "dependencies": {
