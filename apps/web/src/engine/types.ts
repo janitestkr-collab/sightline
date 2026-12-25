@@ -30,7 +30,7 @@ export type AsrModelId = "asr.1";
 
 export type TtsVoiceId = "default-female" | "default-male";
 
-export type StageSurfaceHex = "#272729" | "#000000";
+export type StageSurfaceHex = `#${string}`;
 
 export type SupportedLanguageCode = "en" | "es" | "ko" | "fr" | "zh";
 
@@ -512,6 +512,7 @@ export interface SightlineTetherGeometry {
 
 export interface SafeQuadrantInput {
   readonly pin: NormalizedPoint;
+  readonly pinRadius?: number;
   readonly stageWidthPx: number;
   readonly stageHeightPx: number;
   readonly avatarScale?: number;
@@ -637,6 +638,8 @@ export interface BundleExportPayload {
   readonly exhibitTitle: string;
   readonly exhibitSlug: string;
   readonly exhibitAlt: string;
+  readonly aspectWidth?: number;
+  readonly aspectHeight?: number;
   readonly languageCode?: string;
   readonly exportedAtIso?: string;
   readonly attribution?: string;

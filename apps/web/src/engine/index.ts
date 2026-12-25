@@ -13,4 +13,5 @@ export * from "./deck-store";
 export * from "./attention-metrics";
 export * from "./bundle-exporter";
 export * from "./live-adapter";
+export * from "./study-engine";
 export * from "./v2-bundle";

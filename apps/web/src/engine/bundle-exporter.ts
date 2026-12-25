@@ -272,26 +272,41 @@ export function generateStandaloneHtmlBundle(payload: BundleExportPayload): stri
     )
     .join("\n");
 
+  const stageW =
+    typeof payload.aspectWidth === "number" &&
+    Number.isFinite(payload.aspectWidth) &&
+    payload.aspectWidth > 0
+      ? Math.round(Math.min(4096, Math.max(100, payload.aspectWidth)))
+      : 1600;
+  const stageH =
+    typeof payload.aspectHeight === "number" &&
+    Number.isFinite(payload.aspectHeight) &&
+    payload.aspectHeight > 0
+      ? Math.round(Math.min(4096, Math.max(100, payload.aspectHeight)))
+      : 900;
+  const minStageDim = Math.min(stageW, stageH);
+  const spotlightStrokeW = Math.max(2, Math.round((minStageDim / 900) * 3));
+
   // Interactive spotlight SVG overlay + clickable 44x44 pin hotspots
   const spotlightGroups = payload.pins
     .map((pin, idx) => {
       const n = idx + 1;
-      const cx = Math.round(Math.min(0.95, Math.max(0.05, pin.x)) * 1600);
-      const cy = Math.round(Math.min(0.95, Math.max(0.05, pin.y)) * 900);
+      const cx = Math.round(Math.min(0.95, Math.max(0.05, pin.x)) * stageW);
+      const cy = Math.round(Math.min(0.95, Math.max(0.05, pin.y)) * stageH);
       const rNorm =
         typeof pin.radius === "number" && Number.isFinite(pin.radius)
           ? Math.min(0.24, Math.max(0.08, pin.radius))
           : 0.13;
-      const rPx = Math.round(rNorm * 900);
+      const rPx = Math.round(rNorm * minStageDim);
       return `<g class="spot-g spot-g-${n}">
           <defs>
             <mask id="spot-mask-${n}">
-              <rect width="1600" height="900" fill="#ffffff" />
+              <rect width="${stageW}" height="${stageH}" fill="#ffffff" />
               <circle cx="${cx}" cy="${cy}" r="${rPx}" fill="#000000" />
             </mask>
           </defs>
-          <rect width="1600" height="900" fill="#000000" fill-opacity="0.42" mask="url(#spot-mask-${n})" />
-          <circle cx="${cx}" cy="${cy}" r="${rPx}" fill="none" stroke="#74b3ff" stroke-width="3" stroke-dasharray="10 8" />
+          <rect width="${stageW}" height="${stageH}" fill="#000000" fill-opacity="0.42" mask="url(#spot-mask-${n})" />
+          <circle cx="${cx}" cy="${cy}" r="${rPx}" fill="none" stroke="#74b3ff" stroke-width="${spotlightStrokeW}" stroke-dasharray="10 8" />
         </g>`;
     })
     .join("\n        ");
@@ -310,10 +325,10 @@ export function generateStandaloneHtmlBundle(payload: BundleExportPayload): stri
   const visualBlock = safeImageSrc
     ? `<figure>
       <div class="stage-frame player-stage">
-        <img src="${escapeHtml(safeImageSrc)}" alt="${safeAlt}">
+        <img src="${escapeHtml(safeImageSrc)}" alt="${safeAlt}" width="${stageW}" height="${stageH}">
         ${
           payload.pins.length > 0
-            ? `<svg class="spot-overlay" viewBox="0 0 1600 900" preserveAspectRatio="none" aria-hidden="true">
+            ? `<svg class="spot-overlay" viewBox="0 0 ${stageW} ${stageH}" preserveAspectRatio="xMidYMid meet" aria-hidden="true">
         ${spotlightGroups}
         </svg>
       ${hotspotLabels}`

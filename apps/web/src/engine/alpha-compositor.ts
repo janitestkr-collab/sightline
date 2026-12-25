@@ -5,10 +5,27 @@ import type {
   StageSurfaceHex,
 } from "./types";
 
+const VALID_STAGE_HEX_RE = /^#[0-9a-f]{6}$/i;
+
+export const DEFAULT_MATTE_STAGE_BG_HEX: StageSurfaceHex = "#11151e";
+
+export function normalizeStageBgHex(
+  hex?: string | null,
+  fallback: StageSurfaceHex = DEFAULT_MATTE_STAGE_BG_HEX
+): StageSurfaceHex {
+  if (typeof hex === "string") {
+    const trimmed = hex.trim();
+    if (VALID_STAGE_HEX_RE.test(trimmed)) {
+      return trimmed.toLowerCase() as StageSurfaceHex;
+    }
+  }
+  return fallback;
+}
+
 export const DEFAULT_ALPHA_SHADER_PARAMS: AlphaShaderParams = {
   alphaLow: 0.06,
   alphaHigh: 0.94,
-  stageBg: "#272729",
+  stageBg: DEFAULT_MATTE_STAGE_BG_HEX,
   despillStrength: 0.25,
 };
 
@@ -160,10 +177,11 @@ export function smoothstep(edge0: number, edge1: number, x: number): number {
 }
 
 export function hexToNormalizedRgb(hex: StageSurfaceHex): readonly [number, number, number] {
-  if (hex === "#000000") {
+  const normalized = normalizeStageBgHex(hex, DEFAULT_MATTE_STAGE_BG_HEX);
+  if (normalized === "#000000") {
     return [0, 0, 0];
   }
-  const clean = hex.startsWith("#") ? hex.slice(1) : hex;
+  const clean = normalized.slice(1);
   const r = Number.parseInt(clean.slice(0, 2), 16) / 255;
   const g = Number.parseInt(clean.slice(2, 4), 16) / 255;
   const b = Number.parseInt(clean.slice(4, 6), 16) / 255;
@@ -201,7 +219,7 @@ export function compositeDoubleHeightPixel(
 ): readonly [number, number, number, number] {
   const alphaLow = params.alphaLow ?? DEFAULT_ALPHA_SHADER_PARAMS.alphaLow;
   const alphaHigh = params.alphaHigh ?? DEFAULT_ALPHA_SHADER_PARAMS.alphaHigh;
-  const stageBg = params.stageBg ?? DEFAULT_ALPHA_SHADER_PARAMS.stageBg;
+  const stageBg = normalizeStageBgHex(params.stageBg, DEFAULT_ALPHA_SHADER_PARAMS.stageBg);
   const despillStrength =
     params.despillStrength ?? DEFAULT_ALPHA_SHADER_PARAMS.despillStrength;
 
@@ -528,7 +546,7 @@ export class AlphaCompositor {
     this.params = {
       alphaLow: options.alphaLow ?? DEFAULT_ALPHA_SHADER_PARAMS.alphaLow,
       alphaHigh: options.alphaHigh ?? DEFAULT_ALPHA_SHADER_PARAMS.alphaHigh,
-      stageBg: options.stageBg ?? DEFAULT_ALPHA_SHADER_PARAMS.stageBg,
+      stageBg: normalizeStageBgHex(options.stageBg, DEFAULT_ALPHA_SHADER_PARAMS.stageBg),
       despillStrength:
         options.despillStrength ?? DEFAULT_ALPHA_SHADER_PARAMS.despillStrength,
     };
@@ -654,11 +672,21 @@ export class AlphaCompositor {
   }
 
   public setStageBg(stageBg: StageSurfaceHex): void {
-    this.params = { ...this.params, stageBg };
+    this.params = {
+      ...this.params,
+      stageBg: normalizeStageBgHex(stageBg, this.params.stageBg),
+    };
   }
 
   public setShaderParams(partial: Partial<AlphaShaderParams>): void {
-    this.params = { ...this.params, ...partial };
+    this.params = {
+      ...this.params,
+      ...partial,
+      stageBg:
+        partial.stageBg !== undefined
+          ? normalizeStageBgHex(partial.stageBg, this.params.stageBg)
+          : this.params.stageBg,
+    };
   }
 
   public setHighContrastBacking(enabled: boolean): void {

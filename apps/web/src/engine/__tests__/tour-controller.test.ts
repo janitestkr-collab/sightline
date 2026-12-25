@@ -207,4 +207,59 @@ describe("tour-controller: event-driven spatial ASL tour FSM", () => {
 
     controller.dispose();
   });
+
+  it("emits 80ms progress ticks strictly through subscribeProgress without calling onStateChange between discrete transitions", async () => {
+    const stateChanges: TourSnapshot[] = [];
+    const progressTicks: Array<{ stepProgress: number; overallProgress: number }> = [];
+
+    const controller = createTourController({
+      onActivateStep: () => {},
+      onStateChange: (snap) => stateChanges.push(snap),
+      isLiveSlgActive: () => false,
+      tickIntervalMs: 80,
+    });
+
+    const unsubProgress = controller.subscribeProgress((stepProgress, overallProgress) => {
+      progressTicks.push({ stepProgress, overallProgress });
+    });
+    // Throwing subscriber must never break sibling listeners or timer progression
+    const unsubFaulty = controller.subscribeProgress(() => {
+      throw new Error("subscriber error");
+    });
+
+    controller.setSteps(SAMPLE_STEPS.slice(0, 2));
+    controller.play(0);
+
+    const stateChangesAfterStart = stateChanges.length;
+    progressTicks.length = 0;
+
+    // Advance 1,600ms (20 ticks at 80ms) while still inside step 0
+    await vi.advanceTimersByTimeAsync(1600);
+
+    // Zero React-level onStateChange re-renders during continuous progress ticks!
+    expect(stateChanges.length).toBe(stateChangesAfterStart);
+    // Progress channel fired smoothly across all ~20 ticks with monotonic progress
+    expect(progressTicks.length).toBeGreaterThanOrEqual(18);
+    expect(progressTicks[0]!.stepProgress).toBeGreaterThan(0);
+    expect(progressTicks[progressTicks.length - 1]!.stepProgress).toBeGreaterThan(
+      progressTicks[0]!.stepProgress,
+    );
+    expect(progressTicks[progressTicks.length - 1]!.overallProgress).toBeLessThan(0.5);
+
+    // Discrete pause triggers exactly 1 onStateChange
+    controller.pause("user");
+    expect(stateChanges.length).toBe(stateChangesAfterStart + 1);
+    expect(stateChanges[stateChanges.length - 1]?.status).toBe("paused");
+
+    // Unsubscribing stops further progress notifications
+    unsubProgress();
+    unsubFaulty();
+    const countAfterUnsub = progressTicks.length;
+    controller.resume();
+    await vi.advanceTimersByTimeAsync(400);
+    expect(progressTicks.length).toBe(countAfterUnsub);
+    expect(stateChanges.length).toBe(stateChangesAfterStart + 2);
+
+    controller.dispose();
+  });
 });

@@ -6,6 +6,7 @@ import {
   computePreviewSourceCrop,
   createSightlineLiveAdapter,
   deriveClipFilename,
+  normalizeStageBg,
 } from '../live-adapter';
 import type { SampleStreamController, SampleStreamControllerOptions } from '../sample-stream';
 import type { RealtimeClientEventPayload, RealtimeSessionResponse } from '../types';
@@ -776,6 +777,159 @@ describe('F3 clean preview crop, bottom-anchored dark-curtain key, and prefers-r
       (globalThis as unknown as { document: unknown }).document = origDocument;
       (globalThis as unknown as { window: unknown }).window = origWindow;
       (globalThis as unknown as { requestAnimationFrame: unknown }).requestAnimationFrame = origRaf;
+    }
+  });
+
+  it('preserves valid Architectural Matte #rrggbb stageBgHex values (#11151e, #0c1018, #000000, #272729) without clamping to #272729', async () => {
+    expect(normalizeStageBg('#11151e')).toBe('#11151e');
+    expect(normalizeStageBg('#0c1018')).toBe('#0c1018');
+    expect(normalizeStageBg('#000000')).toBe('#000000');
+    expect(normalizeStageBg('#272729')).toBe('#272729');
+    expect(normalizeStageBg('#11151E')).toBe('#11151e');
+    expect(normalizeStageBg('not-hex')).toBe('#11151e');
+
+    const capturedUniforms: Array<readonly [number, number, number]> = [];
+    const fakeGl = {
+      VERTEX_SHADER: 35633,
+      FRAGMENT_SHADER: 35632,
+      COMPILE_STATUS: 35713,
+      LINK_STATUS: 35714,
+      ARRAY_BUFFER: 34962,
+      STATIC_DRAW: 35044,
+      FLOAT: 5126,
+      TEXTURE_2D: 3553,
+      TEXTURE0: 33984,
+      TEXTURE_WRAP_S: 10242,
+      TEXTURE_WRAP_T: 10243,
+      TEXTURE_MIN_FILTER: 10241,
+      TEXTURE_MAG_FILTER: 10240,
+      CLAMP_TO_EDGE: 33071,
+      LINEAR: 9729,
+      UNPACK_FLIP_Y_WEBGL: 37440,
+      COLOR_BUFFER_BIT: 16384,
+      RGBA: 6408,
+      UNSIGNED_BYTE: 5121,
+      TRIANGLE_STRIP: 5,
+      createShader: vi.fn(() => ({})),
+      shaderSource: vi.fn(),
+      compileShader: vi.fn(),
+      getShaderParameter: vi.fn(() => true),
+      deleteShader: vi.fn(),
+      createProgram: vi.fn(() => ({})),
+      attachShader: vi.fn(),
+      linkProgram: vi.fn(),
+      getProgramParameter: vi.fn(() => true),
+      deleteProgram: vi.fn(),
+      createVertexArray: vi.fn(() => ({})),
+      bindVertexArray: vi.fn(),
+      deleteVertexArray: vi.fn(),
+      createBuffer: vi.fn(() => ({})),
+      bindBuffer: vi.fn(),
+      bufferData: vi.fn(),
+      deleteBuffer: vi.fn(),
+      enableVertexAttribArray: vi.fn(),
+      vertexAttribPointer: vi.fn(),
+      createTexture: vi.fn(() => ({})),
+      bindTexture: vi.fn(),
+      texParameteri: vi.fn(),
+      pixelStorei: vi.fn(),
+      deleteTexture: vi.fn(),
+      getUniformLocation: vi.fn((_prog: unknown, name: string) => name),
+      viewport: vi.fn(),
+      clearColor: vi.fn(),
+      clear: vi.fn(),
+      useProgram: vi.fn(),
+      activeTexture: vi.fn(),
+      texImage2D: vi.fn(),
+      uniform1i: vi.fn(),
+      uniform1f: vi.fn(),
+      uniform2f: vi.fn(),
+      uniform3f: vi.fn((loc: string, r: number, g: number, b: number) => {
+        if (loc === 'u_stageBg') {
+          capturedUniforms.push([r, g, b]);
+        }
+      }),
+      drawArrays: vi.fn(),
+    } as unknown as WebGL2RenderingContext;
+
+    const fakeCanvas = {
+      width: 0,
+      height: 0,
+      getContext: vi.fn((kind: string) => (kind === 'webgl2' ? fakeGl : null)),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    } as unknown as HTMLCanvasElement;
+
+    const adapter = createSightlineLiveAdapter({
+      apiBaseUrl: 'https://api.sightline.test',
+      fetchFn: vi.fn(async () => new Response('{}', { status: 404 })) as unknown as typeof fetch,
+    });
+
+    const origDocument = globalThis.document;
+    const origWindow = globalThis.window;
+    const fake2dCtx = {
+      clearRect: vi.fn(),
+      fillRect: vi.fn(),
+      drawImage: vi.fn(),
+      createImageData: vi.fn((w: number, h: number) => ({
+        width: w,
+        height: h,
+        data: new Uint8ClampedArray(w * h * 4),
+      })),
+      putImageData: vi.fn(),
+    };
+    (globalThis as unknown as { document: unknown }).document = {
+      visibilityState: 'visible',
+      createElement: () => ({
+        width: 0,
+        height: 0,
+        getContext: () => fake2dCtx,
+      }),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    (globalThis as unknown as { window: unknown }).window = {
+      matchMedia: vi.fn(() => ({
+        matches: true,
+        media: '(prefers-reduced-motion: reduce)',
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      })),
+    };
+
+    try {
+      // Start local WebGL2 preview with obsidian-slate #11151e
+      adapter.attachAvatarElements(null, fakeCanvas, '#11151e');
+      await adapter.startRealtimeSession(
+        {
+          avatar: 'v2-subject-1',
+          slgBackground: 'transparent',
+          stageBgHex: '#11151e' as unknown as '#272729',
+          asrHint: 'NOAA',
+          videoSource: 'sample',
+          modalities: ['slg'],
+        },
+        { onState: vi.fn() },
+      );
+
+      expect(capturedUniforms.length).toBeGreaterThanOrEqual(1);
+      const firstBg = capturedUniforms[capturedUniforms.length - 1]!;
+      expect(firstBg[0]).toBeCloseTo(17 / 255, 6);
+      expect(firstBg[1]).toBeCloseTo(21 / 255, 6);
+      expect(firstBg[2]).toBeCloseTo(30 / 255, 6);
+
+      // Switching stage surface to deep obsidian #0c1018 updates u_stageBg immediately without clamping to #272729
+      adapter.attachAvatarElements(null, fakeCanvas, '#0c1018');
+      const secondBg = capturedUniforms[capturedUniforms.length - 1]!;
+      expect(secondBg[0]).toBeCloseTo(12 / 255, 6);
+      expect(secondBg[1]).toBeCloseTo(16 / 255, 6);
+      expect(secondBg[2]).toBeCloseTo(24 / 255, 6);
+
+      await adapter.stopRealtimeSession();
+      adapter.attachAvatarElements(null, null, '#11151e');
+    } finally {
+      (globalThis as unknown as { document: unknown }).document = origDocument;
+      (globalThis as unknown as { window: unknown }).window = origWindow;
     }
   });
 });
