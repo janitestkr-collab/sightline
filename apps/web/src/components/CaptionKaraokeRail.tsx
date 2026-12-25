@@ -16,6 +16,10 @@ export interface CaptionKaraokeRailProps {
   engineState: EngineSessionSnapshot;
   apiAvailable: boolean;
   stageMode?: StageMode;
+  glossaryTerms?: string[];
+  activeGlossaryTerm?: string | null;
+  guardrailBlocked?: boolean;
+  onSignGlossaryTerm?: (term: string) => void;
   onSubmitFeedback: (segmentId: string, rating: 'good' | 'bad', correction?: string) => Promise<boolean>;
   onOpenByok: () => void;
 }
@@ -28,6 +32,10 @@ export function CaptionKaraokeRail({
   engineState,
   apiAvailable,
   stageMode = 'explore',
+  glossaryTerms = [],
+  activeGlossaryTerm = null,
+  guardrailBlocked = false,
+  onSignGlossaryTerm,
   onSubmitFeedback,
   onOpenByok,
 }: CaptionKaraokeRailProps) {
@@ -68,6 +76,11 @@ export function CaptionKaraokeRail({
     }
     return apiAvailable ? 'API Ready' : 'Exhibit Preview';
   })();
+
+  const visibleGlossaryTerms = useMemo(
+    () => Array.from(new Set(glossaryTerms.filter(Boolean))).slice(0, 5),
+    [glossaryTerms],
+  );
 
   const fullText = visibleSegments.map((s) => s.text).join(' ').trim();
   const words = fullText.split(/\s+/).filter(Boolean);
@@ -176,6 +189,27 @@ export function CaptionKaraokeRail({
                 ({translationOrigin === 'live_api' ? 'Sign-Speak API' : 'Offline Glossary'})
               </span>
             </p>
+          ) : null}
+
+          {visibleGlossaryTerms.length > 0 && onSignGlossaryTerm ? (
+            <div className="caption-glossary-strip" role="group" aria-label="Sign glossary terms in ASL">
+              {visibleGlossaryTerms.map((term) => {
+                const pressed = activeGlossaryTerm === term;
+                return (
+                  <button
+                    key={term}
+                    type="button"
+                    className="glossary-sign-chip"
+                    aria-pressed={pressed}
+                    aria-label={`Sign glossary term ${term} on ASL avatar`}
+                    disabled={guardrailBlocked}
+                    onClick={() => onSignGlossaryTerm(term)}
+                  >
+                    {term}
+                  </button>
+                );
+              })}
+            </div>
           ) : null}
         </div>
 

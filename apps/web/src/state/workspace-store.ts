@@ -1,17 +1,28 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BUILTIN_EXHIBITS, OFFLINE_TRANSLATIONS } from '../exhibits';
 import {
+  BYOK_KEY_REGEX,
   computeWordDiff,
   evaluateSafetyGuardrail,
   extractDomainGlossary,
   formatGlossaryHint,
   getSightlineEngine,
   loadCustomArtifactFile,
+  loadCustomPdfPage,
+  openPdfDocumentForAutoPin,
   readSessionByokKey,
+  triggerFileDownload,
   writeSessionByokKey,
 } from './engine-bridge';
+import {
+  getV2Engines,
+  type AutoPinnedSpot,
+  type CloudDeckPayloadLike,
+  type TourControllerLike,
+} from './v2-engine-registry';
 import type {
   AvatarAnchor,
+  AvatarPlacementMode,
   AvatarSubjectId,
   CaptionScale,
   ContrastMode,
@@ -19,20 +30,131 @@ import type {
   ExhibitAsset,
   GuardrailResult,
   PinAnnotation,
+  PinThreadMessage,
   SlgBackingMode,
   SpatialPin,
   StageMode,
   TargetLanguage,
+  ThreadAuthorRole,
+  ThreadSourceModality,
+  TourSnapshot,
+  TourStep,
   TranscriptSegment,
   UsageSummary,
   VideoSourceMode,
 } from './types';
 
 const CUSTOM_EXHIBITS_STORAGE_KEY = 'sightline.customExhibits.v1';
+const DECK_ID_QUERY_RE = /^deck_[a-z0-9]{10,24}$/;
+const EMBEDDED_BYOK_KEY_RE = /\bs8k_(?:sk|pk)_[A-Za-z0-9_-]{8,}\b/;
 const PIN_RENDER_DEBOUNCE_MS = 350;
 const UNDO_BURST_DEBOUNCE_MS = 600;
 const MAX_STORED_EXTRACTED_TEXT = 20000;
-const SYNTHETIC_SAMPLE_SEG_RE = /^seg_(?:noaa|westwing|ada)_01$/;
+const SYNTHETIC_SAMPLE_SEG_RE = /^seg_(?:noaa|westwing|ada|jwst|dna)_01$/;
+
+const INITIAL_TOUR_SNAPSHOT: TourSnapshot = {
+  status: 'idle',
+  pauseReason: null,
+  currentIndex: 0,
+  totalSteps: 0,
+  currentStep: null,
+  stepProgress: 0,
+  overallProgress: 0,
+  awaitingSlgDone: false,
+};
+
+function autoSpotsToSpatialPins(spots: readonly AutoPinnedSpot[]): SpatialPin[] {
+  return spots.map((spot, idx) => ({
+    id: spot.id || `pin_auto_${Date.now()}_${idx + 1}`,
+    index: idx + 1,
+    x: spot.x,
+    y: spot.y,
+    radius: spot.radius,
+    pageNumber: spot.pageNumber,
+    origin: spot.origin,
+    confidence: spot.confidence,
+    title: spot.title,
+    summary: spot.summary,
+    signingScript: spot.signingScript,
+    metricsLabel: spot.metricsLabel,
+    glossaryTerms: [...spot.glossaryTerms],
+    annotations: [],
+  }));
+}
+
+function cloudPayloadToExhibitAsset(
+  deck: CloudDeckPayloadLike,
+  threads: PinThreadMessage[],
+  cloudDeckId?: string,
+): ExhibitAsset {
+  return {
+    id: cloudDeckId ? `shared_${cloudDeckId}` : `import_${Date.now()}_${deck.slug}`,
+    shortLabel: deck.shortLabel,
+    title: deck.title,
+    subtitle: deck.subtitle,
+    sourceKind: 'custom',
+    plateImage: deck.plateImage,
+    plateAlt: deck.plateAlt,
+    aspectWidth: deck.aspectWidth,
+    aspectHeight: deck.aspectHeight,
+    extractedText: deck.extractedText,
+    pageCount: deck.pageCount,
+    currentPage: deck.currentPage,
+    sampleVideo: BUILTIN_EXHIBITS[0]!.sampleVideo,
+    sampleLabel: 'US Gov PD ASL Reference Clip (18s)',
+    cloudDeckId,
+    threads: threads.map((t) => ({ ...t })),
+    attribution: { ...deck.attribution },
+    glossary: [...deck.glossary],
+    pins: deck.pins.map((p, idx) => ({
+      id: p.id,
+      index: idx + 1,
+      x: p.x,
+      y: p.y,
+      radius: p.radius,
+      pageNumber: p.pageNumber ?? 1,
+      origin: p.origin ?? 'manual',
+      confidence: p.confidence,
+      title: p.title,
+      summary: p.summary,
+      signingScript: p.signingScript,
+      metricsLabel: p.metricsLabel,
+      glossaryTerms: [...(p.glossaryTerms ?? [])],
+      manualAvatarAnchor: p.manualAvatarAnchor ?? null,
+      annotations: (p.annotations ?? []).map((ann) => ({
+        id: ann.id,
+        createdAt: ann.createdAt,
+        glanceText: ann.glanceText,
+        gazeText: ann.gazeText,
+        activeText: ann.activeText,
+        status: ann.status,
+        segments: [],
+      })),
+    })),
+  };
+}
+
+async function renderDataUrlToOffscreenCanvas(dataUrl: string): Promise<HTMLCanvasElement | null> {
+  if (typeof document === 'undefined' || typeof Image === 'undefined') return null;
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.min(640, Math.max(1, img.naturalWidth || img.width || 640));
+        canvas.height = Math.min(360, Math.max(1, img.naturalHeight || img.height || 360));
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return resolve(null);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        resolve(canvas);
+      } catch {
+        resolve(null);
+      }
+    };
+    img.onerror = () => resolve(null);
+    img.src = dataUrl;
+  });
+}
 
 interface HistorySnapshot {
   exhibits: ExhibitAsset[];
@@ -75,6 +197,7 @@ function cloneExhibits(list: ExhibitAsset[]): ExhibitAsset[] {
     sampleSegments: exhibit.sampleSegments
       ? exhibit.sampleSegments.map((s) => ({ ...s, feedbackEligible: false }))
       : undefined,
+    threads: exhibit.threads ? exhibit.threads.map((t) => ({ ...t })) : [],
   }));
 }
 
@@ -215,10 +338,16 @@ export function useWorkspaceStore() {
   const [avatarSubject, setAvatarSubject] = useState<AvatarSubjectId>('v2-subject-1');
   const [avatarScale, setAvatarScale] = useState<number>(1.0);
   const [slgBacking, setSlgBacking] = useState<SlgBackingMode>('transparent');
+  const [compareLegacyPip, setCompareLegacyPip] = useState<boolean>(false);
+  const [avatarPlacementMode, setAvatarPlacementMode] = useState<AvatarPlacementMode>('spatial');
   const [dragAnchorEnabled, setDragAnchorEnabled] = useState<boolean>(false);
   const [addPinMode, setAddPinMode] = useState<boolean>(false);
   const [manualSigningActive, setManualSigningActive] = useState<boolean>(false);
   const [micActive, setMicActive] = useState<boolean>(false);
+  const [activeGlossaryTerm, setActiveGlossaryTerm] = useState<string | null>(null);
+  const [tourSnapshot, setTourSnapshot] = useState<TourSnapshot>(INITIAL_TOUR_SNAPSHOT);
+  const [publishingCloud, setPublishingCloud] = useState<boolean>(false);
+  const [lastShareUrl, setLastShareUrl] = useState<string | null>(null);
 
   // Drawers & Modals
   const [pinDrawerOpen, setPinDrawerOpen] = useState<boolean>(false);
@@ -251,6 +380,11 @@ export function useWorkspaceStore() {
   const micStreamRef = useRef<MediaStream | null>(null);
   const gazeAbortRef = useRef<AbortController | null>(null);
   const pdfFilesRef = useRef<Map<string, File>>(new Map());
+  const pdfBuffersRef = useRef<Map<string, ArrayBuffer>>(new Map());
+  const sanitizedSvgRef = useRef<Map<string, string>>(new Map());
+  const tourControllerRef = useRef<TourControllerLike | null>(null);
+  const glossaryClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const idbHydratedRef = useRef<boolean>(false);
   const pinRenderTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const undoBurstTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const undoBurstActiveRef = useRef<boolean>(false);
@@ -284,7 +418,21 @@ export function useWorkspaceStore() {
     [activeExhibit, activePinId],
   );
 
-  // Deterministic EULA §5.1 / Terms §3.5 Guardrail Check on full exhibit + uploaded PDF/SVG text
+  // Multi-page PDF pin filtering: show only pins belonging to the active page when pageCount > 1
+  const visiblePins = useMemo(() => {
+    const pageCount = activeExhibit.pageCount ?? 1;
+    if (pageCount <= 1) return activeExhibit.pins;
+    const currentPage = activeExhibit.currentPage ?? 1;
+    const onPage = activeExhibit.pins.filter((p) => (p.pageNumber ?? 1) === currentPage);
+    return onPage.length > 0 ? onPage : activeExhibit.pins;
+  }, [activeExhibit]);
+
+  const activePinThreads = useMemo(
+    () => (activeExhibit.threads ?? []).filter((t) => t.pinId === activePin.id),
+    [activeExhibit.threads, activePin.id],
+  );
+
+  // Deterministic EULA §5.1 / Terms §3.5 Guardrail Check on full exhibit + uploaded PDF/SVG text + Q&A threads
   const guardrail: GuardrailResult = useMemo(() => {
     const corpus = [
       activeExhibit.title,
@@ -292,6 +440,7 @@ export function useWorkspaceStore() {
       activeExhibit.extractedText ?? '',
       ...activeExhibit.glossary,
       ...activeExhibit.pins.flatMap((p) => [p.title, p.summary, p.signingScript, ...p.glossaryTerms]),
+      ...(activeExhibit.threads ?? []).map((t) => `${t.authorLabel} ${t.bodyText}`),
     ];
     return evaluateSafetyGuardrail(corpus);
   }, [activeExhibit]);
@@ -317,8 +466,103 @@ export function useWorkspaceStore() {
     return () => {
       if (pinRenderTimerRef.current) clearTimeout(pinRenderTimerRef.current);
       if (undoBurstTimerRef.current) clearTimeout(undoBurstTimerRef.current);
+      if (glossaryClearTimerRef.current) clearTimeout(glossaryClearTimerRef.current);
+      tourControllerRef.current?.dispose();
+      tourControllerRef.current = null;
       webcamStreamRef.current?.getTracks().forEach((t) => t.stop());
       micStreamRef.current?.getTracks().forEach((t) => t.stop());
+    };
+  }, []);
+
+  // Hydrate IndexedDB autosaved custom exhibits, built-in patches, and optional /?deck=<id> cloud link on mount
+  useEffect(() => {
+    let cancelled = false;
+    const deckStore = getV2Engines().deckStore;
+
+    const hydrate = async () => {
+      try {
+        const [storedCustoms, storedPatches] = await Promise.all([
+          deckStore.loadCustomExhibits?.() ?? Promise.resolve([]),
+          deckStore.loadExhibitPatches?.() ?? Promise.resolve([]),
+        ]);
+        if (cancelled) return;
+
+        for (const rec of storedCustoms) {
+          if (rec.pdfBuffer && rec.pdfBuffer.byteLength > 0) {
+            pdfBuffersRef.current.set(rec.id, rec.pdfBuffer.slice(0));
+          }
+        }
+
+        if (storedCustoms.length > 0 || storedPatches.length > 0) {
+          setExhibits((prev) => {
+            const patchMap = new Map(storedPatches.map((p) => [p.exhibitId, p]));
+            const merged = prev.map((ex) => {
+              const patch = patchMap.get(ex.id);
+              if (!patch) return ex;
+              return {
+                ...ex,
+                pins: patch.pins.length > 0 ? patch.pins : ex.pins,
+                glossary: patch.glossary.length > 0 ? patch.glossary : ex.glossary,
+                threads: patch.threads ?? ex.threads ?? [],
+                cloudDeckId: patch.cloudDeckId ?? ex.cloudDeckId,
+              };
+            });
+            const existingIds = new Set(merged.map((e) => e.id));
+            const extraCustoms = storedCustoms
+              .map((r) => ({
+                ...r.exhibit,
+                cloudDeckId: r.cloudDeckId ?? r.exhibit.cloudDeckId,
+              }))
+              .filter((e) => !existingIds.has(e.id));
+            return [...merged, ...extraCustoms];
+          });
+        }
+      } catch {
+        // Ignore IndexedDB unavailability
+      } finally {
+        idbHydratedRef.current = true;
+      }
+
+      // Check for /?deck=<id> shared cloud deck query parameter
+      if (typeof window === 'undefined' || cancelled) return;
+      const params = new URLSearchParams(window.location.search);
+      const deckId = params.get('deck')?.trim() ?? '';
+      if (!DECK_ID_QUERY_RE.test(deckId)) return;
+
+      try {
+        const fetched = await deckStore.fetchCloudDeck?.({ deckId });
+        if (cancelled) return;
+        if (!fetched) {
+          setAssertiveAnnouncement(`Shared deck ${deckId} was not found.`);
+          return;
+        }
+        const hydratedExhibit = cloudPayloadToExhibitAsset(
+          fetched.deck,
+          fetched.threads,
+          fetched.deckId,
+        );
+        setExhibits((prev) => {
+          const withoutDup = prev.filter(
+            (e) => e.id !== hydratedExhibit.id && e.cloudDeckId !== fetched.deckId,
+          );
+          return [...withoutDup, hydratedExhibit];
+        });
+        setActiveExhibitId(hydratedExhibit.id);
+        setActivePinId(hydratedExhibit.pins[0]!.id);
+        setLastShareUrl(`${window.location.origin}/?deck=${fetched.deckId}`);
+        setPoliteAnnouncement(`Loaded shared deck ${hydratedExhibit.title}.`);
+      } catch (err) {
+        if (!cancelled) {
+          setAssertiveAnnouncement(
+            err instanceof Error ? err.message : `Could not load shared deck ${deckId}.`,
+          );
+        }
+      }
+    };
+
+    void hydrate();
+    return () => {
+      cancelled = true;
     };
   }, []);
 
@@ -333,7 +577,7 @@ export function useWorkspaceStore() {
     document.title = `${activeExhibit.shortLabel}: Sightline Spatial ASL Studio`;
   }, [activeExhibit.shortLabel]);
 
-  // Persist custom exhibits only (never API keys or raw biometric video)
+  // Persist custom exhibits & built-in patches to IndexedDB (and localStorage fallback)
   useEffect(() => {
     const ok = persistCustomExhibits(exhibits);
     if (!ok && !storageWarnedRef.current) {
@@ -341,6 +585,34 @@ export function useWorkspaceStore() {
       setPoliteAnnouncement(
         'Browser storage is full; large uploaded exhibits remain available for this session.',
       );
+    }
+
+    if (!idbHydratedRef.current) return;
+    const deckStore = getV2Engines().deckStore;
+    const now = Date.now();
+    for (const ex of exhibits) {
+      if (ex.sourceKind === 'custom') {
+        void deckStore.saveCustomExhibit?.({
+          id: ex.id,
+          exhibit: ex,
+          pdfBuffer: pdfBuffersRef.current.get(ex.id),
+          cloudDeckId: ex.cloudDeckId,
+          updatedAtMs: now,
+        });
+      } else if (
+        (ex.threads && ex.threads.length > 0) ||
+        ex.cloudDeckId ||
+        ex.pins.some((p) => p.annotations.length > 0 || p.manualAvatarAnchor)
+      ) {
+        void deckStore.saveExhibitPatch?.({
+          exhibitId: ex.id,
+          pins: ex.pins,
+          glossary: ex.glossary,
+          threads: ex.threads,
+          cloudDeckId: ex.cloudDeckId,
+          updatedAtMs: now,
+        });
+      }
     }
   }, [exhibits]);
 
@@ -545,9 +817,16 @@ export function useWorkspaceStore() {
         clearTimeout(pinRenderTimerRef.current);
         pinRenderTimerRef.current = null;
       }
+      tourControllerRef.current?.stop();
+      setActiveGlossaryTerm(null);
       setActiveExhibitId(target.id);
       setActivePinId(target.pins[1]?.id ?? target.pins[0]!.id);
       setAddPinMode(false);
+      setLastShareUrl(
+        target.cloudDeckId && typeof window !== 'undefined'
+          ? `${window.location.origin}/?deck=${target.cloudDeckId}`
+          : null,
+      );
       setEngineState((prev) => ({ ...prev, segments: [], activeKaraokeWordIndex: -1 }));
       setPoliteAnnouncement(`Switched to ${target.title}.`);
     },
@@ -559,6 +838,7 @@ export function useWorkspaceStore() {
     (pinId: string) => {
       const target = activeExhibit.pins.find((p) => p.id === pinId);
       if (!target) return;
+      setActiveGlossaryTerm(null);
       setActivePinId(target.id);
       setPoliteAnnouncement(`Pin ${target.index}: ${target.title}`);
 
@@ -604,7 +884,7 @@ export function useWorkspaceStore() {
     [activeExhibit.pins, activePin.id, selectPin],
   );
 
-  // Keyboard shortcuts: Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z, and ArrowLeft/ArrowRight pin cycling
+  // Keyboard shortcuts: Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z, P (play/pause Guided Tour), and ArrowLeft/ArrowRight pin cycling
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const targetEl = e.target as HTMLElement | null;
@@ -623,6 +903,13 @@ export function useWorkspaceStore() {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (pinDrawerOpen || consentOpen || byokOpen) return;
       if (targetEl?.closest('[role="tablist"], [role="menu"], dialog[open]')) return;
+
+      if (e.key.toLowerCase() === 'p' && stageModeRef.current === 'explore') {
+        e.preventDefault();
+        if (guardrailBlockedRef.current) return;
+        tourControllerRef.current?.toggle();
+        return;
+      }
 
       if (e.key === 'ArrowRight') {
         e.preventDefault();
@@ -648,6 +935,8 @@ export function useWorkspaceStore() {
         x: clampedX,
         y: clampedY,
         radius: 0.13,
+        pageNumber: activeExhibit.currentPage ?? 1,
+        origin: 'manual',
         title: `Pin ${nextIndex} Callout`,
         summary: 'Add a concise explanation or sign directly in ASL to attach a verified Deaf-authored note.',
         signingScript: `Spatial focus point ${nextIndex} on ${activeExhibit.shortLabel}.`,
@@ -752,32 +1041,80 @@ export function useWorkspaceStore() {
     [activeExhibit, commitExhibitMutation],
   );
 
-  // Custom Slide / PDF / Image Upload (stores full extractedText for §3.5 scan + PDF page metadata)
+  // Custom Slide / PDF / Image Upload with Zero-Cost Auto-Pin Extraction & IndexedDB persistence
   const importCustomArtifact = useCallback(
     async (file: File) => {
       try {
-        const loader = loadCustomArtifactFile as unknown as CustomArtifactLoaderWithPage;
-        const loaded = await loader(file, 1);
-        const fullExtractedText = (loaded.extractedText || loaded.title).slice(
+        const loaded = await loadCustomArtifactFile(file, 1);
+        let fullExtractedText = (loaded.extractedText || loaded.title).slice(
           0,
           MAX_STORED_EXTRACTED_TEXT,
         );
-        const extractedGlossary = extractDomainGlossary([loaded.title, fullExtractedText]);
         const exhibitId = `custom_${Date.now()}`;
-        const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+        const isPdf = loaded.kind === 'pdf';
         const pageCount = loaded.pageCount ?? 1;
-        const currentPage = loaded.currentPage ?? loaded.selectedPage ?? 1;
+        const currentPage = loaded.currentPage ?? 1;
 
         if (isPdf) {
           pdfFilesRef.current.set(exhibitId, file);
+          if (loaded.pdfBuffer) {
+            pdfBuffersRef.current.set(exhibitId, loaded.pdfBuffer.slice(0));
+          }
+        }
+        if (loaded.sanitizedSvg) {
+          sanitizedSvgRef.current.set(exhibitId, loaded.sanitizedSvg);
         }
 
-        const newPin: SpatialPin = {
+        // Run zero-cost Auto-Pin extractor according to artifact kind
+        const v2 = getV2Engines();
+        let autoPins: SpatialPin[] = [];
+        let autoGlossaryTerms: string[] = [];
+
+        try {
+          if (isPdf && loaded.pdfBuffer) {
+            const pdfDoc = await openPdfDocumentForAutoPin(loaded.pdfBuffer);
+            try {
+              const auto = await v2.extractAutoPinsFromPdfDocument(pdfDoc, loaded.title);
+              autoPins = autoSpotsToSpatialPins(auto.pins);
+              autoGlossaryTerms = [...auto.glossaryTerms];
+              if (auto.extractedText) {
+                fullExtractedText = auto.extractedText.slice(0, MAX_STORED_EXTRACTED_TEXT);
+              }
+            } finally {
+              await pdfDoc.destroy?.();
+            }
+          } else if (loaded.kind === 'svg' && loaded.sanitizedSvg) {
+            const auto = v2.extractAutoPinsFromSvg(loaded.sanitizedSvg, loaded.title);
+            autoPins = autoSpotsToSpatialPins(auto.pins);
+            autoGlossaryTerms = [...auto.glossaryTerms];
+            if (auto.extractedText) {
+              fullExtractedText = auto.extractedText.slice(0, MAX_STORED_EXTRACTED_TEXT);
+            }
+          } else if (loaded.kind === 'png' || loaded.kind === 'jpg' || loaded.kind === 'webp') {
+            const canvas = await renderDataUrlToOffscreenCanvas(loaded.dataUrl);
+            if (canvas) {
+              const auto = v2.extractAutoPinsFromCanvas(canvas, loaded.title);
+              autoPins = autoSpotsToSpatialPins(auto.pins);
+              autoGlossaryTerms = [...auto.glossaryTerms];
+            }
+          }
+        } catch {
+          // Safe fallback to single overview pin below if auto-pinner throws on malformed media
+        }
+
+        const extractedGlossary = extractDomainGlossary(
+          [loaded.title, fullExtractedText],
+          autoGlossaryTerms,
+        );
+
+        const fallbackPin: SpatialPin = {
           id: `pin_upload_${Date.now()}`,
           index: 1,
           x: 0.34,
           y: 0.44,
           radius: 0.14,
+          pageNumber: 1,
+          origin: 'manual',
           title: `${loaded.shortLabel} Overview`,
           summary:
             fullExtractedText.slice(0, 220) ||
@@ -787,11 +1124,15 @@ export function useWorkspaceStore() {
           annotations: [],
         };
 
+        const finalPins = autoPins.length > 0 ? autoPins : [fallbackPin];
         const newExhibit: ExhibitAsset = {
           id: exhibitId,
           shortLabel: loaded.shortLabel,
           title: loaded.title,
-          subtitle: 'Custom uploaded artifact with spatial ASL pins and editable domain glossary.',
+          subtitle:
+            autoPins.length > 0
+              ? `Auto-pinned ${loaded.kind.toUpperCase()} artifact (${autoPins.length} spatial pins across ${pageCount} ${pageCount === 1 ? 'page' : 'pages'}).`
+              : 'Custom uploaded artifact with spatial ASL pins and editable domain glossary.',
           sourceKind: 'custom',
           plateImage: loaded.dataUrl,
           plateAlt: `Uploaded diagram: ${loaded.title}`,
@@ -802,20 +1143,23 @@ export function useWorkspaceStore() {
           currentPage,
           sampleVideo: BUILTIN_EXHIBITS[0]!.sampleVideo,
           sampleLabel: 'Sample 18s PD ASL Clip',
+          threads: [],
           attribution: {
             author: 'User-Uploaded Artifact',
             license: 'Local browser workspace',
             date: new Date().toISOString().slice(0, 10),
           },
           glossary: extractedGlossary.length > 0 ? extractedGlossary : [loaded.shortLabel],
-          pins: [newPin],
+          pins: finalPins,
         };
 
-        commitExhibitMutation((prev) => [...prev, newExhibit], newExhibit.id, newPin.id);
+        commitExhibitMutation((prev) => [...prev, newExhibit], newExhibit.id, finalPins[0]!.id);
         setPoliteAnnouncement(
-          pageCount > 1
-            ? `Uploaded ${loaded.title} (${pageCount} pages, ${extractedGlossary.length} glossary terms).`
-            : `Uploaded ${loaded.title} with ${extractedGlossary.length} extracted glossary terms.`,
+          autoPins.length > 0
+            ? `Auto-pinned ${loaded.title} with ${autoPins.length} spatial pins and ${extractedGlossary.length} glossary terms.`
+            : pageCount > 1
+              ? `Uploaded ${loaded.title} (${pageCount} pages, ${extractedGlossary.length} glossary terms).`
+              : `Uploaded ${loaded.title} with ${extractedGlossary.length} extracted glossary terms.`,
         );
       } catch (err) {
         setAssertiveAnnouncement(
@@ -826,7 +1170,57 @@ export function useWorkspaceStore() {
     [commitExhibitMutation],
   );
 
-  // Multi-page PDF page stepper
+  const reextractAutoPins = useCallback(async () => {
+    if (activeExhibit.sourceKind !== 'custom') return;
+    const v2 = getV2Engines();
+    try {
+      let autoPins: SpatialPin[] = [];
+      const pdfBuf =
+        pdfBuffersRef.current.get(activeExhibit.id) ??
+        (await v2.deckStore.loadPdfBuffer?.(activeExhibit.id));
+      if (pdfBuf) {
+        pdfBuffersRef.current.set(activeExhibit.id, pdfBuf.slice(0));
+        const pdfDoc = await openPdfDocumentForAutoPin(pdfBuf);
+        try {
+          const auto = await v2.extractAutoPinsFromPdfDocument(pdfDoc, activeExhibit.title);
+          autoPins = autoSpotsToSpatialPins(auto.pins);
+        } finally {
+          await pdfDoc.destroy?.();
+        }
+      } else {
+        const svg = sanitizedSvgRef.current.get(activeExhibit.id);
+        if (svg) {
+          const auto = v2.extractAutoPinsFromSvg(svg, activeExhibit.title);
+          autoPins = autoSpotsToSpatialPins(auto.pins);
+        } else {
+          const canvas = await renderDataUrlToOffscreenCanvas(activeExhibit.plateImage);
+          if (canvas) {
+            const auto = v2.extractAutoPinsFromCanvas(canvas, activeExhibit.title);
+            autoPins = autoSpotsToSpatialPins(auto.pins);
+          }
+        }
+      }
+
+      if (autoPins.length === 0) {
+        setPoliteAnnouncement('No additional focal points detected for auto-pinning.');
+        return;
+      }
+
+      commitExhibitMutation(
+        (prev) =>
+          prev.map((e) => (e.id === activeExhibit.id ? { ...e, pins: autoPins } : e)),
+        activeExhibit.id,
+        autoPins[0]!.id,
+      );
+      setPoliteAnnouncement(`Re-extracted ${autoPins.length} spatial pins.`);
+    } catch (err) {
+      setAssertiveAnnouncement(
+        err instanceof Error ? `Auto-pin failed: ${err.message}` : 'Could not re-extract spatial pins.',
+      );
+    }
+  }, [activeExhibit, commitExhibitMutation]);
+
+  // Multi-page PDF page stepper (uses preserved IndexedDB ArrayBuffer even after reload + syncs visible pin)
   const selectPdfPage = useCallback(
     async (nextPage: number) => {
       const total = activeExhibit.pageCount ?? 1;
@@ -834,18 +1228,36 @@ export function useWorkspaceStore() {
       const clampedPage = Math.min(total, Math.max(1, Math.round(nextPage)));
       if (clampedPage === (activeExhibit.currentPage ?? 1)) return;
 
+      const selectFirstPinForPage = (pins: SpatialPin[], page: number) => {
+        const pagePins = pins.filter((p) => (p.pageNumber ?? 1) === page);
+        if (pagePins.length > 0 && !pagePins.some((p) => p.id === activePinIdRef.current)) {
+          setActivePinId(pagePins[0]!.id);
+        }
+      };
+
       const file = pdfFilesRef.current.get(activeExhibit.id);
-      if (!file) {
+      const cachedBuffer =
+        pdfBuffersRef.current.get(activeExhibit.id) ??
+        (await getV2Engines().deckStore.loadPdfBuffer?.(activeExhibit.id));
+
+      if (!file && !cachedBuffer) {
         setExhibits((prev) =>
           prev.map((e) => (e.id === activeExhibit.id ? { ...e, currentPage: clampedPage } : e)),
         );
+        selectFirstPinForPage(activeExhibit.pins, clampedPage);
         setPoliteAnnouncement(`Switched to page ${clampedPage} of ${total}.`);
         return;
       }
 
       try {
-        const loader = loadCustomArtifactFile as unknown as CustomArtifactLoaderWithPage;
-        const loaded = await loader(file, clampedPage);
+        const loaded = cachedBuffer
+          ? await loadCustomPdfPage(cachedBuffer, clampedPage, { filename: `${activeExhibit.title}.pdf` })
+          : await (loadCustomArtifactFile as unknown as CustomArtifactLoaderWithPage)(file!, clampedPage);
+
+        if ('pdfBuffer' in loaded && loaded.pdfBuffer) {
+          pdfBuffersRef.current.set(activeExhibit.id, loaded.pdfBuffer.slice(0));
+        }
+
         const pageText = (loaded.extractedText || '').slice(0, MAX_STORED_EXTRACTED_TEXT);
         setExhibits((prev) =>
           prev.map((e) =>
@@ -862,6 +1274,7 @@ export function useWorkspaceStore() {
               : e,
           ),
         );
+        selectFirstPinForPage(activeExhibit.pins, clampedPage);
         setPoliteAnnouncement(`Loaded page ${clampedPage} of ${loaded.pageCount ?? total}.`);
       } catch (err) {
         setAssertiveAnnouncement(
@@ -869,7 +1282,7 @@ export function useWorkspaceStore() {
         );
       }
     },
-    [activeExhibit.id, activeExhibit.pageCount, activeExhibit.currentPage],
+    [activeExhibit.id, activeExhibit.pageCount, activeExhibit.currentPage, activeExhibit.title, activeExhibit.pins],
   );
 
   // Webcam & Hearing Mic Management (webcam always gated behind explicit ConsentSheet!)
@@ -960,7 +1373,7 @@ export function useWorkspaceStore() {
           initialScript: activePin.signingScript,
           videoSource: source,
           sampleVideoUrl: activeExhibit.sampleVideo,
-          sampleVideoCrop: activeExhibit.id === 'noaa-lightning' ? 'noaa' : 'center',
+          sampleVideoCrop: activeExhibit.sampleVideo?.includes('noaa-lightning-asl') ? 'noaa' : 'center',
           webcamStream:
             targetMode === 'bidirectional' && source === 'webcam' ? webcamStreamRef.current : null,
           audioTrack: liveAudioTrack,
@@ -1398,9 +1811,9 @@ export function useWorkspaceStore() {
     }));
   }, []);
 
-  // Hearing Reply -> Spatial ASL Avatar Signing ONLY (never read hearing user's text backwards via TTS)
+  // Hearing Reply -> Spatial ASL Avatar Signing ONLY (+ optional Save to Pin Q&A Thread)
   const submitHearingReply = useCallback(
-    async (replyText: string) => {
+    async (replyText: string, options?: { saveToPinThread?: boolean }) => {
       const clean = replyText.trim();
       if (!clean) return;
       if (guardrail.blocked) {
@@ -1412,6 +1825,10 @@ export function useWorkspaceStore() {
       const check = evaluateSafetyGuardrail([clean]);
       if (check.blocked) {
         setAssertiveAnnouncement(`${check.title}: Blocked under ${check.policyClause}.`);
+        return;
+      }
+      if (BYOK_KEY_REGEX.test(clean) || EMBEDDED_BYOK_KEY_RE.test(clean)) {
+        setAssertiveAnnouncement('API keys cannot be sent in hearing replies.');
         return;
       }
       setHearingReplyDraft('');
@@ -1430,10 +1847,461 @@ export function useWorkspaceStore() {
           },
         ],
       }));
-      setPoliteAnnouncement('Sent hearing reply to the spatial ASL avatar.');
+
+      if (options?.saveToPinThread) {
+        const localMsg: PinThreadMessage = {
+          threadId: `thr_local_${Date.now()}`,
+          deckId: activeExhibit.cloudDeckId,
+          pinId: activePin.id,
+          authorRole: 'hearing_partner',
+          authorLabel: 'Hearing Partner',
+          language: targetLanguage,
+          bodyText: clean,
+          sourceModality: micActive ? 'asr_voice' : 'typed_reply',
+          slgSigned: true,
+          createdAtMs: Date.now(),
+        };
+        setExhibits((prev) =>
+          prev.map((e) =>
+            e.id === activeExhibit.id
+              ? { ...e, threads: [...(e.threads ?? []), localMsg] }
+              : e,
+          ),
+        );
+        if (activeExhibit.cloudDeckId) {
+          void getV2Engines()
+            .deckStore.postPinThread?.({
+              deckId: activeExhibit.cloudDeckId,
+              thread: {
+                pinId: localMsg.pinId,
+                authorRole: localMsg.authorRole,
+                authorLabel: localMsg.authorLabel,
+                language: localMsg.language,
+                bodyText: localMsg.bodyText,
+                sourceModality: localMsg.sourceModality,
+                slgSigned: true,
+              },
+            })
+            .catch(() => {});
+        }
+      }
+
+      setPoliteAnnouncement(
+        options?.saveToPinThread
+          ? 'Sent hearing reply to the spatial ASL avatar and saved to Pin Q&A.'
+          : 'Sent hearing reply to the spatial ASL avatar.',
+      );
+    },
+    [guardrail, activeExhibit.id, activeExhibit.cloudDeckId, activePin.id, targetLanguage, micActive],
+  );
+
+  // Interactive ASL Glossary Sign Chip (triggers immediate slg.3 signing, EULA §3.5 gated)
+  const signGlossaryTerm = useCallback(
+    async (term: string) => {
+      const clean = term.trim();
+      if (!clean) return;
+      if (guardrail.blocked) {
+        setAssertiveAnnouncement(
+          `${guardrail.title ?? 'Blocked domain'}: Glossary signing blocked under ${guardrail.policyClause}.`,
+        );
+        return;
+      }
+      const check = evaluateSafetyGuardrail([clean]);
+      if (check.blocked) {
+        setAssertiveAnnouncement(`${check.title}: Blocked under ${check.policyClause}.`);
+        return;
+      }
+
+      setActiveGlossaryTerm(clean);
+      if (glossaryClearTimerRef.current) clearTimeout(glossaryClearTimerRef.current);
+      glossaryClearTimerRef.current = setTimeout(() => {
+        setActiveGlossaryTerm(null);
+      }, 4200);
+
+      const script = `${clean}.`;
+      await getSightlineEngine().renderAvatarScript(script);
+      setEngineState((prev) => ({
+        ...prev,
+        slgState: 'signing',
+      }));
+      setPoliteAnnouncement(`Signing glossary term ${clean} on the spatial ASL avatar.`);
     },
     [guardrail],
   );
+
+  // Collaborative Per-Pin Q&A Thread Creation & Sign-on-Avatar
+  const addPinThreadMessage = useCallback(
+    async (params: {
+      pinId?: string;
+      authorRole: ThreadAuthorRole;
+      authorLabel: string;
+      bodyText: string;
+      sourceModality?: ThreadSourceModality;
+      signOnAvatar?: boolean;
+    }): Promise<boolean> => {
+      const bodyText = params.bodyText.trim();
+      const authorLabel = params.authorLabel.trim() || (
+        params.authorRole === 'deaf_signer'
+          ? 'Deaf Signer'
+          : params.authorRole === 'hearing_partner'
+            ? 'Hearing Partner'
+            : 'Curator'
+      );
+      if (!bodyText) return false;
+      if (
+        BYOK_KEY_REGEX.test(bodyText) ||
+        BYOK_KEY_REGEX.test(authorLabel) ||
+        EMBEDDED_BYOK_KEY_RE.test(bodyText) ||
+        EMBEDDED_BYOK_KEY_RE.test(authorLabel)
+      ) {
+        setAssertiveAnnouncement('API keys cannot be posted into pin Q&A threads.');
+        return false;
+      }
+      const check = evaluateSafetyGuardrail([authorLabel, bodyText]);
+      if (check.blocked) {
+        setAssertiveAnnouncement(`${check.title}: Blocked under ${check.policyClause}.`);
+        return false;
+      }
+
+      const targetPinId = params.pinId ?? activePin.id;
+      const sourceModality: ThreadSourceModality =
+        params.sourceModality ??
+        (params.authorRole === 'deaf_signer' ? 'slr_live' : 'typed_reply');
+      const localId = `thr_local_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const msg: PinThreadMessage = {
+        threadId: localId,
+        deckId: activeExhibit.cloudDeckId,
+        pinId: targetPinId,
+        authorRole: params.authorRole,
+        authorLabel: authorLabel.slice(0, 48),
+        language: targetLanguage,
+        bodyText: bodyText.slice(0, 1200),
+        sourceModality,
+        slgSigned: Boolean(params.signOnAvatar && !guardrail.blocked),
+        createdAtMs: Date.now(),
+      };
+
+      setExhibits((prev) =>
+        prev.map((e) =>
+          e.id === activeExhibit.id
+            ? { ...e, threads: [...(e.threads ?? []), msg] }
+            : e,
+        ),
+      );
+
+      if (params.signOnAvatar && !guardrail.blocked) {
+        await getSightlineEngine().renderAvatarScript(msg.bodyText);
+        setEngineState((prev) => ({ ...prev, slgState: 'signing' }));
+      }
+
+      if (activeExhibit.cloudDeckId) {
+        try {
+          const posted = await getV2Engines().deckStore.postPinThread?.({
+            deckId: activeExhibit.cloudDeckId,
+            thread: {
+              pinId: msg.pinId,
+              authorRole: msg.authorRole,
+              authorLabel: msg.authorLabel,
+              language: msg.language,
+              bodyText: msg.bodyText,
+              sourceModality: msg.sourceModality,
+              slgSigned: msg.slgSigned,
+            },
+          });
+          if (posted?.thread) {
+            setExhibits((prev) =>
+              prev.map((e) =>
+                e.id === activeExhibit.id
+                  ? {
+                      ...e,
+                      threads: (e.threads ?? []).map((t) =>
+                        t.threadId === localId ? posted.thread : t,
+                      ),
+                    }
+                  : e,
+              ),
+            );
+          }
+        } catch {
+          setPoliteAnnouncement('Saved Q&A message locally (cloud deck sync offline).');
+          return true;
+        }
+      }
+
+      setPoliteAnnouncement(
+        params.signOnAvatar
+          ? `Posted message from ${msg.authorLabel} and sent to ASL avatar.`
+          : `Posted message from ${msg.authorLabel} to Pin ${activePin.index} Q&A.`,
+      );
+      return true;
+    },
+    [activeExhibit.id, activeExhibit.cloudDeckId, activePin.id, activePin.index, targetLanguage, guardrail.blocked],
+  );
+
+  const signThreadMessage = useCallback(
+    async (message: PinThreadMessage) => {
+      if (guardrail.blocked) {
+        setAssertiveAnnouncement(
+          `${guardrail.title ?? 'Blocked domain'}: Avatar signing blocked under ${guardrail.policyClause}.`,
+        );
+        return;
+      }
+      const check = evaluateSafetyGuardrail([message.bodyText]);
+      if (check.blocked) {
+        setAssertiveAnnouncement(`${check.title}: Blocked under ${check.policyClause}.`);
+        return;
+      }
+      await getSightlineEngine().renderAvatarScript(message.bodyText);
+      setEngineState((prev) => ({
+        ...prev,
+        slgState: 'signing',
+        segments: [
+          {
+            id: `seg_thr_${message.threadId}`,
+            text: message.bodyText,
+            state: 'final',
+            source: 'avatar_script',
+            feedbackEligible: false,
+          },
+        ],
+      }));
+      setExhibits((prev) =>
+        prev.map((e) =>
+          e.id === activeExhibit.id
+            ? {
+                ...e,
+                threads: (e.threads ?? []).map((t) =>
+                  t.threadId === message.threadId ? { ...t, slgSigned: true } : t,
+                ),
+              }
+            : e,
+        ),
+      );
+      setPoliteAnnouncement(`Signing message from ${message.authorLabel} on the ASL avatar.`);
+    },
+    [guardrail, activeExhibit.id],
+  );
+
+  // Cloud Deck Publish (/?deck=<id>), JSON Backup Export, and .sightline.json Import
+  const publishActiveDeckToCloud = useCallback(async () => {
+    if (guardrail.blocked) {
+      setAssertiveAnnouncement(
+        `${guardrail.title ?? 'Blocked domain'}: Cloud deck publishing blocked under ${guardrail.policyClause}.`,
+      );
+      return { ok: false, error: guardrail.explanation };
+    }
+    setPublishingCloud(true);
+    try {
+      const deckStore = getV2Engines().deckStore;
+      const compacted = await deckStore.compactDeckForCloud?.(
+        activeExhibit,
+        activeExhibit.threads ?? [],
+      );
+      if (!compacted || !deckStore.publishCloudDeck) {
+        throw new Error('Cloud publishing engine unavailable.');
+      }
+
+      const initialThreads = (activeExhibit.threads ?? []).slice(0, 50).map((t) => ({
+        pinId: t.pinId,
+        authorRole: t.authorRole,
+        authorLabel: t.authorLabel,
+        language: t.language,
+        bodyText: t.bodyText,
+        aslGlossHint: t.aslGlossHint ?? null,
+        sourceModality: t.sourceModality,
+        slgSigned: t.slgSigned,
+      }));
+
+      const published = await deckStore.publishCloudDeck({
+        deck: compacted.deck,
+        deckId: activeExhibit.cloudDeckId,
+        initialThreads,
+      });
+
+      const origin = typeof window !== 'undefined' ? window.location.origin : '';
+      const shareUrl = `${origin}${published.sharePath.startsWith('/') ? published.sharePath : `/?deck=${published.deckId}`}`;
+      setLastShareUrl(shareUrl);
+
+      setExhibits((prev) =>
+        prev.map((e) =>
+          e.id === activeExhibit.id ? { ...e, cloudDeckId: published.deckId } : e,
+        ),
+      );
+
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(shareUrl).catch(() => {});
+      }
+
+      setPoliteAnnouncement(
+        compacted.usedSchematicFallback
+          ? `Copied cloud deck link (${published.deckId}) using lightweight schematic thumbnail.`
+          : `Copied shareable cloud link (${published.deckId}).`,
+      );
+      return { ok: true, shareUrl, deckId: published.deckId };
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Could not reach cloud deck API. Use Deck Backup (.json) for offline sharing.';
+      setAssertiveAnnouncement(msg);
+      return { ok: false, error: msg };
+    } finally {
+      setPublishingCloud(false);
+    }
+  }, [guardrail, activeExhibit]);
+
+  const exportActiveDeckJson = useCallback(() => {
+    const deckStore = getV2Engines().deckStore;
+    const raw = deckStore.serializeDeckFileV2?.(activeExhibit, activeExhibit.threads ?? []);
+    if (!raw) return;
+    const slug = activeExhibit.id.replace(/[^a-z0-9-]+/gi, '-').toLowerCase();
+    triggerFileDownload(
+      new Blob([raw], { type: 'application/json;charset=utf-8' }),
+      `sightline-${slug}.sightline.json`,
+    );
+    setPoliteAnnouncement('Exported Sightline Deck backup (.sightline.json).');
+  }, [activeExhibit]);
+
+  const importDeckJsonFile = useCallback(
+    async (file: File): Promise<boolean> => {
+      try {
+        const raw = await file.text();
+        const parsed = getV2Engines().deckStore.parseAndValidateDeckFileV2?.(raw);
+        if (!parsed || !parsed.ok || !parsed.deck) {
+          setAssertiveAnnouncement(parsed?.error ?? 'Could not import deck JSON file.');
+          return false;
+        }
+        const importedExhibit = cloudPayloadToExhibitAsset(
+          parsed.deck,
+          parsed.threads ?? [],
+        );
+        commitExhibitMutation(
+          (prev) => [...prev, importedExhibit],
+          importedExhibit.id,
+          importedExhibit.pins[0]!.id,
+        );
+        setPoliteAnnouncement(
+          `Imported deck ${importedExhibit.title} (${importedExhibit.pins.length} pins).`,
+        );
+        return true;
+      } catch (err) {
+        setAssertiveAnnouncement(
+          err instanceof Error ? `Deck import failed: ${err.message}` : 'Deck import failed.',
+        );
+        return false;
+      }
+    },
+    [commitExhibitMutation],
+  );
+
+  // Guided Spatial ASL Tour Controller wiring (live slg.render.done synced + Gate 18 hover/focus pause)
+  const selectPinRef = useRef(selectPin);
+  selectPinRef.current = selectPin;
+  const selectPdfPageRef = useRef(selectPdfPage);
+  selectPdfPageRef.current = selectPdfPage;
+
+  useEffect(() => {
+    const controller = getV2Engines().createTourController({
+      onActivateStep: async (step: TourStep) => {
+        const currentEx = exhibitsRef.current.find((e) => e.id === activeExhibitIdRef.current);
+        if (currentEx && (currentEx.pageCount ?? 1) > 1 && step.pageNumber !== (currentEx.currentPage ?? 1)) {
+          await selectPdfPageRef.current(step.pageNumber);
+        }
+        selectPinRef.current(step.pinId);
+      },
+      onStateChange: (snapshot) => {
+        setTourSnapshot(snapshot);
+      },
+      isLiveSlgActive: () =>
+        enginePhaseRef.current === 'active' || enginePhaseRef.current === 'admitted',
+    });
+    tourControllerRef.current = controller;
+
+    const unsubscribe = getSightlineEngine().subscribeSlgRenderDone?.((ev) => {
+      controller.notifySlgRenderDone(ev.status);
+    });
+
+    return () => {
+      unsubscribe?.();
+      controller.dispose();
+      if (tourControllerRef.current === controller) {
+        tourControllerRef.current = null;
+      }
+    };
+  }, []);
+
+  const tourSteps = useMemo<TourStep[]>(
+    () =>
+      activeExhibit.pins.map((pin) => ({
+        pinId: pin.id,
+        pinIndex: pin.index,
+        title: pin.title,
+        signingScript: pin.signingScript,
+        pageNumber: pin.pageNumber ?? 1,
+      })),
+    [activeExhibit.pins],
+  );
+
+  useEffect(() => {
+    tourControllerRef.current?.setSteps(tourSteps);
+  }, [tourSteps]);
+
+  useEffect(() => {
+    if (guardrail.blocked) {
+      tourControllerRef.current?.pause('guardrail');
+    }
+  }, [guardrail.blocked]);
+
+  const toggleTour = useCallback(() => {
+    if (guardrail.blocked) {
+      setAssertiveAnnouncement(
+        `${guardrail.title ?? 'Blocked domain'}: Guided Tour paused under ${guardrail.policyClause}.`,
+      );
+      return;
+    }
+    const ctrl = tourControllerRef.current;
+    if (!ctrl) return;
+    if (tourSnapshot.status === 'idle') {
+      const idx = Math.max(
+        0,
+        activeExhibit.pins.findIndex((p) => p.id === activePin.id),
+      );
+      ctrl.play(idx);
+      setPoliteAnnouncement(`Started Guided Tour at pin ${activePin.index}.`);
+    } else {
+      ctrl.toggle();
+    }
+  }, [guardrail, tourSnapshot.status, activeExhibit.pins, activePin.id, activePin.index]);
+
+  const nextTourStep = useCallback(() => {
+    tourControllerRef.current?.next();
+  }, []);
+
+  const prevTourStep = useCallback(() => {
+    tourControllerRef.current?.prev();
+  }, []);
+
+  const jumpToTourStep = useCallback((index: number) => {
+    tourControllerRef.current?.jumpTo(index);
+  }, []);
+
+  const setTourHoverFocusPaused = useCallback((paused: boolean) => {
+    tourControllerRef.current?.setHoverFocusPaused(paused);
+  }, []);
+
+  // Visual Attention Split Comparator toggle (Avatar popover Compare Legacy PiP)
+  const toggleCompareLegacyPip = useCallback(() => {
+    setCompareLegacyPip((prev) => {
+      const next = !prev;
+      setAvatarPlacementMode(next ? 'legacy_pip' : 'spatial');
+      setPoliteAnnouncement(
+        next
+          ? 'Enabled Legacy PiP comparison overlay showing real DOM eye-travel delta.'
+          : 'Returned to spatial safe-quadrant avatar anchoring.',
+      );
+      return next;
+    });
+  }, []);
 
   // 1-Tap POST /v1/feedback repair (strictly for eligible SLR seg_*; NEVER mutates exhibit activePin.signingScript)
   const submitSegmentFeedback = useCallback(
@@ -1557,11 +2425,19 @@ export function useWorkspaceStore() {
     exhibits,
     activeExhibit,
     activePin,
+    visiblePins,
+    activePinThreads,
     activeSegments,
     activeCaptionText,
     translatedCaption,
     translationOrigin,
     activeGlossaryHint,
+    activeGlossaryTerm,
+    tourSnapshot,
+    compareLegacyPip,
+    avatarPlacementMode,
+    publishingCloud,
+    lastShareUrl,
     guardrail,
     usageSummary,
     engineState,
@@ -1592,6 +2468,7 @@ export function useWorkspaceStore() {
 
     setTargetLanguage,
     setStageMode,
+    setAvatarPlacementMode,
     setDragAnchorEnabled,
     setAddPinMode,
     setPinDrawerOpen,
@@ -1610,7 +2487,9 @@ export function useWorkspaceStore() {
     setPinManualAnchor,
     addGlossaryTerm,
     removeGlossaryTerm,
+    signGlossaryTerm,
     importCustomArtifact,
+    reextractAutoPins,
     selectPdfPage,
     undo,
     redo,
@@ -1633,6 +2512,17 @@ export function useWorkspaceStore() {
     stopKaraokeTts,
     submitHearingReply,
     submitSegmentFeedback,
+    addPinThreadMessage,
+    signThreadMessage,
+    publishActiveDeckToCloud,
+    exportActiveDeckJson,
+    importDeckJsonFile,
+    toggleTour,
+    nextTourStep,
+    prevTourStep,
+    jumpToTourStep,
+    setTourHoverFocusPaused,
+    toggleCompareLegacyPip,
     saveByokKey,
     refreshUsageSummary,
     cycleCaptionScale,

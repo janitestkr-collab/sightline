@@ -5,10 +5,13 @@ import type { ExhibitAsset, SafeQuadrantLayout, SpatialPin } from '../state/type
 export interface ExhibitStageOverlayProps {
   exhibit: ExhibitAsset;
   activePin: SpatialPin;
+  visiblePins?: SpatialPin[];
   quadrant: SafeQuadrantLayout;
   addPinMode: boolean;
   compactMobile?: boolean;
+  compareLegacyPip?: boolean;
   avatarShoulderClient?: { x: number; y: number } | null;
+  legacyTargetClient?: { x: number; y: number } | null;
   onSelectPin: (pinId: string) => void;
   onMovePin: (pinId: string, x: number, y: number, commit: boolean) => void;
   onCreatePinAt: (x: number, y: number) => void;
@@ -74,15 +77,19 @@ function computeMobileTetherPath(
 export function ExhibitStageOverlay({
   exhibit,
   activePin,
+  visiblePins,
   quadrant,
   addPinMode,
   compactMobile = false,
+  compareLegacyPip = false,
   avatarShoulderClient = null,
+  legacyTargetClient = null,
   onSelectPin,
   onMovePin,
   onCreatePinAt,
   vectorAnnotations,
 }: ExhibitStageOverlayProps) {
+  const renderedPins = visiblePins && visiblePins.length > 0 ? visiblePins : exhibit.pins;
   const maskId = useId();
   const plateMaskId = useId();
   const plateGradId = useId();
@@ -90,6 +97,9 @@ export function ExhibitStageOverlay({
   const [draggingPinId, setDraggingPinId] = useState<string | null>(null);
   const dragMovedRef = useRef<boolean>(false);
   const [projectedShoulder, setProjectedShoulder] = useState<{ x: number; y: number } | null>(null);
+  const [projectedLegacyTarget, setProjectedLegacyTarget] = useState<{ x: number; y: number } | null>(
+    null,
+  );
 
   // Exact pointer-to-normalized conversion using SVG CTM inverse across meet/mobile viewBoxes
   const clientToNormalized = useCallback((clientX: number, clientY: number) => {
@@ -111,29 +121,52 @@ export function ExhibitStageOverlay({
     };
   }, []);
 
-  // Project exact desktop avatar near-shoulder DOM coordinates into SVG viewBox space (0px gap)
+  // Project exact desktop avatar near-shoulder & legacy PiP comparison DOM coordinates into SVG viewBox space
   useLayoutEffect(() => {
-    if (compactMobile || !avatarShoulderClient) {
+    if (compactMobile) {
       setProjectedShoulder(null);
+      setProjectedLegacyTarget(null);
       return;
     }
     const svg = svgRef.current;
     if (!svg || typeof svg.getScreenCTM !== 'function' || typeof DOMPoint === 'undefined') {
       setProjectedShoulder(null);
+      setProjectedLegacyTarget(null);
       return;
     }
     const ctm = svg.getScreenCTM();
     if (!ctm) {
       setProjectedShoulder(null);
+      setProjectedLegacyTarget(null);
       return;
     }
-    const pt = new DOMPoint(avatarShoulderClient.x, avatarShoulderClient.y).matrixTransform(
-      ctm.inverse(),
-    );
-    if (Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
-      setProjectedShoulder({ x: Math.round(pt.x), y: Math.round(pt.y) });
+    const inv = ctm.inverse();
+    if (avatarShoulderClient) {
+      const pt = new DOMPoint(avatarShoulderClient.x, avatarShoulderClient.y).matrixTransform(inv);
+      if (Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
+        setProjectedShoulder({ x: Math.round(pt.x), y: Math.round(pt.y) });
+      }
+    } else {
+      setProjectedShoulder(null);
     }
-  }, [compactMobile, avatarShoulderClient, activePin.id, quadrant.avatarX, quadrant.avatarY, quadrant.side]);
+    if (compareLegacyPip && legacyTargetClient) {
+      const lpt = new DOMPoint(legacyTargetClient.x, legacyTargetClient.y).matrixTransform(inv);
+      if (Number.isFinite(lpt.x) && Number.isFinite(lpt.y)) {
+        setProjectedLegacyTarget({ x: Math.round(lpt.x), y: Math.round(lpt.y) });
+      }
+    } else {
+      setProjectedLegacyTarget(null);
+    }
+  }, [
+    compactMobile,
+    compareLegacyPip,
+    avatarShoulderClient,
+    legacyTargetClient,
+    activePin.id,
+    quadrant.avatarX,
+    quadrant.avatarY,
+    quadrant.side,
+  ]);
 
   const handleStageClick = (e: React.MouseEvent<SVGSVGElement>) => {
     if (!addPinMode) return;
@@ -184,7 +217,7 @@ export function ExhibitStageOverlay({
   let tetherEndY: number;
 
   if (compactMobile) {
-    const mobileTether = computeMobileTetherPath(activePin, exhibit.pins);
+    const mobileTether = computeMobileTetherPath(activePin, renderedPins);
     tetherPath = mobileTether.path;
     tetherEndX = mobileTether.endX;
     tetherEndY = mobileTether.endY;
@@ -194,6 +227,9 @@ export function ExhibitStageOverlay({
     const elbowX = Math.round(pinPx + (tetherEndX - pinPx) * 0.36);
     tetherPath = `M ${pinPx} ${pinPy} L ${elbowX} ${tetherEndY} L ${tetherEndX} ${tetherEndY}`;
   }
+
+  const legacyLineEndX = projectedLegacyTarget ? projectedLegacyTarget.x : Math.round(0.86 * VIEW_W);
+  const legacyLineEndY = projectedLegacyTarget ? projectedLegacyTarget.y : Math.round(0.79 * VIEW_H);
 
   // Dark backing pill + legible callout label positioned cleanly clear of lightning & viewport edges
   const titleLen = activePin.title.length;
@@ -295,7 +331,7 @@ export function ExhibitStageOverlay({
         pointerEvents="none"
       />
 
-      {/* Single 1px #2997ff Sightline Tether connecting active pin to avatar near shoulder */}
+      {/* Single 1px #74b3ff Sightline Tether connecting active pin to avatar near shoulder */}
       <path className="exhibit-tether" d={tetherPath} />
       <circle
         cx={tetherEndX}
@@ -304,6 +340,25 @@ export function ExhibitStageOverlay({
         fill="var(--color-primary-on-dark)"
         pointerEvents="none"
       />
+
+      {/* Dashed Legacy PiP gaze-jump comparison line (strictly shown when Compare Legacy PiP is On) */}
+      {compareLegacyPip && !compactMobile ? (
+        <g pointerEvents="none" aria-hidden="true">
+          <line
+            className="exhibit-legacy-jump"
+            x1={pinPx}
+            y1={pinPy}
+            x2={legacyLineEndX}
+            y2={legacyLineEndY}
+          />
+          <circle
+            className="exhibit-legacy-jump-dot"
+            cx={legacyLineEndX}
+            cy={legacyLineEndY}
+            r="5"
+          />
+        </g>
+      ) : null}
 
       {/* Active pin floating concise callout label with crisp matte backing pill */}
       <g pointerEvents="none">
@@ -346,7 +401,7 @@ export function ExhibitStageOverlay({
       </g>
 
       {/* Clickable & draggable normalized spatial pins (>=44x44px hit target at 360px/390px/1440px) */}
-      {exhibit.pins.map((pin) => {
+      {renderedPins.map((pin) => {
         const cx = Math.round(pin.x * VIEW_W);
         const cy = Math.round(pin.y * VIEW_H);
         const isActive = pin.id === activePin.id;

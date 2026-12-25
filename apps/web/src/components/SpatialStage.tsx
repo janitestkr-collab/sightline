@@ -4,12 +4,16 @@ import {
   computePreviewSourceCrop,
 } from '../engine/live-adapter';
 import { AdaCapitolSvg } from '../exhibits/AdaCapitolSvg';
+import { DnaReplicationSvg } from '../exhibits/DnaReplicationSvg';
 import { ExhibitStageOverlay } from '../exhibits/ExhibitStageOverlay';
+import { JwstOpticsSvg } from '../exhibits/JwstOpticsSvg';
 import { NoaaLightningSvg } from '../exhibits/NoaaLightningSvg';
 import { WestWingPlanSvg } from '../exhibits/WestWingPlanSvg';
 import { computeWordDiff, getSightlineEngine, solveSafeQuadrant } from '../state/engine-bridge';
+import { getV2Engines } from '../state/v2-engine-registry';
 import type {
   AvatarAnchor,
+  AvatarPlacementMode,
   AvatarSubjectId,
   ContrastMode,
   EngineSessionSnapshot,
@@ -25,6 +29,7 @@ import {
   BackingIcon,
   CameraIcon,
   CheckIcon,
+  CompareIcon,
   EditIcon,
   MoveIcon,
   PinIcon,
@@ -38,6 +43,7 @@ import {
 export interface SpatialStageProps {
   exhibit: ExhibitAsset;
   activePin: SpatialPin;
+  visiblePins?: SpatialPin[];
   segments: TranscriptSegment[];
   stageMode: StageMode;
   videoSource: VideoSourceMode;
@@ -47,6 +53,8 @@ export interface SpatialStageProps {
   avatarScale: number;
   slgBacking: SlgBackingMode;
   contrastMode: ContrastMode;
+  compareLegacyPip?: boolean;
+  avatarPlacementMode?: AvatarPlacementMode;
   dragAnchorEnabled: boolean;
   addPinMode: boolean;
   manualSigningActive: boolean;
@@ -57,6 +65,8 @@ export interface SpatialStageProps {
   onCancelAddPin: () => void;
   onSetManualAnchor: (anchor: AvatarAnchor | null, commit?: boolean) => void;
   onToggleDragAnchor: () => void;
+  onToggleCompareLegacyPip?: () => void;
+  onSetAvatarPlacementMode?: (mode: AvatarPlacementMode) => void;
   onCycleAvatarScale: () => void;
   onCycleAvatarSubject: () => void;
   onToggleSlgBacking: () => void;
@@ -91,6 +101,7 @@ const AVATAR_LABELS: Record<AvatarSubjectId, string> = {
 export function SpatialStage({
   exhibit,
   activePin,
+  visiblePins,
   segments,
   stageMode,
   videoSource,
@@ -100,6 +111,8 @@ export function SpatialStage({
   avatarScale,
   slgBacking,
   contrastMode,
+  compareLegacyPip = false,
+  avatarPlacementMode = 'spatial',
   dragAnchorEnabled,
   addPinMode,
   manualSigningActive,
@@ -110,6 +123,8 @@ export function SpatialStage({
   onCancelAddPin,
   onSetManualAnchor,
   onToggleDragAnchor,
+  onToggleCompareLegacyPip,
+  onSetAvatarPlacementMode,
   onCycleAvatarScale,
   onCycleAvatarSubject,
   onToggleSlgBacking,
@@ -155,6 +170,9 @@ export function SpatialStage({
   const [biFeedbackSending, setBiFeedbackSending] = useState(false);
   const [biFeedbackNotice, setBiFeedbackNotice] = useState<string | null>(null);
   const [avatarShoulderClient, setAvatarShoulderClient] = useState<{ x: number; y: number } | null>(
+    null,
+  );
+  const [legacyTargetClient, setLegacyTargetClient] = useState<{ x: number; y: number } | null>(
     null,
   );
 
@@ -223,6 +241,8 @@ export function SpatialStage({
     engineState.sessionOrigin === 'local_preview' ||
     engineState.compositorTier !== 'preview';
 
+  const isNoaaSampleClip = Boolean(exhibit.sampleVideo?.includes('noaa-lightning-asl'));
+
   // Attach W3-B WebGL2 / Canvas2D alpha compositor refs cleanly
   useEffect(() => {
     const stageBgHex = contrastMode === 'theater' ? '#000000' : '#11151e';
@@ -232,7 +252,7 @@ export function SpatialStage({
       stageBgHex,
       {
         sampleVideoUrl: exhibit.sampleVideo,
-        sampleVideoCrop: exhibit.id === 'noaa-lightning' ? 'noaa' : 'center',
+        sampleVideoCrop: isNoaaSampleClip ? 'noaa' : 'center',
         highContrastBacking: slgBacking === 'solid',
       },
     );
@@ -246,60 +266,124 @@ export function SpatialStage({
     engineState.phase,
     engineState.sessionOrigin,
     exhibit.sampleVideo,
-    exhibit.id,
+    isNoaaSampleClip,
   ]);
 
   // GPU-composited transform placement anchored flush to stage floor (bottom: 0) on desktop
-  const avatarWidthPx = Math.round(quadrant.avatarW * stageDims.width);
-  const avatarHeightPx = Math.round(quadrant.avatarH * stageDims.height);
-  const avatarTranslateX = Math.round(quadrant.avatarX * stageDims.width);
-  const floorTopPx = Math.max(0, stageDims.height - avatarHeightPx);
-  const avatarTopPx = activePin.manualAvatarAnchor
+  const spatialAvatarWidthPx = Math.round(quadrant.avatarW * stageDims.width);
+  const spatialAvatarHeightPx = Math.round(quadrant.avatarH * stageDims.height);
+  const spatialAvatarTranslateX = Math.round(quadrant.avatarX * stageDims.width);
+  const spatialFloorTopPx = Math.max(0, stageDims.height - spatialAvatarHeightPx);
+  const spatialAvatarTopPx = activePin.manualAvatarAnchor
     ? Math.round(quadrant.avatarY * stageDims.height)
-    : floorTopPx;
+    : spatialFloorTopPx;
+
+  // Real DOM visual-attention split geometry (Gate 46a compliant: 0 fabricated metrics)
+  const attentionMetrics = useMemo(() => {
+    if (!compareLegacyPip || stageDims.width <= 0 || stageDims.height <= 0) return null;
+    const scale = Math.min(stageDims.width / 1600, stageDims.height / 900);
+    const drawW = 1600 * scale;
+    const drawH = 900 * scale;
+    const ox = (stageDims.width - drawW) / 2;
+    const oy = (stageDims.height - drawH) / 2;
+    const pinCenterPx = {
+      x: ox + activePin.x * drawW,
+      y: oy + activePin.y * drawH,
+    };
+    return getV2Engines().computeAttentionSplitMetrics({
+      stageRect: { x: 0, y: 0, width: stageDims.width, height: stageDims.height },
+      pinCenterPx,
+      spatialAvatarRectPx: {
+        x: spatialAvatarTranslateX,
+        y: spatialAvatarTopPx,
+        width: spatialAvatarWidthPx,
+        height: spatialAvatarHeightPx,
+      },
+    });
+  }, [
+    compareLegacyPip,
+    stageDims.width,
+    stageDims.height,
+    activePin.x,
+    activePin.y,
+    spatialAvatarTranslateX,
+    spatialAvatarTopPx,
+    spatialAvatarWidthPx,
+    spatialAvatarHeightPx,
+  ]);
+
+  const usingLegacyPipPlacement =
+    compareLegacyPip &&
+    avatarPlacementMode === 'legacy_pip' &&
+    !quadrant.dockedBelowStage &&
+    Boolean(attentionMetrics);
+
+  const avatarWidthPx = usingLegacyPipPlacement
+    ? Math.round(attentionMetrics!.legacyPipRectPx.width)
+    : spatialAvatarWidthPx;
+  const avatarHeightPx = usingLegacyPipPlacement
+    ? Math.round(attentionMetrics!.legacyPipRectPx.height)
+    : spatialAvatarHeightPx;
+  const avatarTranslateX = usingLegacyPipPlacement
+    ? Math.round(attentionMetrics!.legacyPipRectPx.x)
+    : spatialAvatarTranslateX;
+  const floorTopPx = Math.max(0, stageDims.height - avatarHeightPx);
+  const avatarTopPx = usingLegacyPipPlacement
+    ? Math.round(attentionMetrics!.legacyPipRectPx.y)
+    : spatialAvatarTopPx;
   const avatarTranslateY = avatarTopPx - floorTopPx;
 
-  // Compute exact desktop avatar near-shoulder client coordinate so SVG tether lands beside the near shoulder
+  // Compute exact desktop avatar near-shoulder & legacy PiP client coordinates for SVG overlays
   useLayoutEffect(() => {
     if (stageMode !== 'explore' || quadrant.dockedBelowStage || !stageBoxRef.current) {
       setAvatarShoulderClient(null);
+      setLegacyTargetClient(null);
       return;
     }
-    const updateShoulder = () => {
+    const updateAnchors = () => {
       const box = stageBoxRef.current?.getBoundingClientRect();
       if (!box || box.width <= 0 || box.height <= 0) return;
-      const avatarLeft = box.left + avatarTranslateX;
-      const avatarRight = avatarLeft + avatarWidthPx;
-      const avatarTop = box.top + avatarTopPx;
-      // Offset projected transparent slg.3 / curtain-keyed idle poster tether inward by 0.26 * width
-      // past transparent canvas padding so the #74b3ff dot lands right beside the near shoulder
+      const avatarLeft = box.left + spatialAvatarTranslateX;
+      const avatarRight = avatarLeft + spatialAvatarWidthPx;
+      const avatarTop = box.top + spatialAvatarTopPx;
       const transparentSigner =
         (showLiveCanvas && slgBacking === 'transparent') || (!showLiveCanvas && posterReady);
-      const insetPx = transparentSigner ? avatarWidthPx * 0.26 : 2;
+      const insetPx = transparentSigner ? spatialAvatarWidthPx * 0.26 : 2;
       const shoulderX =
         quadrant.side === 'right' ? avatarLeft + insetPx : avatarRight - insetPx;
-      const shoulderY = avatarTop + avatarHeightPx * 0.36;
+      const shoulderY = avatarTop + spatialAvatarHeightPx * 0.36;
       setAvatarShoulderClient({ x: shoulderX, y: shoulderY });
+
+      if (compareLegacyPip && attentionMetrics) {
+        setLegacyTargetClient({
+          x: box.left + attentionMetrics.legacyTargetPx.x,
+          y: box.top + attentionMetrics.legacyTargetPx.y,
+        });
+      } else {
+        setLegacyTargetClient(null);
+      }
     };
-    updateShoulder();
-    window.addEventListener('scroll', updateShoulder, { passive: true });
-    window.addEventListener('resize', updateShoulder, { passive: true });
+    updateAnchors();
+    window.addEventListener('scroll', updateAnchors, { passive: true });
+    window.addEventListener('resize', updateAnchors, { passive: true });
     return () => {
-      window.removeEventListener('scroll', updateShoulder);
-      window.removeEventListener('resize', updateShoulder);
+      window.removeEventListener('scroll', updateAnchors);
+      window.removeEventListener('resize', updateAnchors);
     };
   }, [
     stageMode,
     exhibit.id,
     quadrant.dockedBelowStage,
     quadrant.side,
-    avatarTranslateX,
-    avatarTopPx,
-    avatarWidthPx,
-    avatarHeightPx,
+    spatialAvatarTranslateX,
+    spatialAvatarTopPx,
+    spatialAvatarWidthPx,
+    spatialAvatarHeightPx,
     showLiveCanvas,
     posterReady,
     slgBacking,
+    compareLegacyPip,
+    attentionMetrics,
     stageDims.width,
     stageDims.height,
   ]);
@@ -345,7 +429,7 @@ export function SpatialStage({
       const ctx = canvas.getContext('2d', { willReadFrequently: applyCurtainKey });
       if (!ctx) return false;
 
-      const cropMode = exhibit.id === 'noaa-lightning' ? 'noaa' : 'center';
+      const cropMode = isNoaaSampleClip ? 'noaa' : 'center';
       const crop = computePreviewSourceCrop(
         vid.videoWidth,
         vid.videoHeight,
@@ -395,7 +479,7 @@ export function SpatialStage({
       }
       return true;
     },
-    [exhibit.id, quadrant.dockedBelowStage],
+    [isNoaaSampleClip, quadrant.dockedBelowStage],
   );
 
   // Prime a crisp mid-signing still poster frame of the idle Public Domain ASL preview (avoid dark empty box)
@@ -966,13 +1050,17 @@ export function SpatialStage({
   }
 
   // Explore Mode — Dark Museum Stage + Transparent/Solid WebGL2 Avatar Stage (Shot A & Shot C)
+  const pagePins = visiblePins && visiblePins.length > 0 ? visiblePins : exhibit.pins;
   const overlayProps = {
     exhibit,
     activePin,
+    visiblePins: pagePins,
     quadrant,
     addPinMode,
     compactMobile,
+    compareLegacyPip,
     avatarShoulderClient,
+    legacyTargetClient,
     onSelectPin,
     onMovePin,
     onCreatePinAt,
@@ -1017,7 +1105,7 @@ export function SpatialStage({
                 ref={samplePreviewVideoRef}
                 key={exhibit.sampleVideo}
                 poster={DARK_STAGE_POSTER}
-                className={`avatar-preview-video${exhibit.id === 'noaa-lightning' ? ' is-noaa-crop' : ''}${posterReady ? ' is-canvas-backed' : ''}`}
+                className={`avatar-preview-video${isNoaaSampleClip ? ' is-noaa-crop' : ''}${posterReady ? ' is-canvas-backed' : ''}`}
                 src={exhibit.sampleVideo}
                 playsInline
                 muted
@@ -1101,7 +1189,7 @@ export function SpatialStage({
                 Prev
               </button>
               <span className="stage-stepper-label tabular-nums">
-                Page {currentPage} / {pageCount}
+                Page {currentPage} / {pageCount} ({pagePins.length} pins)
               </span>
               <button
                 type="button"
@@ -1115,6 +1203,41 @@ export function SpatialStage({
             </div>
           ) : null}
 
+          {/* Real DOM Saccade Pixel Reduction HUD (strictly visible when Compare Legacy PiP is On) */}
+          {compareLegacyPip && attentionMetrics ? (
+            <div
+              className={`saccade-compare-hud${pageCount > 1 ? ' is-below-stepper' : ''}`}
+              role="region"
+              aria-label="Visual attention split comparison"
+            >
+              <div className="saccade-mode-toggle" role="group" aria-label="Avatar placement mode">
+                <button
+                  type="button"
+                  className="saccade-mode-btn"
+                  aria-pressed={avatarPlacementMode === 'spatial'}
+                  onClick={() => onSetAvatarPlacementMode?.('spatial')}
+                >
+                  Spatial
+                </button>
+                <button
+                  type="button"
+                  className="saccade-mode-btn"
+                  aria-pressed={avatarPlacementMode === 'legacy_pip'}
+                  onClick={() => onSetAvatarPlacementMode?.('legacy_pip')}
+                >
+                  Legacy PiP
+                </button>
+              </div>
+              <span className="saccade-delta-readout tabular-nums">
+                {attentionMetrics.savedPixelsPx > 0
+                  ? `-${attentionMetrics.savedPixelsPx} px (${attentionMetrics.reductionPercent}% less travel)`
+                  : attentionMetrics.savedPixelsPx === 0
+                    ? `0 px (${attentionMetrics.spatialVisualAngleDeg} deg equal)`
+                    : `+${Math.abs(attentionMetrics.savedPixelsPx)} px (${attentionMetrics.spatialVisualAngleDeg} deg vs ${attentionMetrics.legacyVisualAngleDeg} deg)`}
+              </span>
+            </div>
+          ) : null}
+
           {/* Interactive Museum Exhibit SVG Overlay Stage */}
           {exhibit.id === 'noaa-lightning' ? (
             <NoaaLightningSvg {...overlayProps} />
@@ -1122,14 +1245,34 @@ export function SpatialStage({
             <WestWingPlanSvg {...overlayProps} />
           ) : exhibit.id === 'ada-capitol' ? (
             <AdaCapitolSvg {...overlayProps} />
+          ) : exhibit.id === 'jwst-optics' ? (
+            <JwstOpticsSvg {...overlayProps} />
+          ) : exhibit.id === 'dna-replication' ? (
+            <DnaReplicationSvg {...overlayProps} />
           ) : (
             <ExhibitStageOverlay {...overlayProps} />
           )}
 
+          {/* Spatial anchor ghost outline when Compare Legacy PiP moves avatar to bottom-right */}
+          {usingLegacyPipPlacement ? (
+            <div
+              className="spatial-anchor-ghost"
+              aria-hidden="true"
+              style={{
+                width: `${spatialAvatarWidthPx}px`,
+                height: `${spatialAvatarHeightPx}px`,
+                transform: `translate3d(${spatialAvatarTranslateX}px, ${spatialAvatarTopPx - spatialFloorTopPx}px, 0)`,
+              }}
+            >
+              <span className="spatial-ghost-label">Spatial Safe Quadrant</span>
+            </div>
+          ) : null}
+
           {/* Desktop Safe-Quadrant Transparent / Solid WebGL2 Avatar Stage */}
           {!quadrant.dockedBelowStage ? (
             <div
-              className={`avatar-stage-anchor${dragAnchorEnabled ? ' is-drag-enabled' : ''}${draggingAvatar ? ' is-dragging' : ''}`}
+              className={`avatar-stage-anchor${dragAnchorEnabled ? ' is-drag-enabled' : ''}${draggingAvatar ? ' is-dragging' : ''}${usingLegacyPipPlacement ? ' is-legacy-pip' : ''}`}
+              data-placement={usingLegacyPipPlacement ? 'legacy_pip' : 'spatial'}
               style={{
                 width: `${avatarWidthPx}px`,
                 height: `${avatarHeightPx}px`,
@@ -1234,6 +1377,22 @@ export function SpatialStage({
                     {slgBacking === 'solid' ? 'On' : 'Off'}
                   </span>
                 </button>
+
+                {onToggleCompareLegacyPip ? (
+                  <button
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={compareLegacyPip}
+                    className="stage-popover-item"
+                    onClick={onToggleCompareLegacyPip}
+                  >
+                    <CompareIcon size={16} />
+                    <span>Compare Legacy PiP</span>
+                    <span className="stage-popover-val">
+                      {compareLegacyPip ? 'On' : 'Off'}
+                    </span>
+                  </button>
+                ) : null}
 
                 <button
                   type="button"

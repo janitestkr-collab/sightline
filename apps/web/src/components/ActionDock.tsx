@@ -25,11 +25,15 @@ export interface ActionDockProps {
   micActive: boolean;
   byokKey: string | null;
   guardrailBlocked: boolean;
+  publishingCloud?: boolean;
+  lastShareUrl?: string | null;
   onAskInAsl: () => void;
   onToggleReplyTray: () => void;
   onToggleMic: () => void;
   onChangeReplyDraft: (value: string) => void;
-  onSubmitHearingReply: (text: string) => void;
+  onSubmitHearingReply: (text: string, options?: { saveToPinThread?: boolean }) => void;
+  onShareCloudLink?: () => Promise<{ ok: boolean; shareUrl?: string }>;
+  onExportDeckJson?: () => void;
   onAnnounce: (msg: string) => void;
 }
 
@@ -97,17 +101,23 @@ export function ActionDock({
   micActive,
   byokKey,
   guardrailBlocked,
+  publishingCloud = false,
+  lastShareUrl = null,
   onAskInAsl,
   onToggleReplyTray,
   onToggleMic,
   onChangeReplyDraft,
   onSubmitHearingReply,
+  onShareCloudLink,
+  onExportDeckJson,
   onAnnounce,
 }: ActionDockProps) {
   const exportWrapRef = useRef<HTMLDivElement | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
   const [exportingMp3, setExportingMp3] = useState(false);
   const [exportingHtml, setExportingHtml] = useState(false);
+  const [shareCopied, setShareCopied] = useState(false);
+  const [saveToPinQa, setSaveToPinQa] = useState(true);
   const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
     typeof window !== 'undefined' && typeof window.matchMedia === 'function'
       ? window.matchMedia('(max-width: 833px)').matches
@@ -218,6 +228,21 @@ export function ActionDock({
     }
   };
 
+  const handleShareCloud = async () => {
+    if (!onShareCloudLink) return;
+    const res = await onShareCloudLink();
+    if (res.ok) {
+      setShareCopied(true);
+      setTimeout(() => setShareCopied(false), 3200);
+    }
+    setExportOpen(false);
+  };
+
+  const handleExportDeckJson = () => {
+    onExportDeckJson?.();
+    setExportOpen(false);
+  };
+
   return (
     <section className="action-dock" aria-label="Primary communication actions">
       <div className="action-dock-pill">
@@ -260,7 +285,46 @@ export function ActionDock({
           </button>
 
           {exportOpen ? (
-            <div className="export-popover" role="menu" aria-label="Export formats">
+            <div className="export-popover" role="menu" aria-label="Export and share formats">
+              {onShareCloudLink ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="export-menu-item"
+                  disabled={publishingCloud || guardrailBlocked}
+                  onClick={() => void handleShareCloud()}
+                >
+                  <span className="export-item-title">
+                    {publishingCloud ? 'Sharing…' : 'Share Cloud Link'}
+                  </span>
+                  <span className="export-item-sub">
+                    {shareCopied ? 'Copied' : lastShareUrl ? 'Update' : 'URL'}
+                  </span>
+                </button>
+              ) : null}
+              <button
+                type="button"
+                role="menuitem"
+                className="export-menu-item"
+                disabled={exportingHtml}
+                onClick={() => void handleExportHtml()}
+              >
+                <span className="export-item-title">
+                  {exportingHtml ? 'Packaging…' : 'Interactive Player (.html)'}
+                </span>
+                <span className="export-item-sub">Offline</span>
+              </button>
+              {onExportDeckJson ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="export-menu-item"
+                  onClick={handleExportDeckJson}
+                >
+                  <span className="export-item-title">Deck Backup (.json)</span>
+                  <span className="export-item-sub">JSON</span>
+                </button>
+              ) : null}
               <button type="button" role="menuitem" className="export-menu-item" onClick={handleExportVtt}>
                 <span className="export-item-title">Captions (.vtt)</span>
                 <span className="export-item-sub">WebVTT</span>
@@ -277,31 +341,19 @@ export function ActionDock({
                 </span>
                 <span className="export-item-sub">TTS</span>
               </button>
-              <button
-                type="button"
-                role="menuitem"
-                className="export-menu-item"
-                disabled={exportingHtml}
-                onClick={() => void handleExportHtml()}
-              >
-                <span className="export-item-title">
-                  {exportingHtml ? 'Packaging…' : 'Archive (.html)'}
-                </span>
-                <span className="export-item-sub">Braille</span>
-              </button>
             </div>
           ) : null}
         </div>
       </div>
 
-      {/* Inline Hearing Reply Tray — supports live asr.1 Mic toggle AND typed avatar signing */}
+      {/* Inline Hearing Reply Tray: supports live asr.1 Mic toggle, typed signing, and Save to Pin Q&A */}
       {replyTrayOpen ? (
         <div className="reply-tray">
           <form
             className="reply-tray-card"
             onSubmit={(e) => {
               e.preventDefault();
-              onSubmitHearingReply(hearingReplyDraft);
+              onSubmitHearingReply(hearingReplyDraft, { saveToPinThread: saveToPinQa });
             }}
           >
             <button
@@ -331,6 +383,16 @@ export function ActionDock({
               onChange={(e) => onChangeReplyDraft(e.target.value)}
               required
             />
+            <label htmlFor="hearing-save-qa" className="reply-save-qa-label">
+              <input
+                id="hearing-save-qa"
+                type="checkbox"
+                className="reply-save-qa-checkbox"
+                checked={saveToPinQa}
+                onChange={(e) => setSaveToPinQa(e.target.checked)}
+              />
+              <span>Save to Pin Q&amp;A</span>
+            </label>
             <button type="submit" className="utility-commit-btn" disabled={guardrailBlocked}>
               Sign on Avatar
             </button>
