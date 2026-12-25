@@ -1,6 +1,6 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { ExhibitAsset } from '../state/types';
-import { CheckIcon, UploadIcon } from './Icons';
+import { CheckIcon, EditIcon, TrashIcon, UploadIcon } from './Icons';
 
 export interface ExhibitLibraryPopoverProps {
   open: boolean;
@@ -8,6 +8,8 @@ export interface ExhibitLibraryPopoverProps {
   activeExhibitId: string;
   triggerRef: React.RefObject<HTMLButtonElement | null>;
   onSelectExhibit: (id: string) => void;
+  onDeleteCustomExhibit?: (id: string) => void;
+  onRenameCustomExhibit?: (id: string, title: string) => void;
   onImportDeckClick: () => void;
   onClose: () => void;
 }
@@ -18,16 +20,27 @@ export function ExhibitLibraryPopover({
   activeExhibitId,
   triggerRef,
   onSelectExhibit,
+  onDeleteCustomExhibit,
+  onRenameCustomExhibit,
   onImportDeckClick,
   onClose,
 }: ExhibitLibraryPopoverProps) {
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setRenamingId(null);
+      return;
+    }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
+        if (renamingId) {
+          setRenamingId(null);
+          return;
+        }
         onClose();
         triggerRef.current?.focus();
       }
@@ -48,7 +61,7 @@ export function ExhibitLibraryPopover({
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('pointerdown', onPointerDown);
     };
-  }, [open, onClose, triggerRef]);
+  }, [open, onClose, triggerRef, renamingId]);
 
   if (!open) return null;
 
@@ -56,9 +69,11 @@ export function ExhibitLibraryPopover({
   const customDecks = exhibits.filter((e) => e.sourceKind === 'custom');
 
   const handleMenuKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement)?.tagName === 'INPUT') return;
     if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
     const items = Array.from(
-      menuRef.current?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? [],
+      menuRef.current?.querySelectorAll<HTMLButtonElement>('button[role^="menuitem"]:not(:disabled)') ??
+        [],
     );
     if (items.length === 0) return;
     e.preventDefault();
@@ -125,32 +140,103 @@ export function ExhibitLibraryPopover({
             {customDecks.map((item) => {
               const selected = item.id === activeExhibitId;
               const pageSuffix = (item.pageCount ?? 1) > 1 ? ` / ${item.pageCount}p` : '';
+              const isRenaming = renamingId === item.id;
               return (
-                <button
-                  key={item.id}
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={selected}
-                  className="library-menu-item"
-                  data-selected={selected ? 'true' : 'false'}
-                  onClick={() => {
-                    onSelectExhibit(item.id);
-                    onClose();
-                  }}
-                >
-                  <span className="library-item-check" aria-hidden="true">
-                    {selected ? <CheckIcon size={14} /> : null}
-                  </span>
-                  <span className="library-item-copy">
-                    <span className="library-item-title">{item.shortLabel}</span>
-                    <span className="library-item-sub">
-                      {item.cloudDeckId ? `Shared (${item.cloudDeckId})` : item.title}
-                    </span>
-                  </span>
-                  <span className="library-item-meta tabular-nums">
-                    {item.pins.length} pins{pageSuffix}
-                  </span>
-                </button>
+                <div key={item.id} className="library-custom-row">
+                  {isRenaming && onRenameCustomExhibit ? (
+                    <form
+                      className="library-rename-form"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        if (renameDraft.trim()) {
+                          onRenameCustomExhibit(item.id, renameDraft.trim());
+                        }
+                        setRenamingId(null);
+                      }}
+                    >
+                      <label htmlFor={`rename-deck-${item.id}`} className="visually-hidden">
+                        Rename deck {item.title}
+                      </label>
+                      <input
+                        id={`rename-deck-${item.id}`}
+                        type="text"
+                        className="form-input library-rename-input"
+                        value={renameDraft}
+                        maxLength={120}
+                        autoFocus
+                        onChange={(e) => setRenameDraft(e.target.value)}
+                      />
+                      <button type="submit" className="btn-pearl library-inline-action">
+                        Save
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-pearl library-inline-action"
+                        onClick={() => setRenamingId(null)}
+                      >
+                        Cancel
+                      </button>
+                    </form>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={selected}
+                        className="library-menu-item"
+                        data-selected={selected ? 'true' : 'false'}
+                        onClick={() => {
+                          onSelectExhibit(item.id);
+                          onClose();
+                        }}
+                      >
+                        <span className="library-item-check" aria-hidden="true">
+                          {selected ? <CheckIcon size={14} /> : null}
+                        </span>
+                        <span className="library-item-copy">
+                          <span className="library-item-title">{item.shortLabel}</span>
+                          <span className="library-item-sub">
+                            {item.cloudDeckId ? `Shared (${item.cloudDeckId})` : item.title}
+                          </span>
+                        </span>
+                        <span className="library-item-meta tabular-nums">
+                          {item.pins.length} pins{pageSuffix}
+                        </span>
+                      </button>
+                      {onRenameCustomExhibit || onDeleteCustomExhibit ? (
+                        <div className="library-row-actions">
+                          {onRenameCustomExhibit ? (
+                            <button
+                              type="button"
+                              className="library-icon-btn"
+                              aria-label={`Rename custom deck ${item.shortLabel}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setRenamingId(item.id);
+                                setRenameDraft(item.title);
+                              }}
+                            >
+                              <EditIcon size={14} />
+                            </button>
+                          ) : null}
+                          {onDeleteCustomExhibit ? (
+                            <button
+                              type="button"
+                              className="library-icon-btn is-danger"
+                              aria-label={`Delete custom deck ${item.shortLabel}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onDeleteCustomExhibit(item.id);
+                              }}
+                            >
+                              <TrashIcon size={14} />
+                            </button>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </>
+                  )}
+                </div>
               );
             })}
           </div>

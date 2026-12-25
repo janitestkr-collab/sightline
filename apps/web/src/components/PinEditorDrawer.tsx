@@ -13,14 +13,17 @@ import {
   RedoIcon,
   ResetIcon,
   SigningHandIcon,
+  TrashIcon,
   UndoIcon,
 } from './Icons';
 
 export interface PinEditorDrawerProps {
   open: boolean;
+  initialTab?: 'edit' | 'qa';
   exhibit: ExhibitAsset;
   activePin: SpatialPin;
   activePinThreads?: PinThreadMessage[];
+  pdfThumbnails?: Record<number, string>;
   activeGlossaryHint: string;
   guardrailBlocked?: boolean;
   publishingCloud?: boolean;
@@ -36,6 +39,8 @@ export interface PinEditorDrawerProps {
     recordHistory?: boolean | 'debounced',
   ) => void;
   onDeletePin: (pinId: string) => void;
+  onDeleteCustomExhibit?: (exhibitId: string) => void;
+  onRenameCustomExhibit?: (exhibitId: string, title: string) => void;
   onResetAnchor: () => void;
   onAddGlossaryTerm: (term: string) => void;
   onRemoveGlossaryTerm: (term: string) => void;
@@ -80,9 +85,11 @@ const MODALITY_LABELS: Record<string, string> = {
 
 export function PinEditorDrawer({
   open,
+  initialTab = 'edit',
   exhibit,
   activePin,
   activePinThreads = [],
+  pdfThumbnails,
   activeGlossaryHint,
   guardrailBlocked = false,
   publishingCloud = false,
@@ -94,6 +101,8 @@ export function PinEditorDrawer({
   onStartAddPin,
   onUpdatePin,
   onDeletePin,
+  onDeleteCustomExhibit,
+  onRenameCustomExhibit,
   onResetAnchor,
   onAddGlossaryTerm,
   onRemoveGlossaryTerm,
@@ -112,11 +121,23 @@ export function PinEditorDrawer({
 }: PinEditorDrawerProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const jsonFileInputRef = useRef<HTMLInputElement | null>(null);
+  const editTabRef = useRef<HTMLButtonElement | null>(null);
+  const qaTabRef = useRef<HTMLButtonElement | null>(null);
+  const [activeTab, setActiveTab] = useState<'edit' | 'qa'>(initialTab);
+  const [deckRenameDraft, setDeckRenameDraft] = useState(exhibit.title);
   const [newTerm, setNewTerm] = useState('');
   const [threadRole, setThreadRole] = useState<ThreadAuthorRole>('deaf_signer');
   const [threadAuthor, setThreadAuthor] = useState('');
   const [threadDraft, setThreadDraft] = useState('');
   const [postingThread, setPostingThread] = useState(false);
+
+  useEffect(() => {
+    setActiveTab(initialTab);
+  }, [initialTab, open]);
+
+  useEffect(() => {
+    setDeckRenameDraft(exhibit.title);
+  }, [exhibit.id, exhibit.title]);
 
   // Native <dialog>.showModal() with top-layer focus trap, scroll containment, and automatic focus restore
   useEffect(() => {
@@ -159,6 +180,23 @@ export function PinEditorDrawer({
 
   const pageCount = exhibit.pageCount ?? 1;
   const currentPage = exhibit.currentPage ?? 1;
+  const totalDeckThreads = (exhibit.threads ?? []).length;
+
+  const handleTabKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft' || e.key === 'Home' || e.key === 'End') {
+      e.preventDefault();
+      const next =
+        e.key === 'Home'
+          ? 'edit'
+          : e.key === 'End'
+            ? 'qa'
+            : activeTab === 'edit'
+              ? 'qa'
+              : 'edit';
+      setActiveTab(next);
+      (next === 'edit' ? editTabRef : qaTabRef).current?.focus();
+    }
+  };
 
   return (
     <dialog
@@ -185,7 +223,51 @@ export function PinEditorDrawer({
           </button>
         </div>
 
+        {/* Mandate #5: Top-level Edit Pin | Q&A (N) tabs so Pin Q&A is 1 click at y=0 (never buried 1,563px down) */}
+        <div
+          className="drawer-tablist"
+          role="tablist"
+          aria-label="Pin Studio sections"
+          onKeyDown={handleTabKeyDown}
+        >
+          <button
+            ref={editTabRef}
+            id="pin-studio-tab-edit"
+            type="button"
+            role="tab"
+            className="drawer-tab-btn"
+            aria-selected={activeTab === 'edit'}
+            tabIndex={activeTab === 'edit' ? 0 : -1}
+            onClick={() => setActiveTab('edit')}
+          >
+            Edit Pin
+          </button>
+          <button
+            ref={qaTabRef}
+            id="pin-studio-tab-qa"
+            type="button"
+            role="tab"
+            className="drawer-tab-btn"
+            aria-selected={activeTab === 'qa'}
+            tabIndex={activeTab === 'qa' ? 0 : -1}
+            onClick={() => setActiveTab('qa')}
+          >
+            <MessageIcon size={15} />
+            <span>
+              Q&amp;A ({activePinThreads.length}
+              {totalDeckThreads > activePinThreads.length ? ` / ${totalDeckThreads}` : ''})
+            </span>
+          </button>
+        </div>
+
         <div className="pin-drawer-body">
+          {/* Tab Panel 1: Edit Pin, Workspace History, PDF Thumbnails & Glossary */}
+          <div
+            role="tabpanel"
+            aria-labelledby="pin-studio-tab-edit"
+            hidden={activeTab !== 'edit'}
+            className="drawer-tabpanel"
+          >
           {/* History Controls + Cloud Share & JSON Import/Export */}
           <div className="drawer-section">
             <h3 className="drawer-section-heading">Workspace History &amp; Sharing</h3>
@@ -216,7 +298,47 @@ export function PinEditorDrawer({
                   <span>Reset Exhibit</span>
                 </button>
               ) : null}
+              {exhibit.sourceKind === 'custom' && onDeleteCustomExhibit ? (
+                <button
+                  type="button"
+                  className="btn-quiet-danger"
+                  onClick={() => {
+                    onDeleteCustomExhibit(exhibit.id);
+                    dialogRef.current?.close();
+                  }}
+                >
+                  <TrashIcon size={15} />
+                  <span>Delete Deck</span>
+                </button>
+              ) : null}
             </div>
+
+            {exhibit.sourceKind === 'custom' && onRenameCustomExhibit ? (
+              <form
+                className="glossary-add-row"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (deckRenameDraft.trim()) {
+                    onRenameCustomExhibit(exhibit.id, deckRenameDraft.trim());
+                  }
+                }}
+              >
+                <label htmlFor="custom-deck-rename-input" className="visually-hidden">
+                  Rename custom deck
+                </label>
+                <input
+                  id="custom-deck-rename-input"
+                  type="text"
+                  className="form-input"
+                  value={deckRenameDraft}
+                  maxLength={120}
+                  onChange={(e) => setDeckRenameDraft(e.target.value)}
+                />
+                <button type="submit" className="btn-pearl">
+                  Rename
+                </button>
+              </form>
+            ) : null}
 
             {onShareCloudLink || onExportDeckJson || onImportDeckJson ? (
               <div className="history-bar">
@@ -296,6 +418,30 @@ export function PinEditorDrawer({
                   Next Page
                 </button>
               </div>
+              <div className="pdf-thumb-strip is-drawer" role="navigation" aria-label="PDF page thumbnails">
+                {Array.from({ length: Math.min(pageCount, 12) }, (_, idx) => {
+                  const pNum = idx + 1;
+                  const thumbSrc = pdfThumbnails?.[pNum];
+                  const pagePinCount = exhibit.pins.filter((p) => (p.pageNumber ?? 1) === pNum).length;
+                  return (
+                    <button
+                      key={pNum}
+                      type="button"
+                      className="pdf-thumb-btn"
+                      aria-current={pNum === currentPage ? 'page' : undefined}
+                      aria-label={`Page ${pNum} (${pagePinCount} pins)`}
+                      onClick={() => onSelectPdfPage(pNum)}
+                    >
+                      {thumbSrc ? (
+                        <img src={thumbSrc} alt="" className="pdf-thumb-img" />
+                      ) : (
+                        <span className="pdf-thumb-placeholder tabular-nums">P{pNum}</span>
+                      )}
+                      <span className="pdf-thumb-meta tabular-nums">P{pNum}</span>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           ) : null}
 
@@ -348,7 +494,7 @@ export function PinEditorDrawer({
                           <span className="pin-origin-pill">{originTag}</span>
                         ) : null}
                       </span>
-                      <span className="tabular-nums form-hint">
+                      <span className="pin-coords-label tabular-nums form-hint">
                         {pageCount > 1 ? `P${pin.pageNumber ?? 1} ` : ''}
                         {Math.round(pin.x * 100)}%, {Math.round(pin.y * 100)}%
                       </span>
@@ -557,8 +703,34 @@ export function PinEditorDrawer({
             </form>
           </div>
 
-          {/* Collaborative Per-Pin Q&A Threads (Deaf Question + Hearing Reply + Sign on Avatar) */}
-          {onAddThreadMessage ? (
+          {/* PRUNE-6: Concise 1-click bridge to Bidirectional Glance->Gaze view (no 3rd duplicate diff) */}
+          <div className="drawer-section">
+            <div className="pin-context-header">
+              <h3 className="drawer-section-heading">IRIS 5 Gaze Refinement</h3>
+              <button
+                type="button"
+                className="btn-pearl"
+                onClick={() => {
+                  dialogRef.current?.close();
+                  onOpenBidirectional();
+                }}
+              >
+                Open Bidirectional
+              </button>
+            </div>
+            <p className="form-hint">
+              Compare live Glance signing against IRIS 5 Gaze refinement alongside the full-torso camera view.
+            </p>
+          </div>
+          </div>
+
+          {/* Tab Panel 2: Collaborative Per-Pin Q&A Threads (0px scroll — immediately visible when Q&A tab selected) */}
+          <div
+            role="tabpanel"
+            aria-labelledby="pin-studio-tab-qa"
+            hidden={activeTab !== 'qa'}
+            className="drawer-tabpanel"
+          >
             <div className="drawer-section">
               <div className="pin-context-header">
                 <h3 className="drawer-section-heading qa-section-heading">
@@ -567,9 +739,29 @@ export function PinEditorDrawer({
                     Pin {activePin.index} Q&amp;A ({activePinThreads.length})
                   </span>
                 </h3>
+                <span className="form-hint">{activePin.title}</span>
               </div>
+
+              <div className="qa-pin-pills" role="group" aria-label="Switch pin Q&A thread">
+                {exhibit.pins.map((pin) => {
+                  const count = (exhibit.threads ?? []).filter((t) => t.pinId === pin.id).length;
+                  return (
+                    <button
+                      key={pin.id}
+                      type="button"
+                      className="btn-pearl qa-pin-pill"
+                      aria-pressed={pin.id === activePin.id}
+                      onClick={() => onSelectPin(pin.id)}
+                    >
+                      <span>Pin {pin.index}</span>
+                      {count > 0 ? <span className="library-count-badge tabular-nums">{count}</span> : null}
+                    </button>
+                  );
+                })}
+              </div>
+
               <p className="form-hint">
-                Persistent Deaf and Hearing dialogue anchored to this pin. Syncs automatically when this deck has a cloud link.
+                Persistent Deaf and Hearing dialogue anchored to this pin. Clicking Sign on Avatar closes the drawer so the signing avatar stays unobstructed.
               </p>
 
               {activePinThreads.length > 0 ? (
@@ -595,7 +787,10 @@ export function PinEditorDrawer({
                             type="button"
                             className="qa-sign-btn"
                             disabled={guardrailBlocked}
-                            onClick={() => onSignThreadMessage(msg)}
+                            onClick={() => {
+                              onSignThreadMessage(msg);
+                              dialogRef.current?.close();
+                            }}
                           >
                             <SigningHandIcon size={14} />
                             <span>{msg.slgSigned ? 'Sign Again' : 'Sign on Avatar'}</span>
@@ -611,105 +806,87 @@ export function PinEditorDrawer({
                 </p>
               )}
 
-              <form
-                className="qa-composer"
-                onSubmit={async (e) => {
-                  e.preventDefault();
-                  if (!threadDraft.trim() || postingThread) return;
-                  setPostingThread(true);
-                  const ok = await onAddThreadMessage({
-                    authorRole: threadRole,
-                    authorLabel: threadAuthor,
-                    bodyText: threadDraft,
-                    signOnAvatar: !guardrailBlocked,
-                  });
-                  setPostingThread(false);
-                  if (ok) {
-                    setThreadDraft('');
-                  }
-                }}
-              >
-                <div className="qa-role-switch" role="group" aria-label="Message author role">
-                  <button
-                    type="button"
-                    className="qa-role-btn"
-                    aria-pressed={threadRole === 'deaf_signer'}
-                    onClick={() => setThreadRole('deaf_signer')}
-                  >
-                    Deaf Signer
-                  </button>
-                  <button
-                    type="button"
-                    className="qa-role-btn"
-                    aria-pressed={threadRole === 'hearing_partner'}
-                    onClick={() => setThreadRole('hearing_partner')}
-                  >
-                    Hearing Reply
-                  </button>
-                </div>
-
-                <div className="form-field">
-                  <label htmlFor="qa-author-input" className="visually-hidden">
-                    Optional display name
-                  </label>
-                  <input
-                    id="qa-author-input"
-                    type="text"
-                    className="form-input"
-                    placeholder="Display name (optional)"
-                    maxLength={48}
-                    value={threadAuthor}
-                    onChange={(e) => setThreadAuthor(e.target.value)}
-                  />
-                </div>
-
-                <div className="form-field">
-                  <label htmlFor="qa-body-input" className="visually-hidden">
-                    Question or signed reply for Pin {activePin.index}
-                  </label>
-                  <textarea
-                    id="qa-body-input"
-                    className="form-textarea"
-                    placeholder={
-                      threadRole === 'deaf_signer'
-                        ? 'Add a Deaf question or ASL note for this pin…'
-                        : 'Write a Hearing reply to sign on the avatar…'
+              {onAddThreadMessage ? (
+                <form
+                  className="qa-composer"
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    if (!threadDraft.trim() || postingThread) return;
+                    setPostingThread(true);
+                    const ok = await onAddThreadMessage({
+                      authorRole: threadRole,
+                      authorLabel: threadAuthor,
+                      bodyText: threadDraft,
+                      signOnAvatar: !guardrailBlocked,
+                    });
+                    setPostingThread(false);
+                    if (ok) {
+                      setThreadDraft('');
                     }
-                    value={threadDraft}
-                    onChange={(e) => setThreadDraft(e.target.value)}
-                    required
-                  />
-                </div>
-
-                <button
-                  type="submit"
-                  className="utility-commit-btn"
-                  disabled={postingThread || guardrailBlocked}
+                  }}
                 >
-                  {postingThread ? 'Posting…' : 'Post & Sign'}
-                </button>
-              </form>
-            </div>
-          ) : null}
+                  <div className="qa-role-switch" role="group" aria-label="Message author role">
+                    <button
+                      type="button"
+                      className="qa-role-btn"
+                      aria-pressed={threadRole === 'deaf_signer'}
+                      onClick={() => setThreadRole('deaf_signer')}
+                    >
+                      Deaf Signer
+                    </button>
+                    <button
+                      type="button"
+                      className="qa-role-btn"
+                      aria-pressed={threadRole === 'hearing_partner'}
+                      onClick={() => setThreadRole('hearing_partner')}
+                    >
+                      Hearing Reply
+                    </button>
+                  </div>
 
-          {/* PRUNE-6: Concise 1-click bridge to Bidirectional Glance->Gaze view (no 3rd duplicate diff) */}
-          <div className="drawer-section">
-            <div className="pin-context-header">
-              <h3 className="drawer-section-heading">IRIS 5 Gaze Refinement</h3>
-              <button
-                type="button"
-                className="btn-pearl"
-                onClick={() => {
-                  dialogRef.current?.close();
-                  onOpenBidirectional();
-                }}
-              >
-                Open Bidirectional
-              </button>
+                  <div className="form-field">
+                    <label htmlFor="qa-author-input" className="visually-hidden">
+                      Optional display name
+                    </label>
+                    <input
+                      id="qa-author-input"
+                      type="text"
+                      className="form-input"
+                      placeholder="Display name (optional)"
+                      maxLength={48}
+                      value={threadAuthor}
+                      onChange={(e) => setThreadAuthor(e.target.value)}
+                    />
+                  </div>
+
+                  <div className="form-field">
+                    <label htmlFor="qa-body-input" className="visually-hidden">
+                      Question or signed reply for Pin {activePin.index}
+                    </label>
+                    <textarea
+                      id="qa-body-input"
+                      className="form-textarea"
+                      placeholder={
+                        threadRole === 'deaf_signer'
+                          ? 'Add a Deaf question or ASL note for this pin…'
+                          : 'Write a Hearing reply to sign on the avatar…'
+                      }
+                      value={threadDraft}
+                      onChange={(e) => setThreadDraft(e.target.value)}
+                      required
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    className="utility-commit-btn"
+                    disabled={postingThread || guardrailBlocked}
+                  >
+                    {postingThread ? 'Posting…' : 'Post & Sign'}
+                  </button>
+                </form>
+              ) : null}
             </div>
-            <p className="form-hint">
-              Compare live Glance signing against IRIS 5 Gaze refinement alongside the full-torso camera view.
-            </p>
           </div>
         </div>
       </div>

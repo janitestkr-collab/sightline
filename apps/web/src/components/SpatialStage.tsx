@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  computeBottomAnchoredPortraitAlpha,
   computeDarkCurtainMatteAlpha,
   computePreviewSourceCrop,
 } from '../engine/live-adapter';
@@ -27,6 +28,7 @@ import type {
 import {
   AvatarIcon,
   BackingIcon,
+  BookOpenIcon,
   CameraIcon,
   CheckIcon,
   CompareIcon,
@@ -35,6 +37,7 @@ import {
   PinIcon,
   PlayIcon,
   ScaleIcon,
+  SigningHandIcon,
   SlidersIcon,
   StopIcon,
   WaveformIcon,
@@ -59,6 +62,10 @@ export interface SpatialStageProps {
   addPinMode: boolean;
   manualSigningActive: boolean;
   activeCaptionText: string;
+  pdfThumbnails?: Record<number, string>;
+  previewPlaybackRate?: number;
+  previewMirrored?: boolean;
+  previewLoop?: boolean;
   onSelectPin: (pinId: string) => void;
   onMovePin: (pinId: string, x: number, y: number, commit: boolean) => void;
   onCreatePinAt: (x: number, y: number) => void;
@@ -71,7 +78,10 @@ export interface SpatialStageProps {
   onCycleAvatarSubject: () => void;
   onToggleSlgBacking: () => void;
   onStopSigning: () => void;
+  onStartLiveSession?: () => void;
   onOpenPinDrawer: () => void;
+  onOpenPinQa?: (pinId: string) => void;
+  onOpenStudyDialog?: () => void;
   onSelectPdfPage?: (pageNumber: number) => void;
   onDropArtifactFile: (file: File) => void;
   onRequestWebcam: () => void;
@@ -117,6 +127,10 @@ export function SpatialStage({
   addPinMode,
   manualSigningActive,
   activeCaptionText,
+  pdfThumbnails,
+  previewPlaybackRate = 1,
+  previewMirrored = false,
+  previewLoop = true,
   onSelectPin,
   onMovePin,
   onCreatePinAt,
@@ -129,7 +143,10 @@ export function SpatialStage({
   onCycleAvatarSubject,
   onToggleSlgBacking,
   onStopSigning,
+  onStartLiveSession,
   onOpenPinDrawer,
+  onOpenPinQa,
+  onOpenStudyDialog,
   onSelectPdfPage,
   onDropArtifactFile,
   onRequestWebcam,
@@ -152,8 +169,11 @@ export function SpatialStage({
   const samplePreviewVideoRef = useRef<HTMLVideoElement | null>(null);
   const idlePosterCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const previewRafRef = useRef<number | null>(null);
+  const lastDrawnVideoTimeRef = useRef<number>(-1);
   const bidirectionalVideoRef = useRef<HTMLVideoElement | null>(null);
   const controlsMenuRef = useRef<HTMLDivElement | null>(null);
+  const avatarTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const avatarPopoverRef = useRef<HTMLDivElement | null>(null);
 
   const [stageDims, setStageDims] = useState({ width: 1440, height: 640 });
   const [draggingAvatar, setDraggingAvatar] = useState(false);
@@ -192,11 +212,15 @@ export function SpatialStage({
     return () => observer.disconnect();
   }, [stageMode]);
 
-  // Dismiss Avatar Controls popover on Escape or outside pointer
+  // Dismiss Avatar Controls popover on Escape (restoring focus to trigger) or outside pointer
   useEffect(() => {
     if (!avatarMenuOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setAvatarMenuOpen(false);
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setAvatarMenuOpen(false);
+        avatarTriggerRef.current?.focus();
+      }
     };
     const onPointerDown = (e: PointerEvent) => {
       if (controlsMenuRef.current && !controlsMenuRef.current.contains(e.target as Node)) {
@@ -210,6 +234,25 @@ export function SpatialStage({
       window.removeEventListener('pointerdown', onPointerDown);
     };
   }, [avatarMenuOpen]);
+
+  const handleAvatarMenuKeyDown = useCallback((e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+    const items = Array.from(
+      avatarPopoverRef.current?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? [],
+    );
+    if (items.length === 0) return;
+    e.preventDefault();
+    const current = items.indexOf(document.activeElement as HTMLButtonElement);
+    const nextIdx =
+      e.key === 'Home'
+        ? 0
+        : e.key === 'End'
+          ? items.length - 1
+          : current < 0
+            ? 0
+            : (current + (e.key === 'ArrowUp' ? -1 : 1) + items.length) % items.length;
+    items[nextIdx]?.focus();
+  }, []);
 
   const compactMobile = stageDims.width <= 640;
 
@@ -278,12 +321,14 @@ export function SpatialStage({
     ? Math.round(quadrant.avatarY * stageDims.height)
     : spatialFloorTopPx;
 
-  // Real DOM visual-attention split geometry (Gate 46a compliant: 0 fabricated metrics)
+  // Real DOM visual-attention split geometry using actual exhibit aspect dimensions (Mandate #2/#7)
   const attentionMetrics = useMemo(() => {
     if (!compareLegacyPip || stageDims.width <= 0 || stageDims.height <= 0) return null;
-    const scale = Math.min(stageDims.width / 1600, stageDims.height / 900);
-    const drawW = 1600 * scale;
-    const drawH = 900 * scale;
+    const plateW = Math.max(100, exhibit.aspectWidth || 1600);
+    const plateH = Math.max(100, exhibit.aspectHeight || 900);
+    const scale = Math.min(stageDims.width / plateW, stageDims.height / plateH);
+    const drawW = plateW * scale;
+    const drawH = plateH * scale;
     const ox = (stageDims.width - drawW) / 2;
     const oy = (stageDims.height - drawH) / 2;
     const pinCenterPx = {
@@ -302,6 +347,8 @@ export function SpatialStage({
     });
   }, [
     compareLegacyPip,
+    exhibit.aspectWidth,
+    exhibit.aspectHeight,
     stageDims.width,
     stageDims.height,
     activePin.x,
@@ -398,12 +445,11 @@ export function SpatialStage({
       void vid.play().catch(() => {});
     } else {
       vid.srcObject = null;
-      if (exhibit.sampleVideo) {
-        vid.src = exhibit.sampleVideo;
-        vid.loop = true;
-        vid.muted = true;
-        void vid.play().catch(() => {});
-      }
+      const biSampleSrc = exhibit.sampleVideo ?? '/samples/noaa-lightning-asl-18s.mp4';
+      vid.src = biSampleSrc;
+      vid.loop = true;
+      vid.muted = true;
+      void vid.play().catch(() => {});
     }
   }, [stageMode, videoSource, webcamStream, exhibit.sampleVideo]);
 
@@ -411,17 +457,26 @@ export function SpatialStage({
   useEffect(() => {
     setPosterReady(false);
     setPreviewPlaying(false);
+    lastDrawnVideoTimeRef.current = -1;
   }, [exhibit.sampleVideo, exhibit.id]);
 
-  // Draw a cleanly cropped signer frame onto the idle poster canvas (NOAA curtain-keyed when paused)
+  // Keep Deaf Study replay controls (speed + loop) synced to preview video
+  useEffect(() => {
+    const vid = samplePreviewVideoRef.current;
+    if (!vid) return;
+    vid.playbackRate = previewPlaybackRate;
+    vid.loop = previewLoop;
+  }, [previewPlaybackRate, previewLoop, exhibit.sampleVideo, exhibit.id]);
+
+  // Draw a cleanly cropped, alpha-keyed signer frame onto the idle/playing preview canvas (Mandate #1)
   const drawCroppedIdleFrame = useCallback(
     (vid: HTMLVideoElement, applyCurtainKey: boolean): boolean => {
       const canvas = idlePosterCanvasRef.current;
       if (!canvas || vid.readyState < 2 || vid.videoWidth <= 0 || vid.videoHeight <= 0) {
         return false;
       }
-      const targetW = quadrant.dockedBelowStage ? 360 : 480;
-      const targetH = quadrant.dockedBelowStage ? 168 : 360;
+      const targetW = quadrant.dockedBelowStage ? 320 : 420;
+      const targetH = quadrant.dockedBelowStage ? 156 : 315;
       if (canvas.width !== targetW || canvas.height !== targetH) {
         canvas.width = targetW;
         canvas.height = targetH;
@@ -439,6 +494,11 @@ export function SpatialStage({
       );
 
       ctx.clearRect(0, 0, targetW, targetH);
+      ctx.save();
+      if (previewMirrored) {
+        ctx.translate(targetW, 0);
+        ctx.scale(-1, 1);
+      }
       ctx.drawImage(
         vid,
         crop.sx,
@@ -450,26 +510,37 @@ export function SpatialStage({
         crop.dw,
         crop.dh,
       );
+      ctx.restore();
 
-      if (applyCurtainKey && cropMode === 'noaa') {
+      if (applyCurtainKey) {
         try {
           const img = ctx.getImageData(0, 0, targetW, targetH);
           const data = img.data;
           const contentLeft = crop.dx;
           const contentRight = crop.dx + crop.dw;
-          for (let y = 0; y < targetH; y++) {
-            for (let x = 0; x < targetW; x++) {
-              const idx = (y * targetW + x) * 4;
-              const alpha = computeDarkCurtainMatteAlpha(
-                data[idx] ?? 0,
-                data[idx + 1] ?? 0,
-                data[idx + 2] ?? 0,
-                x,
-                y,
-                contentLeft,
-                contentRight,
-              );
-              data[idx + 3] = Math.round(alpha * 255);
+          if (cropMode === 'noaa') {
+            for (let y = 0; y < targetH; y++) {
+              for (let x = 0; x < targetW; x++) {
+                const idx = (y * targetW + x) * 4;
+                const alpha = computeDarkCurtainMatteAlpha(
+                  data[idx] ?? 0,
+                  data[idx + 1] ?? 0,
+                  data[idx + 2] ?? 0,
+                  x,
+                  y,
+                  contentLeft,
+                  contentRight,
+                );
+                data[idx + 3] = Math.round(alpha * 255);
+              }
+            }
+          } else {
+            for (let y = 0; y < targetH; y++) {
+              for (let x = 0; x < targetW; x++) {
+                const idx = (y * targetW + x) * 4;
+                const alpha = computeBottomAnchoredPortraitAlpha(x, y, targetW, targetH);
+                data[idx + 3] = Math.round(((data[idx + 3] ?? 255) / 255) * alpha * 255);
+              }
             }
           }
           ctx.putImageData(img, 0, 0);
@@ -479,18 +550,19 @@ export function SpatialStage({
       }
       return true;
     },
-    [isNoaaSampleClip, quadrant.dockedBelowStage],
+    [isNoaaSampleClip, quadrant.dockedBelowStage, previewMirrored],
   );
 
-  // Prime a crisp mid-signing still poster frame of the idle Public Domain ASL preview (avoid dark empty box)
+  // Mandate #1: Include exhibit.id in poster effect + work seamlessly with preload="metadata"
   useEffect(() => {
     const vid = samplePreviewVideoRef.current;
-    if (!vid || stageMode !== 'explore' || showLiveCanvas) return;
+    if (!vid || !exhibit.sampleVideo || stageMode !== 'explore' || showLiveCanvas) return;
     let cancelled = false;
 
     const paintPoster = () => {
       if (cancelled) return;
       if (drawCroppedIdleFrame(vid, true)) {
+        lastDrawnVideoTimeRef.current = vid.currentTime;
         setPosterReady(true);
       }
     };
@@ -516,20 +588,46 @@ export function SpatialStage({
       }
     };
 
+    const handleLoadedMetadata = () => {
+      seekToSignerFrame();
+    };
+
+    const handleLoadedData = () => {
+      if (!cancelled && !previewPlaying) {
+        if (Number.isFinite(vid.duration) && vid.duration > 2.2 && vid.currentTime < 0.5) {
+          seekToSignerFrame();
+        } else {
+          paintPoster();
+        }
+      }
+    };
+
     vid.addEventListener('seeked', handleSeeked);
+    vid.addEventListener('loadedmetadata', handleLoadedMetadata);
+    vid.addEventListener('loadeddata', handleLoadedData);
+    vid.addEventListener('canplay', handleLoadedData);
     if (vid.readyState >= 2) {
       seekToSignerFrame();
-    } else {
-      vid.addEventListener('loadeddata', seekToSignerFrame, { once: true });
+    } else if (vid.readyState >= 1) {
+      seekToSignerFrame();
     }
     return () => {
       cancelled = true;
       vid.removeEventListener('seeked', handleSeeked);
-      vid.removeEventListener('loadeddata', seekToSignerFrame);
+      vid.removeEventListener('loadedmetadata', handleLoadedMetadata);
+      vid.removeEventListener('loadeddata', handleLoadedData);
+      vid.removeEventListener('canplay', handleLoadedData);
     };
-  }, [exhibit.sampleVideo, stageMode, showLiveCanvas, previewPlaying, drawCroppedIdleFrame]);
+  }, [
+    exhibit.sampleVideo,
+    exhibit.id,
+    stageMode,
+    showLiveCanvas,
+    previewPlaying,
+    drawCroppedIdleFrame,
+  ]);
 
-  // Keep cropped signer canvas in sync while user explicitly plays idle sample preview
+  // Mandate #1: Keep dark-curtain alpha keying ACTIVE during Play ASL (applyCurtainKey=true)
   useEffect(() => {
     if (!previewPlaying || stageMode !== 'explore' || showLiveCanvas) {
       if (previewRafRef.current !== null) {
@@ -543,8 +641,11 @@ export function SpatialStage({
     let active = true;
     const tick = () => {
       if (!active) return;
-      if (drawCroppedIdleFrame(vid, false)) {
-        setPosterReady(true);
+      if (vid.readyState >= 2 && vid.currentTime !== lastDrawnVideoTimeRef.current) {
+        if (drawCroppedIdleFrame(vid, true)) {
+          lastDrawnVideoTimeRef.current = vid.currentTime;
+          setPosterReady(true);
+        }
       }
       previewRafRef.current = requestAnimationFrame(tick);
     };
@@ -683,11 +784,13 @@ export function SpatialStage({
 
     const ttsWords = (activeCaptionText || gazeText).trim().split(/\s+/).filter(Boolean);
 
-    // Zoomed pin thumbnail viewBox centered around activePin (Shot B spatial grounding, F16)
-    const thumbW = 640;
-    const thumbH = 260;
-    const thumbX = Math.round(Math.min(1600 - thumbW, Math.max(0, activePin.x * 1600 - thumbW / 2)));
-    const thumbY = Math.round(Math.min(900 - thumbH, Math.max(0, activePin.y * 900 - thumbH / 2)));
+    // Zoomed pin thumbnail viewBox centered around activePin using real exhibit aspect ratio
+    const plateW = Math.max(100, exhibit.aspectWidth || 1600);
+    const plateH = Math.max(100, exhibit.aspectHeight || 900);
+    const thumbW = Math.round(plateW * 0.4);
+    const thumbH = Math.round(plateH * 0.29);
+    const thumbX = Math.round(Math.min(plateW - thumbW, Math.max(0, activePin.x * plateW - thumbW / 2)));
+    const thumbY = Math.round(Math.min(plateH - thumbH, Math.max(0, activePin.y * plateH - thumbH / 2)));
 
     const handleBiConfirmGood = async () => {
       if (!feedbackTarget) return;
@@ -818,21 +921,21 @@ export function SpatialStage({
                     href={exhibit.plateImage}
                     x="0"
                     y="0"
-                    width="1600"
-                    height="900"
+                    width={plateW}
+                    height={plateH}
                     preserveAspectRatio={exhibit.sourceKind === 'custom' ? 'xMidYMid meet' : 'xMidYMid slice'}
                   />
                   <circle
-                    cx={Math.round(activePin.x * 1600)}
-                    cy={Math.round(activePin.y * 900)}
-                    r="22"
+                    cx={Math.round(activePin.x * plateW)}
+                    cy={Math.round(activePin.y * plateH)}
+                    r={Math.max(18, Math.round(Math.min(plateW, plateH) * 0.025))}
                     fill="var(--accent-sky)"
                     stroke="var(--ink-1)"
                     strokeWidth="2.5"
                   />
                   <text
-                    x={Math.round(activePin.x * 1600)}
-                    y={Math.round(activePin.y * 900)}
+                    x={Math.round(activePin.x * plateW)}
+                    y={Math.round(activePin.y * plateH)}
                     fill="var(--on-sky)"
                     className="exhibit-pin-number"
                   >
@@ -1064,9 +1167,11 @@ export function SpatialStage({
     onSelectPin,
     onMovePin,
     onCreatePinAt,
+    onOpenPinQa,
   };
 
   // Rule 3: <video ref={avatarVideoRef}> stays visually-hidden ALWAYS; <canvas> stays mounted for transparent AND solid backing
+  const hasSamplePreview = Boolean(exhibit.sampleVideo);
   const avatarFrameContent = (
     <div
       className="avatar-frame"
@@ -1093,59 +1198,75 @@ export function SpatialStage({
               : `Transparent spatial ASL avatar (${AVATAR_LABELS[avatarSubject]})`
           }
         />
-      ) : (
+      ) : hasSamplePreview ? (
         <div
           className="avatar-preview-frame"
           data-poster-ready={posterReady ? 'true' : 'false'}
           data-playing={previewPlaying ? 'true' : 'false'}
         >
-          {exhibit.sampleVideo ? (
-            <>
-              <video
-                ref={samplePreviewVideoRef}
-                key={exhibit.sampleVideo}
-                poster={DARK_STAGE_POSTER}
-                className={`avatar-preview-video${isNoaaSampleClip ? ' is-noaa-crop' : ''}${posterReady ? ' is-canvas-backed' : ''}`}
-                src={exhibit.sampleVideo}
-                playsInline
-                muted
-                loop
-                preload="auto"
-                aria-label={`${exhibit.sampleLabel ?? 'Public Domain ASL signer clip'} for ${exhibit.shortLabel}`}
-              />
-              <canvas
-                ref={idlePosterCanvasRef}
-                className={`avatar-poster-canvas${posterReady ? ' is-ready' : ''}`}
-                aria-hidden="true"
-              />
-            </>
-          ) : null}
-          {exhibit.sampleVideo ? (
-            <div
-              className={`avatar-idle-overlay${previewPlaying ? ' is-playing' : ''}${posterReady ? ' has-poster' : ''}`}
+          <video
+            ref={samplePreviewVideoRef}
+            key={exhibit.sampleVideo}
+            poster={DARK_STAGE_POSTER}
+            className={`avatar-preview-video${isNoaaSampleClip ? ' is-noaa-crop' : ''}${posterReady ? ' is-canvas-backed' : ''}`}
+            src={exhibit.sampleVideo}
+            playsInline
+            muted
+            loop={previewLoop}
+            preload="metadata"
+            aria-label={`${exhibit.sampleLabel ?? 'Public Domain ASL signer clip'} for ${exhibit.shortLabel}`}
+          />
+          <canvas
+            ref={idlePosterCanvasRef}
+            className={`avatar-poster-canvas${posterReady ? ' is-ready' : ''}`}
+            aria-hidden="true"
+          />
+          <div
+            className={`avatar-idle-overlay${previewPlaying ? ' is-playing' : ''}${posterReady ? ' has-poster' : ''}`}
+          >
+            <button
+              type="button"
+              className="avatar-play-btn"
+              aria-label={
+                previewPlaying
+                  ? 'Pause Public Domain ASL sample preview'
+                  : 'Play Public Domain ASL sample preview'
+              }
+              onClick={toggleSamplePreview}
             >
+              {previewPlaying ? <StopIcon size={14} /> : <PlayIcon size={14} />}
+              <span>{previewPlaying ? 'Pause' : 'Play ASL'}</span>
+            </button>
+            {!previewPlaying && !posterReady ? (
+              <span className="avatar-idle-caption">Spatial ASL preview</span>
+            ) : null}
+          </div>
+        </div>
+      ) : (
+        <div
+          className="avatar-preview-frame is-live-first"
+          data-poster-ready="true"
+          data-live-avatar-ready="true"
+        >
+          <div className="avatar-live-first-card">
+            <span className="avatar-live-first-emblem" aria-hidden="true">
+              <SigningHandIcon size={24} />
+            </span>
+            <p className="avatar-live-first-title">Live ASL Avatar Ready</p>
+            <p className="avatar-live-first-sub">
+              Real-time Sign-Speak slg.3 for {exhibit.shortLabel}
+            </p>
+            {onStartLiveSession ? (
               <button
                 type="button"
                 className="avatar-play-btn"
-                aria-label={
-                  previewPlaying
-                    ? 'Pause Public Domain ASL sample preview'
-                    : 'Play Public Domain ASL sample preview'
-                }
-                onClick={toggleSamplePreview}
+                onClick={onStartLiveSession}
               >
-                {previewPlaying ? <StopIcon size={14} /> : <PlayIcon size={14} />}
-                <span>{previewPlaying ? 'Pause' : 'Play ASL'}</span>
+                <PlayIcon size={14} />
+                <span>Start Live Session</span>
               </button>
-              {!previewPlaying && !posterReady ? (
-                <span className="avatar-idle-caption">Spatial ASL preview</span>
-              ) : null}
-            </div>
-          ) : (
-            <div className="avatar-idle-overlay">
-              <span className="avatar-idle-caption">Start Live ASL above</span>
-            </div>
-          )}
+            ) : null}
+          </div>
         </div>
       )}
     </div>
@@ -1297,7 +1418,38 @@ export function SpatialStage({
           </div>
         ) : null}
 
-        {/* 2 Dark Matte Frosted Labeled Stage Pills (floating bottom-left on desktop, non-occluding footer row on mobile <=640px) */}
+        {/* Multi-page PDF Thumbnail Strip (Mandate #7: visual quick-jump strip for multi-page PDFs) */}
+        {pageCount > 1 && onSelectPdfPage ? (
+          <div className="pdf-thumb-strip" role="navigation" aria-label="PDF page thumbnails">
+            {Array.from({ length: Math.min(pageCount, 12) }, (_, idx) => {
+              const pNum = idx + 1;
+              const isCurrent = pNum === currentPage;
+              const pagePinCount = exhibit.pins.filter((p) => (p.pageNumber ?? 1) === pNum).length;
+              const thumbSrc = pdfThumbnails?.[pNum];
+              return (
+                <button
+                  key={pNum}
+                  type="button"
+                  className="pdf-thumb-btn"
+                  aria-current={isCurrent ? 'page' : undefined}
+                  aria-label={`Jump to PDF page ${pNum} (${pagePinCount} pins)`}
+                  onClick={() => onSelectPdfPage(pNum)}
+                >
+                  {thumbSrc ? (
+                    <img src={thumbSrc} alt="" className="pdf-thumb-img" />
+                  ) : (
+                    <span className="pdf-thumb-placeholder tabular-nums">P{pNum}</span>
+                  )}
+                  <span className="pdf-thumb-meta tabular-nums">
+                    P{pNum} · {pagePinCount}p
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        ) : null}
+
+        {/* Dark Matte Frosted Labeled Stage Pills (Avatar + Pin Studio + Study) */}
         <div
           className="stage-floating-controls"
           role="toolbar"
@@ -1306,6 +1458,7 @@ export function SpatialStage({
         >
           <div className="stage-popover-anchor">
             <button
+              ref={avatarTriggerRef}
               type="button"
               className="stage-pill-control"
               aria-expanded={avatarMenuOpen}
@@ -1313,6 +1466,15 @@ export function SpatialStage({
               aria-controls="avatar-controls-popover"
               aria-label="Avatar Controls: drag position, scale, signer subject, and 21 to 1 backing"
               onClick={() => setAvatarMenuOpen((prev) => !prev)}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  setAvatarMenuOpen(true);
+                  requestAnimationFrame(() => {
+                    avatarPopoverRef.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus();
+                  });
+                }
+              }}
             >
               <AvatarIcon size={16} />
               <span>Avatar</span>
@@ -1320,10 +1482,12 @@ export function SpatialStage({
 
             {avatarMenuOpen ? (
               <div
+                ref={avatarPopoverRef}
                 id="avatar-controls-popover"
                 className="stage-controls-popover"
                 role="menu"
                 aria-label="Avatar stage settings"
+                onKeyDown={handleAvatarMenuKeyDown}
               >
                 <button
                   type="button"
@@ -1335,6 +1499,7 @@ export function SpatialStage({
                       onSetManualAnchor(null, true);
                     }
                     onToggleDragAnchor();
+                    setAvatarMenuOpen(false);
                   }}
                 >
                   <MoveIcon size={16} />
@@ -1346,7 +1511,10 @@ export function SpatialStage({
                   type="button"
                   role="menuitem"
                   className="stage-popover-item"
-                  onClick={onCycleAvatarScale}
+                  onClick={() => {
+                    onCycleAvatarScale();
+                    setAvatarMenuOpen(false);
+                  }}
                 >
                   <ScaleIcon size={16} />
                   <span>Avatar Scale</span>
@@ -1357,7 +1525,10 @@ export function SpatialStage({
                   type="button"
                   role="menuitem"
                   className="stage-popover-item"
-                  onClick={onCycleAvatarSubject}
+                  onClick={() => {
+                    onCycleAvatarSubject();
+                    setAvatarMenuOpen(false);
+                  }}
                 >
                   <AvatarIcon size={16} />
                   <span>Signer Subject</span>
@@ -1369,7 +1540,10 @@ export function SpatialStage({
                   role="menuitemcheckbox"
                   aria-checked={slgBacking === 'solid'}
                   className="stage-popover-item"
-                  onClick={onToggleSlgBacking}
+                  onClick={() => {
+                    onToggleSlgBacking();
+                    setAvatarMenuOpen(false);
+                  }}
                 >
                   <BackingIcon size={16} />
                   <span>21:1 Solid Backing</span>
@@ -1378,13 +1552,16 @@ export function SpatialStage({
                   </span>
                 </button>
 
-                {onToggleCompareLegacyPip ? (
+                {onToggleCompareLegacyPip && !compactMobile ? (
                   <button
                     type="button"
                     role="menuitemcheckbox"
                     aria-checked={compareLegacyPip}
                     className="stage-popover-item"
-                    onClick={onToggleCompareLegacyPip}
+                    onClick={() => {
+                      onToggleCompareLegacyPip();
+                      setAvatarMenuOpen(false);
+                    }}
                   >
                     <CompareIcon size={16} />
                     <span>Compare Legacy PiP</span>
@@ -1418,7 +1595,7 @@ export function SpatialStage({
           <button
             type="button"
             className="stage-pill-control"
-            aria-label="Open Pin Studio drawer for pins, glossary, and undo history"
+            aria-label="Open Pin Studio drawer for pins, Q&A, glossary, and undo history"
             onClick={() => {
               setAvatarMenuOpen(false);
               onOpenPinDrawer();
@@ -1427,6 +1604,21 @@ export function SpatialStage({
             <SlidersIcon size={16} />
             <span>Pin Studio</span>
           </button>
+
+          {onOpenStudyDialog ? (
+            <button
+              type="button"
+              className="stage-pill-control"
+              aria-label="Open Deaf Study Studio for Pin Quiz and ASL Glossary Flashcards"
+              onClick={() => {
+                setAvatarMenuOpen(false);
+                onOpenStudyDialog();
+              }}
+            >
+              <BookOpenIcon size={16} />
+              <span>Study</span>
+            </button>
+          ) : null}
         </div>
       </section>
     </div>

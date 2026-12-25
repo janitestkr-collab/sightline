@@ -1,6 +1,6 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ActionDock } from '../../components/ActionDock';
 import { CaptionKaraokeRail } from '../../components/CaptionKaraokeRail';
 import { ExhibitLibraryPopover } from '../../components/ExhibitLibraryPopover';
@@ -8,6 +8,7 @@ import { PinEditorDrawer } from '../../components/PinEditorDrawer';
 import { SpatialStage } from '../../components/SpatialStage';
 import { SubNavBar } from '../../components/SubNavBar';
 import { TourChapterRail } from '../../components/TourChapterRail';
+import { createV2EngineBundle } from '../../engine/v2-bundle';
 import { BUILTIN_EXHIBITS, OFFLINE_TRANSLATIONS } from '../../exhibits';
 import {
   buildStandaloneHtmlBundle,
@@ -20,7 +21,63 @@ import {
   getV2Engines,
   registerV2Engines,
   resetV2Engines,
+  type CloudDeckPayloadLike,
+  type FetchCloudDeckResultLike,
+  type ParsedDeckFileResultLike,
+  type PostPinThreadResultLike,
+  type PublishCloudDeckResultLike,
 } from '../v2-engine-registry';
+
+function wireRealV2EnginesForTest(): void {
+  const v2 = createV2EngineBundle();
+  registerV2Engines({
+    extractAutoPinsFromPdfDocument: (doc, title) =>
+      v2.extractAutoPinsFromPdfDocument(
+        doc as Parameters<typeof v2.extractAutoPinsFromPdfDocument>[0],
+        title ? { title } : undefined,
+      ),
+    extractAutoPinsFromSvg: (sanitizedSvg, title) => v2.extractAutoPinsFromSvg(sanitizedSvg, title),
+    extractAutoPinsFromCanvas: (canvas, title) => v2.extractAutoPinsFromCanvas(canvas, title),
+    createTourController: (hooks) => v2.createTourController(hooks),
+    computeAttentionSplitMetrics: (input) => v2.computeAttentionSplitMetrics(input),
+    generateInteractiveHtmlBundle: (payload) => v2.generateInteractiveHtmlBundle(payload),
+    deckStore: {
+      publishCloudDeck: async (params) =>
+        (await v2.publishCloudDeck({
+          apiBaseUrl: params.apiBaseUrl,
+          deck: params.deck as Parameters<typeof v2.publishCloudDeck>[0]['deck'],
+          deckId: params.deckId,
+          initialThreads: params.initialThreads,
+          fetchFn: params.fetchFn,
+        })) as unknown as PublishCloudDeckResultLike,
+      fetchCloudDeck: async (params) =>
+        (await v2.fetchCloudDeck(params)) as unknown as FetchCloudDeckResultLike,
+      postPinThread: async (params) =>
+        (await v2.postPinThread(params)) as unknown as PostPinThreadResultLike,
+      serializeDeckFileV2: (exhibit, threads) =>
+        v2.serializeDeckFileV2(exhibit, threads as Parameters<typeof v2.serializeDeckFileV2>[1]),
+      parseAndValidateDeckFileV2: (rawJson): ParsedDeckFileResultLike => {
+        const parsed = v2.parseAndValidateDeckFileV2(rawJson);
+        if (!parsed.ok) {
+          return {
+            ok: false,
+            error: parsed.message,
+            blockedByGuardrail: parsed.code === 'prohibited_domain',
+          };
+        }
+        return {
+          ok: true,
+          deck: parsed.file.deck as unknown as CloudDeckPayloadLike,
+          threads: [...parsed.threads],
+        };
+      },
+    },
+  });
+}
+
+beforeEach(() => {
+  wireRealV2EnginesForTest();
+});
 
 const BASE_ENGINE_SNAPSHOT: EngineSessionSnapshot = {
   phase: 'idle',
@@ -538,6 +595,7 @@ describe('Sightline v2.0 UI Component Contracts (Progressive Disclosure & WCAG A
     const drawerHtml = renderToStaticMarkup(
       createElement(PinEditorDrawer, {
         open: true,
+        initialTab: 'qa',
         exhibit: dna,
         activePin,
         activePinThreads: [

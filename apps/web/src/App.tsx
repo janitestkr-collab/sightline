@@ -1,13 +1,28 @@
+import { Suspense, lazy } from 'react';
 import { ActionDock } from './components/ActionDock';
-import { ByokModal } from './components/ByokModal';
 import { CaptionKaraokeRail } from './components/CaptionKaraokeRail';
-import { ConsentSheet } from './components/ConsentSheet';
-import { GuardrailBanner, ScopeFooter } from './components/GuardrailBanner';
-import { PinEditorDrawer } from './components/PinEditorDrawer';
+import { GuardrailBanner, ScopeFooter, StatusNoticeBanner } from './components/GuardrailBanner';
 import { SpatialStage } from './components/SpatialStage';
 import { SubNavBar } from './components/SubNavBar';
 import { TourChapterRail } from './components/TourChapterRail';
 import { useWorkspaceStore } from './state/workspace-store';
+
+// Mandate #4: Lazy-load dialogs & PinEditorDrawer out of the critical initial bundle
+const PinEditorDrawer = lazy(() =>
+  import('./components/PinEditorDrawer').then((m) => ({ default: m.PinEditorDrawer })),
+);
+const DeafStudyDialog = lazy(() =>
+  import('./components/DeafStudyDialog').then((m) => ({ default: m.DeafStudyDialog })),
+);
+const AutoPinReviewDialog = lazy(() =>
+  import('./components/AutoPinReviewDialog').then((m) => ({ default: m.AutoPinReviewDialog })),
+);
+const ConsentSheet = lazy(() =>
+  import('./components/ConsentSheet').then((m) => ({ default: m.ConsentSheet })),
+);
+const ByokModal = lazy(() =>
+  import('./components/ByokModal').then((m) => ({ default: m.ByokModal })),
+);
 
 export function App() {
   const store = useWorkspaceStore();
@@ -51,6 +66,8 @@ export function App() {
         sessionOrigin={store.engineState.sessionOrigin}
         guardrailBlocked={store.guardrail.blocked}
         onSelectExhibit={store.selectExhibit}
+        onDeleteCustomExhibit={store.deleteCustomExhibit}
+        onRenameCustomExhibit={store.renameCustomExhibit}
         onUploadFile={(file) => void store.importCustomArtifact(file)}
         onImportDeckJson={(file) => void store.importDeckJsonFile(file)}
         onCycleCaptionScale={store.cycleCaptionScale}
@@ -65,7 +82,13 @@ export function App() {
 
       <GuardrailBanner
         guardrail={store.guardrail}
-        onOpenPinStudio={() => store.setPinDrawerOpen(true)}
+        onOpenPinStudio={() => store.openPinDrawer('edit')}
+      />
+
+      <StatusNoticeBanner
+        notice={store.noticeBanner}
+        onDismiss={store.dismissNoticeBanner}
+        onOpenByok={() => store.setByokOpen(true)}
       />
 
       <main id="sightline-stage" className="workspace-main">
@@ -88,6 +111,10 @@ export function App() {
           addPinMode={store.addPinMode}
           manualSigningActive={store.manualSigningActive}
           activeCaptionText={store.activeCaptionText}
+          pdfThumbnails={store.activePdfThumbnails}
+          previewPlaybackRate={store.previewPlaybackRate}
+          previewMirrored={store.previewMirrored}
+          previewLoop={store.previewLoop}
           onSelectPin={store.selectPin}
           onMovePin={(pinId, x, y, commit) => store.updatePin(pinId, { x, y }, commit)}
           onCreatePinAt={store.createPinAt}
@@ -103,7 +130,13 @@ export function App() {
             store.stopKaraokeTts();
             void store.endLiveSession();
           }}
-          onOpenPinDrawer={() => store.setPinDrawerOpen(true)}
+          onStartLiveSession={() => void store.startLiveSession()}
+          onOpenPinDrawer={() => store.openPinDrawer('edit')}
+          onOpenPinQa={(pinId) => {
+            store.selectPin(pinId);
+            store.openPinDrawer('qa');
+          }}
+          onOpenStudyDialog={() => store.setStudyDialogOpen(true)}
           onSelectPdfPage={(page) => void store.selectPdfPage(page)}
           onDropArtifactFile={(file) => void store.importCustomArtifact(file)}
           onRequestWebcam={() => void store.requestWebcamSource()}
@@ -128,6 +161,7 @@ export function App() {
             activePin={store.activePin}
             tourSnapshot={store.tourSnapshot}
             guardrailBlocked={store.guardrail.blocked}
+            subscribeTourProgress={store.subscribeTourProgress}
             onToggleTour={store.toggleTour}
             onPrevStep={store.prevTourStep}
             onNextStep={store.nextTourStep}
@@ -145,10 +179,11 @@ export function App() {
             targetLanguage={store.targetLanguage}
             engineState={store.engineState}
             apiAvailable={store.usageSummary.available && store.usageSummary.signSpeakKeyConfigured}
+            exhibit={store.activeExhibit}
             glossaryTerms={activeGlossaryTerms}
             activeGlossaryTerm={store.activeGlossaryTerm}
             guardrailBlocked={store.guardrail.blocked}
-            onSignGlossaryTerm={(term) => void store.signGlossaryTerm(term)}
+            onSignGlossaryTerm={(term, opts) => void store.signGlossaryTerm(term, opts)}
             onSubmitFeedback={store.submitSegmentFeedback}
             onOpenByok={() => store.setByokOpen(true)}
           />
@@ -186,54 +221,99 @@ export function App() {
 
       <ScopeFooter attribution={store.activeExhibit.attribution} />
 
-      <PinEditorDrawer
-        open={store.pinDrawerOpen}
-        exhibit={store.activeExhibit}
-        activePin={store.activePin}
-        activePinThreads={store.activePinThreads}
-        activeGlossaryHint={store.activeGlossaryHint}
-        guardrailBlocked={store.guardrail.blocked}
-        publishingCloud={store.publishingCloud}
-        lastShareUrl={store.lastShareUrl}
-        canUndo={store.canUndo}
-        canRedo={store.canRedo}
-        onClose={() => store.setPinDrawerOpen(false)}
-        onSelectPin={store.selectPin}
-        onStartAddPin={() => store.setAddPinMode(true)}
-        onUpdatePin={store.updatePin}
-        onDeletePin={store.deletePin}
-        onResetAnchor={() => store.setPinManualAnchor(null, true)}
-        onAddGlossaryTerm={store.addGlossaryTerm}
-        onRemoveGlossaryTerm={store.removeGlossaryTerm}
-        onSignGlossaryTerm={(term) => void store.signGlossaryTerm(term)}
-        onAddThreadMessage={store.addPinThreadMessage}
-        onSignThreadMessage={(msg) => void store.signThreadMessage(msg)}
-        onShareCloudLink={store.publishActiveDeckToCloud}
-        onExportDeckJson={store.exportActiveDeckJson}
-        onImportDeckJson={(file) => void store.importDeckJsonFile(file)}
-        onReextractAutoPins={() => void store.reextractAutoPins()}
-        onUndo={store.undo}
-        onRedo={store.redo}
-        onResetExhibit={store.resetActiveExhibit}
-        onSelectPdfPage={(page) => void store.selectPdfPage(page)}
-        onOpenBidirectional={() => void store.openAskInAsl('sample')}
-      />
+      {store.pinDrawerOpen ? (
+        <Suspense fallback={null}>
+          <PinEditorDrawer
+            open={store.pinDrawerOpen}
+            initialTab={store.pinDrawerTab}
+            exhibit={store.activeExhibit}
+            activePin={store.activePin}
+            activePinThreads={store.activePinThreads}
+            pdfThumbnails={store.activePdfThumbnails}
+            activeGlossaryHint={store.activeGlossaryHint}
+            guardrailBlocked={store.guardrail.blocked}
+            publishingCloud={store.publishingCloud}
+            lastShareUrl={store.lastShareUrl}
+            canUndo={store.canUndo}
+            canRedo={store.canRedo}
+            onClose={() => store.setPinDrawerOpen(false)}
+            onSelectPin={store.selectPin}
+            onStartAddPin={() => store.setAddPinMode(true)}
+            onUpdatePin={store.updatePin}
+            onDeletePin={store.deletePin}
+            onDeleteCustomExhibit={store.deleteCustomExhibit}
+            onRenameCustomExhibit={store.renameCustomExhibit}
+            onResetAnchor={() => store.setPinManualAnchor(null, true)}
+            onAddGlossaryTerm={store.addGlossaryTerm}
+            onRemoveGlossaryTerm={store.removeGlossaryTerm}
+            onSignGlossaryTerm={(term) => void store.signGlossaryTerm(term)}
+            onAddThreadMessage={store.addPinThreadMessage}
+            onSignThreadMessage={(msg) => void store.signThreadMessage(msg)}
+            onShareCloudLink={store.publishActiveDeckToCloud}
+            onExportDeckJson={store.exportActiveDeckJson}
+            onImportDeckJson={(file) => void store.importDeckJsonFile(file)}
+            onReextractAutoPins={() => void store.reextractAutoPins()}
+            onUndo={store.undo}
+            onRedo={store.redo}
+            onResetExhibit={store.resetActiveExhibit}
+            onSelectPdfPage={(page) => void store.selectPdfPage(page)}
+            onOpenBidirectional={() => void store.openAskInAsl('sample')}
+          />
+        </Suspense>
+      ) : null}
 
-      <ConsentSheet
-        open={store.consentOpen}
-        onClose={() => store.setConsentOpen(false)}
-        onConfirmBiometric={store.confirmBiometricConsent}
-        onUsePublicDomainSample={store.chooseZeroBiometricSample}
-      />
+      {store.studyDialogOpen ? (
+        <Suspense fallback={null}>
+          <DeafStudyDialog
+            open={store.studyDialogOpen}
+            exhibit={store.activeExhibit}
+            guardrailBlocked={store.guardrail.blocked}
+            previewPlaybackRate={store.previewPlaybackRate}
+            previewMirrored={store.previewMirrored}
+            previewLoop={store.previewLoop}
+            onChangePlaybackRate={store.setPreviewPlaybackRate}
+            onToggleMirror={() => store.setPreviewMirrored((v) => !v)}
+            onToggleLoop={() => store.setPreviewLoop((v) => !v)}
+            onSelectPin={store.selectPin}
+            onSignText={(text) => void store.signGlossaryTerm(text, { startSessionIfIdle: true })}
+            onClose={() => store.setStudyDialogOpen(false)}
+          />
+        </Suspense>
+      ) : null}
 
-      <ByokModal
-        open={store.byokOpen}
-        byokKey={store.byokKey}
-        usageSummary={store.usageSummary}
-        onClose={() => store.setByokOpen(false)}
-        onSaveKey={store.saveByokKey}
-        onRefreshUsage={() => void store.refreshUsageSummary()}
-      />
+      {store.pendingAutoPinReview ? (
+        <Suspense fallback={null}>
+          <AutoPinReviewDialog
+            review={store.pendingAutoPinReview}
+            onApply={store.applyAutoPinReview}
+            onDismiss={store.dismissAutoPinReview}
+          />
+        </Suspense>
+      ) : null}
+
+      {store.consentOpen ? (
+        <Suspense fallback={null}>
+          <ConsentSheet
+            open={store.consentOpen}
+            onClose={() => store.setConsentOpen(false)}
+            onConfirmBiometric={store.confirmBiometricConsent}
+            onUsePublicDomainSample={store.chooseZeroBiometricSample}
+          />
+        </Suspense>
+      ) : null}
+
+      {store.byokOpen ? (
+        <Suspense fallback={null}>
+          <ByokModal
+            open={store.byokOpen}
+            byokKey={store.byokKey}
+            usageSummary={store.usageSummary}
+            onClose={() => store.setByokOpen(false)}
+            onSaveKey={store.saveByokKey}
+            onRefreshUsage={() => void store.refreshUsageSummary()}
+          />
+        </Suspense>
+      ) : null}
     </div>
   );
 }
