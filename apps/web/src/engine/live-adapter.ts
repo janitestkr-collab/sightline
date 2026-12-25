@@ -640,6 +640,7 @@ export function createSightlineLiveAdapter(
   let activeGazeRefiner: GazeRefiner | null = null;
   let currentSampleVideoUrl: string | null = null;
   let hasActiveMic = false;
+  let sessionHasSlr = false;
   let disconnectGraceTimer: ReturnType<typeof setTimeout> | null = null;
 
   let compositor: AlphaCompositor | null = null;
@@ -776,6 +777,7 @@ export function createSightlineLiveAdapter(
     }
     activeClipSourceStream = null;
     hasActiveMic = false;
+    sessionHasSlr = false;
 
     if (fsmUnsubscribe) {
       fsmUnsubscribe();
@@ -827,7 +829,7 @@ export function createSightlineLiveAdapter(
             ? { slgBackgroundColor: opts.stageBgHex }
             : {}),
           eagerness: 'balanced',
-          sadEnabled: true,
+          sadEnabled: opts.modalities.includes('slr'),
           asrHint: opts.asrHint.slice(0, DEMO_BUDGET_POLICY.GLOSSARY_MAX_CHARS),
         }),
       });
@@ -952,9 +954,16 @@ export function createSightlineLiveAdapter(
       // Honest Local WebGL2 Preview fallback when no Sign-Speak key or Worker API is active
       if (!sessionResult.ok) {
         currentSessionOrigin = 'local_preview';
+        const slrRequested = opts.modalities.includes('slr');
+        sessionHasSlr = slrRequested;
 
-        // Exercise real SampleStreamController when sample video is active in a DOM environment
-        if (opts.videoSource === 'sample' && opts.sampleVideoUrl && typeof document !== 'undefined') {
+        // Exercise real SampleStreamController only when SLR input is active (Bidirectional mode)
+        if (
+          slrRequested &&
+          opts.videoSource === 'sample' &&
+          opts.sampleVideoUrl &&
+          typeof document !== 'undefined'
+        ) {
           try {
             const ctrl = createSampleStreamController({});
             const handle = await ctrl.prepare(opts.sampleVideoUrl);
@@ -978,7 +987,10 @@ export function createSightlineLiveAdapter(
           phase: 'active',
           sessionOrigin: 'local_preview',
           queuePosition: null,
-          sadState: opts.videoSource === 'sample' || Boolean(opts.webcamStream) ? 'signing' : 'idle',
+          sadState:
+            slrRequested && (opts.videoSource === 'sample' || Boolean(opts.webcamStream))
+              ? 'signing'
+              : 'idle',
           slgState: 'signing',
           compositorTier: resolvedTier,
           statusMessage: `Local WebGL2 Preview (No Sign-Speak API key active)`,
@@ -1000,6 +1012,7 @@ export function createSightlineLiveAdapter(
       // Real Sign-Speak Live WebRTC Path (WhipClient + SessionFsmController + SampleStream + AlphaCompositor)
       let activeMinted = sessionResult.data;
       currentSessionOrigin = 'live_api';
+      sessionHasSlr = activeMinted.lockedConfig.modalities.includes('slr');
       const initialScript = (
         opts as StartSessionOptions & { readonly initialScript?: string }
       ).initialScript?.trim();
@@ -1044,16 +1057,16 @@ export function createSightlineLiveAdapter(
               fsmController.requestSlgRender(initialScript);
             }
 
-            // P0-1: Defer SampleStreamController.play() until AFTER session.admitted,
-            // and trigger slr.start when sample plays or when SAD beta is unavailable.
-            if (opts.videoSource === 'sample' && sampleStreamController) {
-              if (slrEnabled) {
+            // P0-1: Only play SampleStreamController and emit slr.start when SLR is enabled
+            // (Explore mode mints SLG-only ['slg'] and never triggers background sample SLR).
+            if (slrEnabled) {
+              if (opts.videoSource === 'sample' && sampleStreamController) {
+                fsmController.requestSlrStart();
+                void sampleStreamController.play().catch(() => {});
+                startRecorderSafe(activeClipSourceStream);
+              } else if (!sadEnabled) {
                 fsmController.requestSlrStart();
               }
-              void sampleStreamController.play().catch(() => {});
-              startRecorderSafe(activeClipSourceStream);
-            } else if (!sadEnabled && slrEnabled) {
-              fsmController.requestSlrStart();
             }
           }
 
@@ -1169,29 +1182,31 @@ export function createSightlineLiveAdapter(
         });
       });
 
-      // Prepare outgoing media tracks (same-origin SampleStream or consented live webcam)
-      // SampleStreamController.play() is strictly deferred until session.admitted arrives.
+      // Prepare outgoing media tracks only when SLR is enabled in lockedConfig.modalities.
+      // Explore mode mints SLG-only (['slg']), keeping video recvonly with zero sample playback.
       let videoTrack: MediaStreamTrack | null = null;
       let micTrack: MediaStreamTrack | null = null;
 
-      if (opts.videoSource === 'sample' && opts.sampleVideoUrl) {
-        const ctrl = createSampleStreamController({
-          onEnded: () => {
-            if (currentSessionOrigin === 'live_api' && fsmController) {
-              fsmController.requestSlrStop();
-            }
-          },
-        });
-        const handle = await ctrl.prepare(opts.sampleVideoUrl);
-        sampleStreamController = ctrl;
-        activeClipSourceStream = handle.stream;
-        videoTrack = handle.videoTrack;
-        micTrack = handle.audioTrack;
-      } else if (opts.webcamStream) {
-        videoTrack = opts.webcamStream.getVideoTracks()[0] ?? null;
-        micTrack = opts.webcamStream.getAudioTracks()[0] ?? null;
-        activeClipSourceStream = opts.webcamStream;
-        startRecorderSafe(opts.webcamStream);
+      if (sessionHasSlr) {
+        if (opts.videoSource === 'sample' && opts.sampleVideoUrl) {
+          const ctrl = createSampleStreamController({
+            onEnded: () => {
+              if (currentSessionOrigin === 'live_api' && fsmController) {
+                fsmController.requestSlrStop();
+              }
+            },
+          });
+          const handle = await ctrl.prepare(opts.sampleVideoUrl);
+          sampleStreamController = ctrl;
+          activeClipSourceStream = handle.stream;
+          videoTrack = handle.videoTrack;
+          micTrack = handle.audioTrack;
+        } else if (opts.webcamStream) {
+          videoTrack = opts.webcamStream.getVideoTracks()[0] ?? null;
+          micTrack = opts.webcamStream.getAudioTracks()[0] ?? null;
+          activeClipSourceStream = opts.webcamStream;
+          startRecorderSafe(opts.webcamStream);
+        }
       }
 
       fsm.markConnecting();
@@ -1303,7 +1318,7 @@ export function createSightlineLiveAdapter(
         return;
       }
 
-      if (currentSampleVideoUrl) {
+      if (sessionHasSlr && currentSampleVideoUrl) {
         if (sampleStreamController) {
           await sampleStreamController.dispose();
           sampleStreamController = null;

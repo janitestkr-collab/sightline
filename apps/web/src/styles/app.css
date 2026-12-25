@@ -666,13 +666,13 @@ a {
   font-size: 28px;
 }
 
-/* Transparent / Solid WebGL2 SLG.3 Avatar Stage Layer — compositor-only transform positioning */
+/* Transparent / Solid WebGL2 SLG.3 Avatar Stage Layer — floor-anchored compositor-only positioning */
 .avatar-stage-anchor {
   position: absolute;
-  top: 0;
+  bottom: 0;
   left: 0;
   z-index: 6;
-  transform-origin: top left;
+  transform-origin: bottom left;
   pointer-events: auto;
 }
 
@@ -709,6 +709,7 @@ a {
   width: 100%;
   height: 100%;
   object-fit: contain;
+  object-position: center bottom;
   display: block;
 }
 
@@ -730,6 +731,11 @@ a {
   display: block;
 }
 
+.avatar-preview-video.is-canvas-backed {
+  opacity: 0;
+  pointer-events: none;
+}
+
 /* Tight signer-column crop keeping NOAA right-side broadcast graphic & text completely outside the frame */
 .avatar-preview-video.is-noaa-crop {
   object-position: 0% 24%;
@@ -737,24 +743,71 @@ a {
   transform-origin: 6% 34%;
 }
 
-.avatar-play-overlay {
+.avatar-poster-canvas {
   position: absolute;
-  bottom: var(--space-sm);
-  right: var(--space-sm);
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  object-position: center bottom;
+  display: block;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.avatar-poster-canvas.is-ready {
+  opacity: 1;
+}
+
+/* Centered quiet idle prompt so idle mobile 390/360px & desktop never show an empty dark box */
+.avatar-idle-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-xs);
+  padding: var(--space-sm);
+  pointer-events: none;
+}
+
+.avatar-idle-overlay.has-poster {
+  justify-content: flex-end;
+}
+
+.avatar-idle-overlay.is-playing {
+  align-items: flex-end;
+  justify-content: flex-end;
+}
+
+.avatar-play-overlay {
+  pointer-events: auto;
   min-width: var(--touch-min);
   min-height: var(--touch-min);
-  padding: 0 var(--space-sm);
+  padding: 0 var(--space-md);
   border-radius: var(--radius-pill);
   border: 1px solid var(--color-dark-hairline-strong);
   background-color: var(--color-dark-control-bg);
   color: var(--color-body-on-dark);
-  font-size: var(--text-fine-print);
+  font-size: var(--text-caption);
   font-weight: var(--weight-semibold);
-  letter-spacing: 0;
+  letter-spacing: -0.015em;
   white-space: nowrap;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: var(--space-xs);
+}
+
+.avatar-idle-caption {
+  font-size: var(--text-fine-print);
+  font-weight: var(--weight-regular);
+  letter-spacing: 0;
+  line-height: 1.3;
+  color: var(--color-body-muted);
+  text-align: center;
 }
 
 .avatar-play-overlay:active {
@@ -901,6 +954,7 @@ a {
 .avatar-stage-anchor.is-mobile-docked {
   position: relative;
   top: auto;
+  bottom: auto;
   left: auto;
   width: min(100%, 300px);
   height: 140px;
@@ -2036,9 +2090,8 @@ dialog.apple-dialog::backdrop {
     bottom: var(--space-sm);
   }
 
-  .avatar-play-overlay {
-    bottom: var(--space-xs);
-    right: var(--space-xs);
+  .avatar-idle-overlay {
+    padding: var(--space-xs);
   }
 
   .caption-rail-inner {

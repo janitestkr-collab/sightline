@@ -1,4 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  computeDarkCurtainMatteAlpha,
+  computePreviewSourceCrop,
+} from '../engine/live-adapter';
 import { AdaCapitolSvg } from '../exhibits/AdaCapitolSvg';
 import { ExhibitStageOverlay } from '../exhibits/ExhibitStageOverlay';
 import { NoaaLightningSvg } from '../exhibits/NoaaLightningSvg';
@@ -130,6 +134,8 @@ export function SpatialStage({
   const avatarVideoRef = useRef<HTMLVideoElement | null>(null);
   const avatarCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const samplePreviewVideoRef = useRef<HTMLVideoElement | null>(null);
+  const idlePosterCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const previewRafRef = useRef<number | null>(null);
   const bidirectionalVideoRef = useRef<HTMLVideoElement | null>(null);
   const controlsMenuRef = useRef<HTMLDivElement | null>(null);
 
@@ -139,6 +145,7 @@ export function SpatialStage({
   const latestManualAnchorRef = useRef<AvatarAnchor | null>(null);
   const [isFileDragOver, setIsFileDragOver] = useState(false);
   const [previewPlaying, setPreviewPlaying] = useState(false);
+  const [posterReady, setPosterReady] = useState(false);
   const [mirrorCamera, setMirrorCamera] = useState(true);
   const [avatarMenuOpen, setAvatarMenuOpen] = useState(false);
   const [showWordDiff, setShowWordDiff] = useState(false);
@@ -241,13 +248,17 @@ export function SpatialStage({
     exhibit.id,
   ]);
 
-  // GPU-composited transform placement (zero left/top animation)
+  // GPU-composited transform placement anchored flush to stage floor (bottom: 0) on desktop
   const avatarWidthPx = Math.round(quadrant.avatarW * stageDims.width);
   const avatarHeightPx = Math.round(quadrant.avatarH * stageDims.height);
   const avatarTranslateX = Math.round(quadrant.avatarX * stageDims.width);
-  const avatarTranslateY = Math.round(quadrant.avatarY * stageDims.height);
+  const floorTopPx = Math.max(0, stageDims.height - avatarHeightPx);
+  const avatarTopPx = activePin.manualAvatarAnchor
+    ? Math.round(quadrant.avatarY * stageDims.height)
+    : floorTopPx;
+  const avatarTranslateY = avatarTopPx - floorTopPx;
 
-  // Compute exact desktop avatar near-shoulder client coordinate so SVG tether touches shoulder (0px gap)
+  // Compute exact desktop avatar near-shoulder client coordinate so SVG tether lands beside the near shoulder
   useLayoutEffect(() => {
     if (stageMode !== 'explore' || quadrant.dockedBelowStage || !stageBoxRef.current) {
       setAvatarShoulderClient(null);
@@ -258,9 +269,10 @@ export function SpatialStage({
       if (!box || box.width <= 0 || box.height <= 0) return;
       const avatarLeft = box.left + avatarTranslateX;
       const avatarRight = avatarLeft + avatarWidthPx;
-      const avatarTop = box.top + avatarTranslateY;
-      // Transparent canvas has slight inner silhouette margin; framed tile touches edge cleanly
-      const insetPx = showLiveCanvas && slgBacking === 'transparent' ? avatarWidthPx * 0.15 : 2;
+      const avatarTop = box.top + avatarTopPx;
+      // Offset projected transparent slg.3 tether inward by +0.11 * width (0.15 + 0.11 = 0.26)
+      // past transparent canvas padding so the #2997ff dot lands right beside the near shoulder
+      const insetPx = showLiveCanvas && slgBacking === 'transparent' ? avatarWidthPx * 0.26 : 2;
       const shoulderX =
         quadrant.side === 'right' ? avatarLeft + insetPx : avatarRight - insetPx;
       const shoulderY = avatarTop + avatarHeightPx * 0.36;
@@ -275,10 +287,11 @@ export function SpatialStage({
     };
   }, [
     stageMode,
+    exhibit.id,
     quadrant.dockedBelowStage,
     quadrant.side,
     avatarTranslateX,
-    avatarTranslateY,
+    avatarTopPx,
     avatarWidthPx,
     avatarHeightPx,
     showLiveCanvas,
@@ -306,23 +319,116 @@ export function SpatialStage({
     }
   }, [stageMode, videoSource, webcamStream, exhibit.sampleVideo]);
 
-  // Prime a crisp mid-signing frame of the idle Public Domain ASL preview cleanly (avoid black fade-in at t=0)
+  // Reset idle poster state cleanly when exhibit changes
+  useEffect(() => {
+    setPosterReady(false);
+    setPreviewPlaying(false);
+  }, [exhibit.sampleVideo, exhibit.id]);
+
+  // Draw a cleanly cropped signer frame onto the idle poster canvas (NOAA curtain-keyed when paused)
+  const drawCroppedIdleFrame = useCallback(
+    (vid: HTMLVideoElement, applyCurtainKey: boolean): boolean => {
+      const canvas = idlePosterCanvasRef.current;
+      if (!canvas || vid.readyState < 2 || vid.videoWidth <= 0 || vid.videoHeight <= 0) {
+        return false;
+      }
+      const targetW = quadrant.dockedBelowStage ? 360 : 480;
+      const targetH = quadrant.dockedBelowStage ? 168 : 360;
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
+      const ctx = canvas.getContext('2d', { willReadFrequently: applyCurtainKey });
+      if (!ctx) return false;
+
+      const cropMode = exhibit.id === 'noaa-lightning' ? 'noaa' : 'center';
+      const crop = computePreviewSourceCrop(
+        vid.videoWidth,
+        vid.videoHeight,
+        targetW,
+        targetH,
+        cropMode,
+      );
+
+      ctx.clearRect(0, 0, targetW, targetH);
+      ctx.drawImage(
+        vid,
+        crop.sx,
+        crop.sy,
+        crop.sw,
+        crop.sh,
+        crop.dx,
+        crop.dy,
+        crop.dw,
+        crop.dh,
+      );
+
+      if (applyCurtainKey && cropMode === 'noaa') {
+        try {
+          const img = ctx.getImageData(0, 0, targetW, targetH);
+          const data = img.data;
+          const contentLeft = crop.dx;
+          const contentRight = crop.dx + crop.dw;
+          for (let y = 0; y < targetH; y++) {
+            for (let x = 0; x < targetW; x++) {
+              const idx = (y * targetW + x) * 4;
+              const alpha = computeDarkCurtainMatteAlpha(
+                data[idx] ?? 0,
+                data[idx + 1] ?? 0,
+                data[idx + 2] ?? 0,
+                x,
+                y,
+                contentLeft,
+                contentRight,
+              );
+              data[idx + 3] = Math.round(alpha * 255);
+            }
+          }
+          ctx.putImageData(img, 0, 0);
+        } catch {
+          // Keep cleanly cropped drawImage frame if pixel readback is restricted
+        }
+      }
+      return true;
+    },
+    [exhibit.id, quadrant.dockedBelowStage],
+  );
+
+  // Prime a crisp mid-signing still poster frame of the idle Public Domain ASL preview (avoid dark empty box)
   useEffect(() => {
     const vid = samplePreviewVideoRef.current;
     if (!vid || stageMode !== 'explore' || showLiveCanvas) return;
     let cancelled = false;
 
-    const seekToSignerFrame = () => {
-      if (cancelled || previewPlaying) return;
-      try {
-        if (Number.isFinite(vid.duration) && vid.duration > 2.2) {
-          vid.currentTime = 2.2;
-        }
-      } catch {
-        // Ignore if media range seek is unsupported
+    const paintPoster = () => {
+      if (cancelled) return;
+      if (drawCroppedIdleFrame(vid, true)) {
+        setPosterReady(true);
       }
     };
 
+    const seekToSignerFrame = () => {
+      if (cancelled || previewPlaying) return;
+      if (Number.isFinite(vid.duration) && vid.duration > 2.2 && vid.currentTime < 0.5) {
+        try {
+          vid.currentTime = 2.2;
+          return;
+        } catch {
+          // Fall through and paint current decoded frame if range seek is unsupported
+        }
+      }
+      if (vid.readyState >= 2) {
+        paintPoster();
+      }
+    };
+
+    const handleSeeked = () => {
+      if (!cancelled && !previewPlaying) {
+        paintPoster();
+      }
+    };
+
+    vid.addEventListener('seeked', handleSeeked);
     if (vid.readyState >= 2) {
       seekToSignerFrame();
     } else {
@@ -330,9 +436,39 @@ export function SpatialStage({
     }
     return () => {
       cancelled = true;
+      vid.removeEventListener('seeked', handleSeeked);
       vid.removeEventListener('loadeddata', seekToSignerFrame);
     };
-  }, [exhibit.sampleVideo, stageMode, showLiveCanvas, previewPlaying]);
+  }, [exhibit.sampleVideo, stageMode, showLiveCanvas, previewPlaying, drawCroppedIdleFrame]);
+
+  // Keep cropped signer canvas in sync while user explicitly plays idle sample preview
+  useEffect(() => {
+    if (!previewPlaying || stageMode !== 'explore' || showLiveCanvas) {
+      if (previewRafRef.current !== null) {
+        cancelAnimationFrame(previewRafRef.current);
+        previewRafRef.current = null;
+      }
+      return;
+    }
+    const vid = samplePreviewVideoRef.current;
+    if (!vid) return;
+    let active = true;
+    const tick = () => {
+      if (!active) return;
+      if (drawCroppedIdleFrame(vid, false)) {
+        setPosterReady(true);
+      }
+      previewRafRef.current = requestAnimationFrame(tick);
+    };
+    previewRafRef.current = requestAnimationFrame(tick);
+    return () => {
+      active = false;
+      if (previewRafRef.current !== null) {
+        cancelAnimationFrame(previewRafRef.current);
+        previewRafRef.current = null;
+      }
+    };
+  }, [previewPlaying, stageMode, showLiveCanvas, drawCroppedIdleFrame]);
 
   const handleAvatarPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!dragAnchorEnabled) return;
@@ -341,9 +477,12 @@ export function SpatialStage({
     if (!box) return;
     setDragOffset({
       dx: e.clientX - box.left - avatarTranslateX,
-      dy: e.clientY - box.top - avatarTranslateY,
+      dy: e.clientY - box.top - avatarTopPx,
     });
-    latestManualAnchorRef.current = { x: quadrant.avatarX, y: quadrant.avatarY };
+    latestManualAnchorRef.current = {
+      x: quadrant.avatarX,
+      y: avatarTopPx / Math.max(1, box.height),
+    };
     setDraggingAvatar(true);
   };
 
@@ -855,36 +994,58 @@ export function SpatialStage({
           }
         />
       ) : (
-        <div className="avatar-preview-frame">
+        <div
+          className="avatar-preview-frame"
+          data-poster-ready={posterReady ? 'true' : 'false'}
+          data-playing={previewPlaying ? 'true' : 'false'}
+        >
           {exhibit.sampleVideo ? (
-            <video
-              ref={samplePreviewVideoRef}
-              key={exhibit.sampleVideo}
-              poster={DARK_STAGE_POSTER}
-              className={`avatar-preview-video${exhibit.id === 'noaa-lightning' ? ' is-noaa-crop' : ''}`}
-              src={exhibit.sampleVideo}
-              playsInline
-              muted
-              loop
-              preload="auto"
-              aria-label={`${exhibit.sampleLabel ?? 'Public Domain ASL signer clip'} for ${exhibit.shortLabel}`}
-            />
+            <>
+              <video
+                ref={samplePreviewVideoRef}
+                key={exhibit.sampleVideo}
+                poster={DARK_STAGE_POSTER}
+                className={`avatar-preview-video${exhibit.id === 'noaa-lightning' ? ' is-noaa-crop' : ''}${posterReady ? ' is-canvas-backed' : ''}`}
+                src={exhibit.sampleVideo}
+                playsInline
+                muted
+                loop
+                preload="auto"
+                aria-label={`${exhibit.sampleLabel ?? 'Public Domain ASL signer clip'} for ${exhibit.shortLabel}`}
+              />
+              <canvas
+                ref={idlePosterCanvasRef}
+                className={`avatar-poster-canvas${posterReady ? ' is-ready' : ''}`}
+                aria-hidden="true"
+              />
+            </>
           ) : null}
           {exhibit.sampleVideo ? (
-            <button
-              type="button"
-              className="avatar-play-overlay"
-              aria-label={
-                previewPlaying
-                  ? 'Pause Public Domain ASL sample preview'
-                  : 'Play Public Domain ASL sample preview'
-              }
-              onClick={toggleSamplePreview}
+            <div
+              className={`avatar-idle-overlay${previewPlaying ? ' is-playing' : ''}${posterReady ? ' has-poster' : ''}`}
             >
-              {previewPlaying ? <StopIcon size={14} /> : <PlayIcon size={14} />}
-              <span>{previewPlaying ? 'Pause' : 'Play ASL'}</span>
-            </button>
-          ) : null}
+              <button
+                type="button"
+                className="avatar-play-overlay"
+                aria-label={
+                  previewPlaying
+                    ? 'Pause Public Domain ASL sample preview'
+                    : 'Play Public Domain ASL sample preview'
+                }
+                onClick={toggleSamplePreview}
+              >
+                {previewPlaying ? <StopIcon size={14} /> : <PlayIcon size={14} />}
+                <span>{previewPlaying ? 'Pause' : 'Play ASL'}</span>
+              </button>
+              {!previewPlaying && !posterReady ? (
+                <span className="avatar-idle-caption">Spatial ASL preview</span>
+              ) : null}
+            </div>
+          ) : (
+            <div className="avatar-idle-overlay">
+              <span className="avatar-idle-caption">Start Live ASL above</span>
+            </div>
+          )}
         </div>
       )}
     </div>
