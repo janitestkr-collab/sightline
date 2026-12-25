@@ -165,7 +165,7 @@ export interface PdfDocumentLike {
 }
 
 export interface PdfJsModuleLike {
-  getDocument(params: { readonly data: Uint8Array }): {
+  getDocument(params: { readonly data: Uint8Array; readonly isEvalSupported?: boolean }): {
     readonly promise: Promise<PdfDocumentLike>;
   };
 }
@@ -230,93 +230,167 @@ function parseSvgDimensions(svgMarkup: string): { readonly width: number; readon
   };
 }
 
+const MAX_SVG_SANITIZE_PASSES = 12;
+
+function sanitizeAllowedTagAttributes(
+  rawAttrs: string,
+  onStripped: () => void
+): readonly string[] {
+  const cleanAttrs: string[] = [];
+  const attrRegex = /([A-Za-z_:][A-Za-z0-9_.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g;
+  let match: RegExpExecArray | null = attrRegex.exec(rawAttrs);
+  while (match !== null) {
+    const attrName = match[1] ?? "";
+    const lowerAttr = attrName.toLowerCase();
+    const attrValue = (match[2] ?? match[3] ?? match[4] ?? "").trim();
+
+    const isEvent = lowerAttr.startsWith("on");
+    const isSafeAttr = SAFE_SVG_ATTRIBUTES.has(lowerAttr);
+
+    if (isEvent || !isSafeAttr || UNSAFE_VALUE_PATTERN.test(attrValue)) {
+      onStripped();
+    } else if (lowerAttr === "href" || lowerAttr === "xlink:href") {
+      if (SAFE_FRAGMENT_REF_PATTERN.test(attrValue)) {
+        cleanAttrs.push(`href="${escapeXmlAttr(attrValue)}"`);
+      } else {
+        onStripped();
+      }
+    } else if (
+      (lowerAttr === "fill" ||
+        lowerAttr === "stroke" ||
+        lowerAttr === "clip-path" ||
+        lowerAttr === "mask") &&
+      /url\s*\(/i.test(attrValue) &&
+      !/^url\s*\(\s*#[A-Za-z_][A-Za-z0-9_.:-]*\s*\)$/i.test(attrValue)
+    ) {
+      onStripped();
+    } else {
+      cleanAttrs.push(`${attrName}="${escapeXmlAttr(attrValue)}"`);
+    }
+
+    match = attrRegex.exec(rawAttrs);
+  }
+  return cleanAttrs;
+}
+
+function escapeStrayAngleBrackets(text: string): string {
+  return text.replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
 /**
- * Strict allowlist SVG sanitizer: removes scripts, foreignObject, styles, animation triggers,
- * all on* event handlers, and non-fragment URLs without writing to dangerous DOM sinks.
+ * Strict allowlist SVG sanitizer: runs an iterative fixed-point pass to eliminate nested-tag
+ * reassembly attacks, strips scripts/foreignObject/styles/event handlers/external URLs, and
+ * entity-escapes any stray '<' or '>' outside verified allowlisted tags.
  */
 export function sanitizeSvgMarkup(rawSvg: string): SanitizedSvgResult {
   let strippedCount = 0;
   let working = rawSvg;
-
-  // Strip XML processing instructions, DOCTYPE/ENTITY declarations, and comments
-  working = working.replace(/<\?[\s\S]*?\?>/g, () => {
+  const markStripped = () => {
     strippedCount += 1;
-    return "";
-  });
-  working = working.replace(/<!DOCTYPE[\s\S]*?>/gi, () => {
-    strippedCount += 1;
-    return "";
-  });
-  working = working.replace(/<!--[\s\S]*?-->/g, "");
+  };
 
-  // Remove dangerous elements together with their contents
-  for (const tag of DANGEROUS_PAIRED_TAGS) {
-    const pairedRe = new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*?<\\/${tag}\\s*>`, "gi");
-    working = working.replace(pairedRe, () => {
-      strippedCount += 1;
+  const tagRegex = /<(\/?)([A-Za-z][A-Za-z0-9:_-]*)((?:"[^"]*"|'[^']*'|[^>"'])*?)(\/?)>/g;
+
+  for (let pass = 0; pass < MAX_SVG_SANITIZE_PASSES; pass += 1) {
+    const prev = working;
+
+    // Strip XML processing instructions, DOCTYPE/ENTITY/CDATA declarations, and comments
+    working = working.replace(/<\?[\s\S]*?\?>/g, () => {
+      markStripped();
       return "";
     });
-    const selfClosingRe = new RegExp(`<${tag}\\b[^>]*\\/?>`, "gi");
-    working = working.replace(selfClosingRe, () => {
-      strippedCount += 1;
+    working = working.replace(/<!(?:DOCTYPE|ENTITY)[\s\S]*?>/gi, () => {
+      markStripped();
       return "";
     });
-  }
+    working = working.replace(/<!\[CDATA\[[\s\S]*?\]\]>/gi, () => {
+      markStripped();
+      return "";
+    });
+    working = working.replace(/<!--[\s\S]*?-->/g, "");
 
-  // Sanitize remaining tags and attributes strictly against allowlist
-  const tagRegex = /<(\/?)([A-Za-z][A-Za-z0-9:_-]*)([^>]*?)(\/?)>/g;
-  const sanitizedSvg = working.replace(
-    tagRegex,
-    (_full, closingSlash: string, rawTagName: string, rawAttrs: string, selfClose: string) => {
-      const lowerTag = rawTagName.toLowerCase();
-      if (!SAFE_SVG_ELEMENTS.has(lowerTag)) {
-        strippedCount += 1;
+    // Remove dangerous elements together with their contents and stray open/close forms
+    for (const tag of DANGEROUS_PAIRED_TAGS) {
+      const pairedRe = new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*?<\\/${tag}\\s*>`, "gi");
+      working = working.replace(pairedRe, () => {
+        markStripped();
         return "";
-      }
-      if (closingSlash) {
-        return `</${rawTagName}>`;
-      }
+      });
+      const selfClosingRe = new RegExp(`<${tag}\\b[^>]*\\/?>`, "gi");
+      working = working.replace(selfClosingRe, () => {
+        markStripped();
+        return "";
+      });
+      const strayCloseRe = new RegExp(`<\\/${tag}\\s*>`, "gi");
+      working = working.replace(strayCloseRe, () => {
+        markStripped();
+        return "";
+      });
+    }
 
-      const cleanAttrs: string[] = [];
-      const attrRegex = /([A-Za-z_:][A-Za-z0-9_.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g;
-      let match: RegExpExecArray | null = attrRegex.exec(rawAttrs);
-      while (match !== null) {
-        const attrName = match[1] ?? "";
-        const lowerAttr = attrName.toLowerCase();
-        const attrValue = (match[2] ?? match[3] ?? match[4] ?? "").trim();
-
-        const isEvent = lowerAttr.startsWith("on");
-        const isSafeAttr = SAFE_SVG_ATTRIBUTES.has(lowerAttr);
-
-        if (isEvent || !isSafeAttr || UNSAFE_VALUE_PATTERN.test(attrValue)) {
-          strippedCount += 1;
-        } else if (lowerAttr === "href" || lowerAttr === "xlink:href") {
-          if (SAFE_FRAGMENT_REF_PATTERN.test(attrValue)) {
-            cleanAttrs.push(`href="${escapeXmlAttr(attrValue)}"`);
-          } else {
-            strippedCount += 1;
-          }
-        } else if (
-          (lowerAttr === "fill" ||
-            lowerAttr === "stroke" ||
-            lowerAttr === "clip-path" ||
-            lowerAttr === "mask") &&
-          /url\s*\(/i.test(attrValue) &&
-          !/^url\s*\(\s*#[A-Za-z_][A-Za-z0-9_.:-]*\s*\)$/i.test(attrValue)
-        ) {
-          strippedCount += 1;
-        } else {
-          cleanAttrs.push(`${attrName}="${escapeXmlAttr(attrValue)}"`);
+    // Sanitize remaining tags and attributes strictly against allowlist
+    working = working.replace(
+      tagRegex,
+      (_full, closingSlash: string, rawTagName: string, rawAttrs: string, selfClose: string) => {
+        const lowerTag = rawTagName.toLowerCase();
+        if (!SAFE_SVG_ELEMENTS.has(lowerTag)) {
+          markStripped();
+          return "";
+        }
+        if (closingSlash) {
+          return `</${rawTagName}>`;
         }
 
-        match = attrRegex.exec(rawAttrs);
+        const cleanAttrs = sanitizeAllowedTagAttributes(rawAttrs, markStripped);
+        const attrStr = cleanAttrs.length > 0 ? ` ${cleanAttrs.join(" ")}` : "";
+        const suffix = selfClose ? " /" : "";
+        return `<${rawTagName}${attrStr}${suffix}>`;
       }
+    );
 
-      const attrStr = cleanAttrs.length > 0 ? ` ${cleanAttrs.join(" ")}` : "";
-      const suffix = selfClose ? " /" : "";
-      return `<${rawTagName}${attrStr}${suffix}>`;
+    if (working === prev) {
+      break;
     }
-  ).trim();
+  }
+
+  // Final canonicalization pass: emit ONLY verified allowlisted tags and escape ALL stray
+  // '<' / '>' characters in interstitial text so reassembly is impossible even after max passes.
+  const canonicalTagRe =
+    /<(\/?)([A-Za-z][A-Za-z0-9:_-]*)((?:\s+[A-Za-z_:][A-Za-z0-9_.:-]*="[^"]*")*)\s*(\/?)>/g;
+  const parts: string[] = [];
+  let cursor = 0;
+  let tagMatch: RegExpExecArray | null = canonicalTagRe.exec(working);
+  while (tagMatch !== null) {
+    if (tagMatch.index > cursor) {
+      parts.push(escapeStrayAngleBrackets(working.slice(cursor, tagMatch.index)));
+    }
+    const closingSlash = tagMatch[1] ?? "";
+    const rawTagName = tagMatch[2] ?? "";
+    const rawAttrs = tagMatch[3] ?? "";
+    const selfClose = tagMatch[4] ?? "";
+    const lowerTag = rawTagName.toLowerCase();
+
+    if (SAFE_SVG_ELEMENTS.has(lowerTag)) {
+      if (closingSlash) {
+        parts.push(`</${rawTagName}>`);
+      } else {
+        const cleanAttrs = sanitizeAllowedTagAttributes(rawAttrs, markStripped);
+        const attrStr = cleanAttrs.length > 0 ? ` ${cleanAttrs.join(" ")}` : "";
+        const suffix = selfClose ? " /" : "";
+        parts.push(`<${rawTagName}${attrStr}${suffix}>`);
+      }
+    } else {
+      markStripped();
+    }
+
+    cursor = tagMatch.index + tagMatch[0].length;
+    tagMatch = canonicalTagRe.exec(working);
+  }
+  if (cursor < working.length) {
+    parts.push(escapeStrayAngleBrackets(working.slice(cursor)));
+  }
+
+  const sanitizedSvg = parts.join("").trim();
 
   // Extract visible SVG text from safe text/title/desc elements for glossary + guardrail scanning
   const textChunks: string[] = [];
@@ -490,7 +564,7 @@ export async function loadPdfArtifact(
   const pdfJs = options.pdfJs ?? getGlobalPdfJs();
 
   if (pdfJs) {
-    const doc = await pdfJs.getDocument({ data: bytes }).promise;
+    const doc = await pdfJs.getDocument({ data: bytes, isEvalSupported: false }).promise;
     try {
       const pageCount = Math.max(1, doc.numPages);
       const selectedPage = Math.min(pageCount, Math.max(1, options.pageNumber ?? 1));

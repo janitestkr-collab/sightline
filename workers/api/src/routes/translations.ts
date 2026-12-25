@@ -10,8 +10,10 @@ import type { BudgetGuardDO } from "../budget-guard-do.js";
 import type { AppEnv } from "../env.js";
 import {
   deleteUpstreamFile,
+  fetchUpstreamFileMeta,
   getApiBase,
   mapUpstreamError,
+  parseJsonBody,
   resolveAuth,
   uploadFileAndWaitReady,
   WorkerApiError,
@@ -119,6 +121,8 @@ export async function handleFileUpload(
   if (
     auth.mode === "demo" &&
     (uploaded.durationSec === null ||
+      !Number.isFinite(uploaded.durationSec) ||
+      uploaded.durationSec <= 0 ||
       uploaded.durationSec > DEMO_BUDGET_POLICY.DEMO_MAX_MEDIA_DURATION_SEC)
   ) {
     await deleteUpstreamFile(env, auth.apiKey, uploaded.fileId);
@@ -126,10 +130,18 @@ export async function handleFileUpload(
       status: 413,
       code: "demo_duration_exceeded",
       message:
-        uploaded.durationSec === null
+        uploaded.durationSec === null || !Number.isFinite(uploaded.durationSec) || uploaded.durationSec <= 0
           ? "Demo uploads require verifiable media duration <= 60 seconds. Provide a standard MP4/WebM clip or supply your own Sign-Speak key (BYOK)."
           : "Demo uploads are capped at 60 seconds to preserve shared judging credits. Trim your clip or supply your own Sign-Speak key (BYOK).",
       allowByok: true,
+    });
+  }
+
+  if (auth.mode === "demo" && uploaded.durationSec !== null) {
+    await guard.recordUploadedFile({
+      fileId: uploaded.fileId,
+      ipHash,
+      durationSec: uploaded.durationSec,
     });
   }
 
@@ -143,7 +155,7 @@ export async function handleCreateTranslation(
   ipHash: string,
 ): Promise<Response> {
   const auth = resolveAuth(request, env);
-  const body = await request.json().catch(() => null);
+  const body = await parseJsonBody(request);
   const parsed = CreateTranslationRequestSchema.safeParse(body);
   if (!parsed.success) {
     throw new WorkerApiError({
@@ -166,8 +178,8 @@ export async function handleCreateTranslation(
     }
   }
 
-  const estimatedDurationSec = parsed.data.durationSec ?? 20;
-  const estimatedCredits =
+  let estimatedDurationSec = parsed.data.durationSec ?? 20;
+  let estimatedCredits =
     (estimatedDurationSec / 60) * OFFICIAL_CREDIT_RATES_PER_MIN.slr.batch["iris.5.gaze"];
 
   if (auth.mode === "byok") {
@@ -181,10 +193,85 @@ export async function handleCreateTranslation(
       });
     }
   } else {
+    const rpm = await guard.checkAndConsumeRpm(ipHash, DEMO_BUDGET_POLICY.DEMO_RPM_LIMIT);
+    if (!rpm.ok) {
+      throw new WorkerApiError({
+        status: 429,
+        code: "rate_limited",
+        message: "Too many translation requests. Please wait a moment.",
+        retryAfterSec: rpm.retryAfterSec,
+      });
+    }
+
+    // P1-1 / SEC-P1-1: Never trust client-supplied durationSec in demo mode.
+    // Resolve duration strictly from BudgetGuardDO (file_id + ip_hash) or server-side GET /v1/files/{fileId}.
+    const lookup = await guard.lookupUploadedFile({
+      fileId: parsed.data.fileId,
+      ipHash,
+    });
+
+    if (lookup.status === "wrong_owner") {
+      throw new WorkerApiError({
+        status: 403,
+        code: "file_not_owned",
+        message: "This uploaded file does not belong to your demo session.",
+        allowByok: true,
+      });
+    }
+
+    let verifiedDurationSec: number;
+    if (lookup.status === "found") {
+      verifiedDurationSec = lookup.durationSec;
+    } else {
+      const upstreamFile = await fetchUpstreamFileMeta(env, auth.apiKey, parsed.data.fileId);
+      if (upstreamFile.status !== "ready") {
+        throw new WorkerApiError({
+          status: 403,
+          code: "file_not_ready",
+          message: `Uploaded file is currently ${upstreamFile.status} and not ready for demo translation.`,
+          allowByok: true,
+        });
+      }
+      if (
+        upstreamFile.durationSec === null ||
+        !Number.isFinite(upstreamFile.durationSec) ||
+        upstreamFile.durationSec <= 0 ||
+        upstreamFile.durationSec > DEMO_BUDGET_POLICY.DEMO_MAX_MEDIA_DURATION_SEC
+      ) {
+        throw new WorkerApiError({
+          status: 413,
+          code: "demo_duration_exceeded",
+          message:
+            "Demo translations require server-verified ready media <= 60 seconds. Provide your own Sign-Speak key (BYOK) for longer clips.",
+          allowByok: true,
+        });
+      }
+      verifiedDurationSec = upstreamFile.durationSec;
+    }
+
+    if (
+      !Number.isFinite(verifiedDurationSec) ||
+      verifiedDurationSec <= 0 ||
+      verifiedDurationSec > DEMO_BUDGET_POLICY.DEMO_MAX_MEDIA_DURATION_SEC
+    ) {
+      throw new WorkerApiError({
+        status: 413,
+        code: "demo_duration_exceeded",
+        message:
+          "Demo translations require server-verified media duration <= 60 seconds. Provide your own Sign-Speak key (BYOK) for longer clips.",
+        allowByok: true,
+      });
+    }
+
+    estimatedDurationSec = verifiedDurationSec;
+    estimatedCredits =
+      (verifiedDurationSec / 60) * OFFICIAL_CREDIT_RATES_PER_MIN.slr.batch["iris.5.gaze"];
+
     const resv = await guard.reserveRestBudget({
       ipHash,
       estimatedCredits,
-      estimatedInputSeconds: estimatedDurationSec,
+      estimatedInputSeconds: verifiedDurationSec,
+      skipRpm: true,
     });
     if (!resv.ok) {
       throw new WorkerApiError({

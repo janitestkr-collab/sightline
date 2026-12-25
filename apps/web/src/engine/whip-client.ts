@@ -286,15 +286,19 @@ export class WhipClient {
     const sessionLeaseId = this.sessionLeaseId;
     const callId = this.callId;
 
-    if (callUrl && clientSecret) {
-      void this.fetchFn(callUrl, {
-        method: "DELETE",
-        headers: {
-          Authorization: `Bearer ${clientSecret}`,
-        },
-        keepalive: true,
-      }).catch(() => {});
-    }
+    this.closePeerResources();
+
+    const fallbackDirectDelete = () => {
+      if (callUrl && clientSecret) {
+        void this.fetchFn(callUrl, {
+          method: "DELETE",
+          headers: {
+            Authorization: `Bearer ${clientSecret}`,
+          },
+          keepalive: true,
+        }).catch(() => {});
+      }
+    };
 
     if (sessionLeaseId) {
       const payload: RealtimeHangupRequest = {
@@ -312,10 +316,19 @@ export class WhipClient {
         },
         body: JSON.stringify(payload),
         keepalive: true,
-      }).catch(() => {});
+      })
+        .then((res) => {
+          if (!res.ok) {
+            fallbackDirectDelete();
+          }
+        })
+        .catch(() => {
+          fallbackDirectDelete();
+        });
+    } else {
+      fallbackDirectDelete();
     }
 
-    this.closePeerResources();
     this.onHangup?.("pagehide");
   };
 
@@ -420,9 +433,24 @@ export class WhipClient {
       this.onTrack?.(event.track, event.streams);
     };
     pc.onconnectionstatechange = () => {
+      if (
+        pc.connectionState === "disconnected" ||
+        pc.connectionState === "failed" ||
+        pc.connectionState === "closed"
+      ) {
+        this.pendingCandidates = [];
+      }
       this.onConnectionStateChange?.(pc.connectionState);
     };
     pc.onicecandidate = ({ candidate }) => {
+      if (
+        this.closed ||
+        pc.connectionState === "disconnected" ||
+        pc.connectionState === "failed" ||
+        pc.connectionState === "closed"
+      ) {
+        return;
+      }
       this.pendingCandidates.push(candidate);
       if (this.callUrl) {
         void this.flushTrickleIce();
@@ -555,7 +583,18 @@ export class WhipClient {
   }
 
   private async flushTrickleIce(): Promise<void> {
-    if (this.closed || !this.callUrl || !this.clientSecret || !this.pc) return;
+    if (
+      this.closed ||
+      !this.callUrl ||
+      !this.clientSecret ||
+      !this.pc ||
+      this.pc.connectionState === "disconnected" ||
+      this.pc.connectionState === "failed" ||
+      this.pc.connectionState === "closed"
+    ) {
+      this.pendingCandidates = [];
+      return;
+    }
     if (this.pendingCandidates.length === 0) return;
 
     const batch = this.pendingCandidates.splice(0);
@@ -700,6 +739,7 @@ export class WhipClient {
 
   private closePeerResources(): void {
     this.detachPageHideGuard();
+    this.pendingCandidates = [];
     this.audioSender = null;
     this.videoSender = null;
     this.videoTransceiver = null;
@@ -709,6 +749,11 @@ export class WhipClient {
       // Ignore already-closed channel
     }
     this.dataChannel = null;
+    if (this.pc) {
+      this.pc.onicecandidate = null;
+      this.pc.onconnectionstatechange = null;
+      this.pc.ontrack = null;
+    }
     try {
       this.pc?.close();
     } catch {
@@ -730,20 +775,10 @@ export class WhipClient {
 
     this.closePeerResources();
 
-    const requests: Promise<unknown>[] = [];
-
-    if (callUrl && clientSecret) {
-      requests.push(
-        this.fetchFn(callUrl, {
-          method: "DELETE",
-          headers: {
-            Authorization: `Bearer ${clientSecret}`,
-          },
-          keepalive: true,
-        }).catch(() => {})
-      );
-    }
-
+    // Let Worker /api/realtime/hangup perform server-side DELETE (eliminates duplicate browser
+    // DELETE 401/404 noise with short-lived s8k_cs_ token); fall back to browser DELETE only if
+    // Worker hangup fails or no lease exists.
+    let workerHangupOk = false;
     if (sessionLeaseId) {
       const payload: RealtimeHangupRequest = {
         sessionLeaseId,
@@ -751,8 +786,8 @@ export class WhipClient {
         reportedInputSeconds: this.reportedInputSeconds,
         reportedSlgSeconds: this.reportedSlgSeconds,
       };
-      requests.push(
-        this.fetchFn(`${this.apiBaseUrl}/api/realtime/hangup`, {
+      try {
+        const res = await this.fetchFn(`${this.apiBaseUrl}/api/realtime/hangup`, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -760,11 +795,23 @@ export class WhipClient {
           },
           body: JSON.stringify(payload),
           keepalive: true,
-        }).catch(() => {})
-      );
+        });
+        workerHangupOk = res.ok;
+      } catch {
+        workerHangupOk = false;
+      }
     }
 
-    await Promise.all(requests);
+    if (!workerHangupOk && callUrl && clientSecret) {
+      await this.fetchFn(callUrl, {
+        method: "DELETE",
+        headers: {
+          Authorization: `Bearer ${clientSecret}`,
+        },
+        keepalive: true,
+      }).catch(() => {});
+    }
+
     this.clientSecret = null;
     this.callUrl = null;
     this.callId = null;

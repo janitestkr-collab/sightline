@@ -155,9 +155,14 @@ export function generateStandaloneHtmlBundle(payload: BundleExportPayload): stri
 
   let visualBlock = "";
   if (payload.diagramSvg) {
-    const cleanSvg = sanitizeSvgMarkup(payload.diagramSvg).sanitizedSvg;
+    const cleanSvgRaw = sanitizeSvgMarkup(payload.diagramSvg).sanitizedSvg;
+    const cleanSvg =
+      /^<svg\b/i.test(cleanSvgRaw) && !/\bxmlns\s*=/i.test(cleanSvgRaw)
+        ? cleanSvgRaw.replace(/^<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"')
+        : cleanSvgRaw;
+    const svgDataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(cleanSvg)}`;
     visualBlock = `<figure>
-      <div class="stage-frame" role="img" aria-label="${safeAlt}">${cleanSvg}</div>
+      <div class="stage-frame"><img src="${escapeHtml(svgDataUrl)}" alt="${safeAlt}"></div>
       <figcaption>${safeAlt}${safeAttribution ? ` — ${safeAttribution}` : ""}</figcaption>
     </figure>`;
   } else if (

@@ -46,6 +46,42 @@ function resolveCorsOrigin(request: Request, env: AppEnv): string | null {
   return null;
 }
 
+const STATIC_SECURITY_HEADERS: Record<string, string> = {
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "strict-origin-when-cross-origin",
+  "X-Frame-Options": "DENY",
+  "Permissions-Policy": "camera=(self), microphone=(self)",
+  "Content-Security-Policy":
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob:; media-src 'self' data: blob:; worker-src 'self' blob:; connect-src 'self' https://api.sign-speak.com data: blob:; font-src 'self' data: https://fonts.gstatic.com; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+};
+
+function withStaticSecurityHeaders(response: Response): Response {
+  const headers = new Headers(response.headers);
+  for (const [key, value] of Object.entries(STATIC_SECURITY_HEADERS)) {
+    if (!headers.has(key)) {
+      headers.set(key, value);
+    }
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+function decodePathParam(raw: string, paramName: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new WorkerApiError({
+      status: 400,
+      code: "invalid_parameter",
+      message: `Malformed percent-encoding in ${paramName}.`,
+      param: paramName,
+    });
+  }
+}
+
 function withCorsHeaders(response: Response, request: Request, env: AppEnv): Response {
   const headers = new Headers(response.headers);
   const allowOrigin = resolveCorsOrigin(request, env);
@@ -60,6 +96,12 @@ function withCorsHeaders(response: Response, request: Request, env: AppEnv): Res
   headers.set("Access-Control-Expose-Headers", "X-Estimated-Credits, X-Request-Id");
   headers.set("Access-Control-Max-Age", "600");
   headers.set("Vary", "Origin");
+  if (!headers.has("X-Content-Type-Options")) {
+    headers.set("X-Content-Type-Options", "nosniff");
+  }
+  if (!headers.has("Referrer-Policy")) {
+    headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
+  }
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,
@@ -141,7 +183,7 @@ export default {
 
     try {
       if (!path.startsWith("/api") && env.ASSETS) {
-        return env.ASSETS.fetch(request);
+        return withStaticSecurityHeaders(await env.ASSETS.fetch(request));
       }
 
       if (request.method === "GET" && path === "/api/health") {
@@ -201,7 +243,7 @@ export default {
             env,
             guard,
             ipHash,
-            decodeURIComponent(cancelMatch[1]),
+            decodePathParam(cancelMatch[1], "translationId"),
           ),
           request,
           env,
@@ -216,7 +258,7 @@ export default {
             env,
             guard,
             ipHash,
-            decodeURIComponent(vttMatch[1]),
+            decodePathParam(vttMatch[1], "translationId"),
           ),
           request,
           env,
@@ -231,7 +273,7 @@ export default {
             env,
             guard,
             ipHash,
-            decodeURIComponent(getTxMatch[1]),
+            decodePathParam(getTxMatch[1], "translationId"),
           ),
           request,
           env,

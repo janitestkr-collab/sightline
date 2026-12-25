@@ -126,4 +126,21 @@ describe("bundle-exporter WebVTT, timed MP3, and standalone WCAG AAA HTML bundle
     expect(html).toContain("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;");
     expect(html).toContain("<footer>");
   });
+
+  it("embeds diagramSvg via SVG-as-image data URI sandbox and blocks nested-tag XSS reassembly (P2-1 / SEC-P2-1)", () => {
+    const html = generateStandaloneHtmlBundle({
+      exhibitTitle: "Nested SVG XSS Check",
+      exhibitSlug: "nested-svg-xss",
+      exhibitAlt: "Test diagram",
+      diagramSvg:
+        '<svg viewBox="0 0 100 100"><<foo>script>alert(1)<</foo>/script><rect width="100" height="100" fill="#272729"/></svg>',
+      pins: [],
+    });
+
+    expect(html).not.toMatch(/<script/i);
+    expect(html).not.toContain("%3Cscript");
+    expect(html).not.toContain("%3cscript");
+    expect(html).toContain('<img src="data:image/svg+xml;charset=utf-8,');
+    expect(html).toContain("xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22");
+  });
 });

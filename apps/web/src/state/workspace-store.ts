@@ -119,6 +119,79 @@ const INITIAL_ENGINE_SNAPSHOT: EngineSessionSnapshot = {
   allowByokRecovery: false,
 };
 
+export function computeRealtimeModalities(
+  targetMode: StageMode,
+  hasMicStream: boolean,
+  forceIncludeAsr = false,
+): Array<'slr' | 'slg' | 'asr'> {
+  const includeAsr = forceIncludeAsr || hasMicStream;
+  if (targetMode === 'explore') {
+    return includeAsr ? ['slg', 'asr'] : ['slg'];
+  }
+  return includeAsr ? ['slr', 'slg', 'asr'] : ['slr', 'slg'];
+}
+
+export function needsAsrSessionUpgrade(
+  phase: EngineSessionSnapshot['phase'],
+  activeModalities: readonly ('slr' | 'slg' | 'asr')[],
+): boolean {
+  const sessionRunning =
+    phase === 'active' ||
+    phase === 'admitted' ||
+    phase === 'connecting' ||
+    phase === 'minting' ||
+    phase === 'waiting';
+  return !sessionRunning || !activeModalities.includes('asr');
+}
+
+export function mergeEngineStatePatch(
+  prev: EngineSessionSnapshot,
+  patch: Partial<EngineSessionSnapshot>,
+  targetMode: StageMode,
+  localSampleSegments: TranscriptSegment[],
+): EngineSessionSnapshot {
+  const nextOrigin = patch.sessionOrigin ?? prev.sessionOrigin;
+  const enteringActive = patch.phase === 'active' && prev.phase !== 'active';
+  const injectLocalSample =
+    targetMode === 'bidirectional' &&
+    patch.segments === undefined &&
+    enteringActive &&
+    prev.segments.length === 0 &&
+    nextOrigin === 'local_preview';
+
+  return {
+    ...prev,
+    ...patch,
+    segments:
+      patch.segments !== undefined
+        ? patch.segments
+        : injectLocalSample
+          ? localSampleSegments
+          : prev.segments,
+  };
+}
+
+export interface EnableHearingMicDeps {
+  audioTrack: MediaStreamTrack;
+  phase: EngineSessionSnapshot['phase'];
+  activeModalities: readonly ('slr' | 'slg' | 'asr')[];
+  startOrUpgradeSessionWithAsr: () => Promise<void>;
+  attachAudioTrack: (track: MediaStreamTrack | null) => Promise<void> | void;
+  setAsrMuted: (muted: boolean) => void;
+}
+
+export async function enableHearingMicWithUpgrade(
+  deps: EnableHearingMicDeps,
+): Promise<'upgraded' | 'attached'> {
+  if (needsAsrSessionUpgrade(deps.phase, deps.activeModalities)) {
+    await deps.startOrUpgradeSessionWithAsr();
+    return 'upgraded';
+  }
+  await deps.attachAudioTrack(deps.audioTrack);
+  deps.setAsrMuted(false);
+  return 'attached';
+}
+
 export function useWorkspaceStore() {
   const [exhibits, setExhibits] = useState<ExhibitAsset[]>(() => [
     ...cloneExhibits(BUILTIN_EXHIBITS),
@@ -181,7 +254,6 @@ export function useWorkspaceStore() {
   const pinRenderTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const undoBurstTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const undoBurstActiveRef = useRef<boolean>(false);
-  const lastSignedAsrIdRef = useRef<string | null>(null);
   const translationCacheRef = useRef<Map<string, { text: string; origin: 'live_api' | 'offline_fallback' }>>(
     new Map(),
   );
@@ -195,6 +267,8 @@ export function useWorkspaceStore() {
   activePinIdRef.current = activePinId;
   const stageModeRef = useRef<StageMode>(stageMode);
   stageModeRef.current = stageMode;
+  const enginePhaseRef = useRef<EngineSessionSnapshot['phase']>(engineState.phase);
+  enginePhaseRef.current = engineState.phase;
   const biometricConsentedRef = useRef<boolean>(biometricConsented);
   biometricConsentedRef.current = biometricConsented;
   const activeSessionModalitiesRef = useRef<Array<'slr' | 'slg' | 'asr'>>([]);
@@ -819,41 +893,13 @@ export function useWorkspaceStore() {
     setEngineState((prev) => ({ ...prev, asrMuted: true }));
   }, []);
 
-  const toggleHearingMic = useCallback(async () => {
-    if (micActive) {
-      await stopHearingMic();
-      setPoliteAnnouncement('Hearing microphone muted.');
-      return;
-    }
-    if (guardrail.blocked) {
-      setAssertiveAnnouncement(
-        `${guardrail.title ?? 'Blocked domain'}: Live ASR microphone blocked under ${guardrail.policyClause}.`,
-      );
-      return;
-    }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-      const audioTrack = stream.getAudioTracks()[0] ?? null;
-      if (!audioTrack) {
-        stream.getTracks().forEach((t) => t.stop());
-        setAssertiveAnnouncement('No audio track returned by microphone.');
-        return;
-      }
-      micStreamRef.current = stream;
-      setMicActive(true);
-      const engine = getSightlineEngine();
-      await engine.attachAudioTrack?.(audioTrack);
-      engine.setAsrMuted(false);
-      setEngineState((prev) => ({ ...prev, asrMuted: false }));
-      setPoliteAnnouncement('Hearing microphone active for Sign-Speak ASR.');
-    } catch {
-      setAssertiveAnnouncement('Microphone access unavailable. You can still type a hearing reply below.');
-    }
-  }, [micActive, stopHearingMic, guardrail]);
-
   // Live IRIS 5 Session Lifecycle
   const startLiveSession = useCallback(
-    async (overrideSource?: VideoSourceMode, overrideStageMode?: StageMode) => {
+    async (
+      overrideSource?: VideoSourceMode,
+      overrideStageMode?: StageMode,
+      options?: { forceIncludeAsr?: boolean },
+    ) => {
       if (guardrail.blocked) {
         setAssertiveAnnouncement(
           `${guardrail.title ?? 'Blocked domain'}: Sign-Speak transmission blocked under ${guardrail.policyClause}.`,
@@ -865,7 +911,7 @@ export function useWorkspaceStore() {
       const source = overrideSource ?? videoSource;
       if (targetMode === 'bidirectional' && source === 'webcam' && !biometricConsentedRef.current) {
         setPendingConsentAction(() => () => {
-          void startLiveSession('webcam', 'bidirectional');
+          void startLiveSession('webcam', 'bidirectional', options);
         });
         setConsentOpen(true);
         return;
@@ -885,16 +931,14 @@ export function useWorkspaceStore() {
         ]
       ).map((seg) => ({ ...seg, feedbackEligible: false }));
 
-      // Explore mode mints SLG-only ['slg'] (or ['slg', 'asr'] if mic active) so no background
-      // sample SLR stream runs; Bidirectional Ask in ASL upgrades cleanly to ['slr', 'slg'].
-      const activeModalities: Array<'slr' | 'slg' | 'asr'> =
-        targetMode === 'explore'
-          ? micActive
-            ? ['slg', 'asr']
-            : ['slg']
-          : micActive
-            ? ['slr', 'slg', 'asr']
-            : ['slr', 'slg'];
+      // Explore mode mints SLG-only ['slg'] (or ['slg', 'asr'] when mic active);
+      // Bidirectional Ask in ASL upgrades cleanly to ['slr', 'slg'] (or ['slr', 'slg', 'asr']).
+      const liveAudioTrack = micStreamRef.current?.getAudioTracks()[0] ?? null;
+      const activeModalities = computeRealtimeModalities(
+        targetMode,
+        Boolean(liveAudioTrack),
+        Boolean(options?.forceIncludeAsr),
+      );
 
       activeSessionModalitiesRef.current = activeModalities;
 
@@ -919,52 +963,22 @@ export function useWorkspaceStore() {
           sampleVideoCrop: activeExhibit.id === 'noaa-lightning' ? 'noaa' : 'center',
           webcamStream:
             targetMode === 'bidirectional' && source === 'webcam' ? webcamStreamRef.current : null,
+          audioTrack: liveAudioTrack,
           byokKey,
           modalities: activeModalities,
         },
         {
           onState: (patch) => {
-            // Auto-pipe finalized live asr_realtime captions into SLG.3 spatial avatar
-            if (patch.segments && patch.sessionOrigin === 'live_api' && !guardrailBlockedRef.current) {
-              const latestAsr = [...patch.segments]
-                .reverse()
-                .find((s) => s.source === 'asr_realtime' && s.state === 'final' && s.text.trim());
-              if (latestAsr && latestAsr.id !== lastSignedAsrIdRef.current) {
-                lastSignedAsrIdRef.current = latestAsr.id;
-                void getSightlineEngine().renderAvatarScript(latestAsr.text.trim());
-              }
-            }
-
-            setEngineState((prev) => {
-              const nextOrigin = patch.sessionOrigin ?? prev.sessionOrigin;
-              const enteringActive = patch.phase === 'active' && prev.phase !== 'active';
-              const injectLocalSample =
-                targetMode === 'bidirectional' &&
-                patch.segments === undefined &&
-                enteringActive &&
-                prev.segments.length === 0 &&
-                nextOrigin === 'local_preview';
-
-              return {
-                ...prev,
-                ...patch,
-                segments:
-                  patch.segments !== undefined
-                    ? patch.segments
-                    : injectLocalSample
-                      ? localSampleSegments
-                      : prev.segments,
-              };
-            });
+            // Live asr.transcript.done -> slg.render is owned strictly by live-adapter.ts (P1-3)
+            setEngineState((prev) =>
+              mergeEngineStatePatch(prev, patch, targetMode, localSampleSegments),
+            );
           },
         },
       );
 
-      // Attach existing live hearing mic if already enabled
-      const liveAudioTrack = micStreamRef.current?.getAudioTracks()[0] ?? null;
       if (liveAudioTrack) {
-        await getSightlineEngine().attachAudioTrack?.(liveAudioTrack);
-        getSightlineEngine().setAsrMuted(false);
+        setEngineState((prev) => ({ ...prev, asrMuted: false }));
       }
 
       setPoliteAnnouncement('Spatial ASL stage session updated.');
@@ -974,7 +988,6 @@ export function useWorkspaceStore() {
       videoSource,
       activeExhibit,
       activePin.signingScript,
-      micActive,
       avatarSubject,
       slgBacking,
       contrastMode,
@@ -982,6 +995,45 @@ export function useWorkspaceStore() {
       byokKey,
     ],
   );
+
+  const toggleHearingMic = useCallback(async () => {
+    if (micActive) {
+      await stopHearingMic();
+      setPoliteAnnouncement('Hearing microphone muted.');
+      return;
+    }
+    if (guardrail.blocked) {
+      setAssertiveAnnouncement(
+        `${guardrail.title ?? 'Blocked domain'}: Live ASR microphone blocked under ${guardrail.policyClause}.`,
+      );
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      const audioTrack = stream.getAudioTracks()[0] ?? null;
+      if (!audioTrack) {
+        stream.getTracks().forEach((t) => t.stop());
+        setAssertiveAnnouncement('No audio track returned by microphone.');
+        return;
+      }
+      micStreamRef.current = stream;
+      setMicActive(true);
+      const engine = getSightlineEngine();
+      await enableHearingMicWithUpgrade({
+        audioTrack,
+        phase: enginePhaseRef.current,
+        activeModalities: activeSessionModalitiesRef.current,
+        startOrUpgradeSessionWithAsr: () =>
+          startLiveSession(undefined, undefined, { forceIncludeAsr: true }),
+        attachAudioTrack: (track) => engine.attachAudioTrack?.(track),
+        setAsrMuted: (muted) => engine.setAsrMuted(muted),
+      });
+      setEngineState((prev) => ({ ...prev, asrMuted: false }));
+      setPoliteAnnouncement('Hearing microphone active for Sign-Speak ASR.');
+    } catch {
+      setAssertiveAnnouncement('Microphone access unavailable. You can still type a hearing reply below.');
+    }
+  }, [micActive, stopHearingMic, guardrail, startLiveSession]);
 
   const requestWebcamSource = useCallback(async () => {
     const startCam = async () => {

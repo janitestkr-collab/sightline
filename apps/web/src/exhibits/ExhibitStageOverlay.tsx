@@ -220,7 +220,7 @@ export function ExhibitStageOverlay({
   const titleY = pillY + (compactMobile ? 44 : 23);
   const subY = pillY + (compactMobile ? 84 : 43);
 
-  const hitRadius = compactMobile ? 86 : 28;
+  const hitRadius = compactMobile ? 86 : 36;
 
   return (
     <svg

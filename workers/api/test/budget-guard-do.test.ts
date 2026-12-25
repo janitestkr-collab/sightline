@@ -26,6 +26,7 @@ describe("BudgetGuardDO (SQLite WAL tables, $80 reserve, rolling caps, T+125s al
     expect(tables).toContain("daily_spend");
     expect(tables).toContain("ip_daily_spend");
     expect(tables).toContain("usage_cache");
+    expect(tables).toContain("uploaded_files");
   });
 
   it("enforces <=1 live lease per IP and <=2 live leases globally, then frees slot on hangup", async () => {
@@ -35,6 +36,12 @@ describe("BudgetGuardDO (SQLite WAL tables, $80 reserve, rolling caps, T+125s al
     const leaseA1 = await stub.acquireRealtimeLease({ ipHash: "ip_a", nowMs: now });
     expect(leaseA1.ok).toBe(true);
     if (!leaseA1.ok) throw new Error("expected leaseA1");
+    await stub.registerRealtimeCall({
+      leaseId: leaseA1.leaseId,
+      ipHash: "ip_a",
+      callId: "call_a1",
+      nowMs: now + 500,
+    });
 
     // Same IP cannot hold 2 concurrent sessions
     const leaseA2 = await stub.acquireRealtimeLease({ ipHash: "ip_a", nowMs: now + 1000 });
@@ -515,5 +522,163 @@ describe("BudgetGuardDO (SQLite WAL tables, $80 reserve, rolling caps, T+125s al
     if (!postBlocked.ok) {
       expect(postBlocked.reason).toBe("daily_budget_exhausted");
     }
+  });
+
+  it("refuses early slot-freeing on unregistered hangup before client_secret expiry, keeps alarm active, and charges 0.5 cr floor (P1-2)", async () => {
+    const stub = getGuardStub("p1-2-unregistered-hangup-lock");
+    const t0 = Date.parse("2027-01-02T12:00:00Z");
+
+    const lease = await stub.acquireRealtimeLease({ ipHash: "attacker_ip", nowMs: t0 });
+    expect(lease.ok).toBe(true);
+    if (!lease.ok) throw new Error("expected lease");
+
+    // Attacker skips registerRealtimeCall and calls releaseRealtimeLease at T+1s with 0s reported
+    const earlyHangup = await stub.releaseRealtimeLease({
+      leaseId: lease.leaseId,
+      ipHash: "attacker_ip",
+      inputSeconds: 0,
+      slgSeconds: 0,
+      nowMs: t0 + 1_000,
+    });
+    expect(earlyHangup.ok).toBe(false);
+    expect(earlyHangup.ended).toBe(false);
+
+    // Concurrency slot MUST remain locked until created_at_ms + 60_000
+    const summaryLocked = await stub.getUsageSummary({ ipHash: "attacker_ip", nowMs: t0 + 2_000 });
+    expect(summaryLocked.demoWindow.activeSessions).toBe(1);
+    expect(summaryLocked.demoWindow.ipUsedCr).toBeGreaterThanOrEqual(0.5);
+
+    const secondAttempt = await stub.acquireRealtimeLease({
+      ipHash: "attacker_ip",
+      nowMs: t0 + 3_000,
+    });
+    expect(secondAttempt.ok).toBe(false);
+    if (!secondAttempt.ok) {
+      expect(secondAttempt.reason).toBe("ip_concurrency_limit");
+    }
+
+    // Alarm MUST still be scheduled (not cleared!)
+    const alarmAt = await runInDurableObject(stub, async (_inst, state) =>
+      state.storage.getAlarm(),
+    );
+    expect(alarmAt).not.toBeNull();
+    expect(alarmAt!).toBeGreaterThanOrEqual(t0 + 60_000);
+
+    // Repeated early hangup does not double-charge the 0.5 cr floor and still keeps slot locked
+    const repeatEarly = await stub.releaseRealtimeLease({
+      leaseId: lease.leaseId,
+      ipHash: "attacker_ip",
+      inputSeconds: 0,
+      slgSeconds: 0,
+      nowMs: t0 + 10_000,
+    });
+    expect(repeatEarly.ok).toBe(false);
+    const summaryRepeat = await stub.getUsageSummary({ ipHash: "attacker_ip", nowMs: t0 + 11_000 });
+    expect(summaryRepeat.demoWindow.ipUsedCr).toBeCloseTo(0.5, 3);
+
+    // Once client_secret has expired (>= T + 60_000), release succeeds without double-charging floor
+    const afterExpiry = await stub.releaseRealtimeLease({
+      leaseId: lease.leaseId,
+      ipHash: "attacker_ip",
+      inputSeconds: 0,
+      slgSeconds: 0,
+      nowMs: t0 + 60_000,
+    });
+    expect(afterExpiry.ok).toBe(true);
+    expect(afterExpiry.ended).toBe(true);
+
+    const summaryAfter = await stub.getUsageSummary({ ipHash: "attacker_ip", nowMs: t0 + 61_000 });
+    expect(summaryAfter.demoWindow.activeSessions).toBe(0);
+    expect(summaryAfter.demoWindow.ipUsedCr).toBeCloseTo(0.5, 3);
+  });
+
+  it("records abandoned fallback spend before pruning expired unregistered leases in acquireRealtimeLease (P2-3)", async () => {
+    const stub = getGuardStub("p2-3-prune-abandoned-spend");
+    const t0 = Date.parse("2027-01-02T14:00:00Z");
+
+    const lease1 = await stub.acquireRealtimeLease({ ipHash: "abandon_ip", nowMs: t0 });
+    expect(lease1.ok).toBe(true);
+
+    // Lease expires past T+125s without alarm running first; next acquireRealtimeLease prunes it
+    const lease2 = await stub.acquireRealtimeLease({
+      ipHash: "other_ip",
+      nowMs: t0 + 130_000,
+    });
+    expect(lease2.ok).toBe(true);
+
+    // Abandoned IP MUST have fallback spend (1.82 cr) recorded rather than silently dropped at 0 cr
+    const summary = await stub.getUsageSummary({ ipHash: "abandon_ip", nowMs: t0 + 131_000 });
+    expect(summary.demoWindow.ipUsedCr).toBeCloseTo(1.82, 2);
+    expect(summary.demoWindow.totalInputSecEst).toBeGreaterThanOrEqual(60);
+  });
+
+  it("tracks uploaded_files per (file_id, ip_hash), prunes entries >24h, and separates releaseFailedMintLease rollback (P1-1, P1-2)", async () => {
+    const stub = getGuardStub("p1-1-uploaded-files-and-mint-rollback");
+    const t0 = Date.parse("2027-01-02T15:00:00Z");
+
+    await stub.recordUploadedFile({
+      fileId: "file_owner_60s",
+      ipHash: "owner_ip",
+      durationSec: 60,
+      nowMs: t0,
+    });
+
+    // Owner lookup returns exact server-recorded duration
+    expect(
+      await stub.lookupUploadedFile({
+        fileId: "file_owner_60s",
+        ipHash: "owner_ip",
+        nowMs: t0 + 60_000,
+      }),
+    ).toEqual({ status: "found", durationSec: 60 });
+
+    // Other IP sees wrong_owner
+    expect(
+      await stub.lookupUploadedFile({
+        fileId: "file_owner_60s",
+        ipHash: "other_ip",
+        nowMs: t0 + 60_000,
+      }),
+    ).toEqual({ status: "wrong_owner", durationSec: null });
+
+    // >24h later entry is automatically pruned
+    expect(
+      await stub.lookupUploadedFile({
+        fileId: "file_owner_60s",
+        ipHash: "owner_ip",
+        nowMs: t0 + 86_400_001,
+      }),
+    ).toEqual({ status: "not_found", durationSec: null });
+
+    // releaseFailedMintLease clears unregistered lease at 0 credits
+    const mintLease = await stub.acquireRealtimeLease({ ipHash: "mint_fail_ip", nowMs: t0 });
+    expect(mintLease.ok).toBe(true);
+    if (!mintLease.ok) throw new Error("expected mintLease");
+
+    const rollback = await stub.releaseFailedMintLease({
+      leaseId: mintLease.leaseId,
+      ipHash: "mint_fail_ip",
+    });
+    expect(rollback).toEqual({ ok: true, released: true });
+    const afterRollback = await stub.getUsageSummary({ ipHash: "mint_fail_ip", nowMs: t0 + 1000 });
+    expect(afterRollback.demoWindow.activeSessions).toBe(0);
+    expect(afterRollback.demoWindow.ipUsedCr).toBe(0);
+
+    // releaseFailedMintLease MUST refuse to clear an already-registered call
+    const liveLease = await stub.acquireRealtimeLease({ ipHash: "mint_live_ip", nowMs: t0 + 2000 });
+    expect(liveLease.ok).toBe(true);
+    if (!liveLease.ok) throw new Error("expected liveLease");
+    await stub.registerRealtimeCall({
+      leaseId: liveLease.leaseId,
+      ipHash: "mint_live_ip",
+      callId: "call_already_live",
+      nowMs: t0 + 2500,
+    });
+    expect(
+      await stub.releaseFailedMintLease({
+        leaseId: liveLease.leaseId,
+        ipHash: "mint_live_ip",
+      }),
+    ).toEqual({ ok: false, released: false });
   });
 });

@@ -4,6 +4,7 @@ import {
   BYOK_KEY_REGEX,
   DEMO_BUDGET_POLICY,
 } from '@sightline/shared/constants';
+import { evaluateSafetyGuardrail } from '@sightline/shared/safety-guardrail';
 import type {
   AttachAvatarOptions,
   CompositorTier as UiCompositorTier,
@@ -913,8 +914,9 @@ export function createSightlineLiveAdapter(
       currentHighContrastBacking = opts.slgBackground === 'solid';
       currentSampleVideoUrl = opts.sampleVideoUrl ?? null;
       hasActiveMic = Boolean(
-        opts.videoSource === 'webcam' &&
-          opts.webcamStream?.getAudioTracks().some((t) => t.readyState !== 'ended'),
+        opts.audioTrack ||
+          (opts.videoSource === 'webcam' &&
+            opts.webcamStream?.getAudioTracks().some((t) => t.readyState !== 'ended')),
       );
       syntheticPreview.configure(opts.sampleVideoUrl, opts.sampleVideoCrop ?? 'center');
 
@@ -992,6 +994,7 @@ export function createSightlineLiveAdapter(
               ? 'signing'
               : 'idle',
           slgState: 'signing',
+          asrMuted: !hasActiveMic,
           compositorTier: resolvedTier,
           statusMessage: `Local WebGL2 Preview (No Sign-Speak API key active)`,
           errorMessage: null,
@@ -1070,10 +1073,11 @@ export function createSightlineLiveAdapter(
             }
           }
 
-          // P0-2: Auto-pipe finalized live hearing ASR speech into SLG.3 transparent avatar
+          // P0-2 / P1-3: Single-owner auto-pipe of finalized live hearing ASR speech into SLG.3
+          // transparent avatar, guarded by Sign-Speak Terms §3.5 safety guardrail.
           if (event.type === 'asr.transcript.done' && slgEnabled) {
             const spokenText = event.text.trim();
-            if (spokenText) {
+            if (spokenText && !evaluateSafetyGuardrail(spokenText).blocked) {
               fsmController.requestSlgRender(spokenText);
             }
           }
@@ -1185,7 +1189,7 @@ export function createSightlineLiveAdapter(
       // Prepare outgoing media tracks only when SLR is enabled in lockedConfig.modalities.
       // Explore mode mints SLG-only (['slg']), keeping video recvonly with zero sample playback.
       let videoTrack: MediaStreamTrack | null = null;
-      let micTrack: MediaStreamTrack | null = null;
+      let micTrack: MediaStreamTrack | null = opts.audioTrack ?? null;
 
       if (sessionHasSlr) {
         if (opts.videoSource === 'sample' && opts.sampleVideoUrl) {
@@ -1200,10 +1204,14 @@ export function createSightlineLiveAdapter(
           sampleStreamController = ctrl;
           activeClipSourceStream = handle.stream;
           videoTrack = handle.videoTrack;
-          micTrack = handle.audioTrack;
+          if (!micTrack) {
+            micTrack = handle.audioTrack;
+          }
         } else if (opts.webcamStream) {
           videoTrack = opts.webcamStream.getVideoTracks()[0] ?? null;
-          micTrack = opts.webcamStream.getAudioTracks()[0] ?? null;
+          if (!micTrack) {
+            micTrack = opts.webcamStream.getAudioTracks()[0] ?? null;
+          }
           activeClipSourceStream = opts.webcamStream;
           startRecorderSafe(opts.webcamStream);
         }

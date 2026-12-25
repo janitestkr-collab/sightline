@@ -375,10 +375,11 @@ describe("WhipClient handshake, retry, trickle ICE, timers, and pagehide cleanup
 
     await client1.connect(SAMPLE_SESSION, { micTrack: null, videoTrack: null });
 
-    // 60s idle hangup fires
+    // 60s idle hangup fires -> Worker /api/realtime/hangup handles server-side DELETE (no duplicate browser DELETE)
     await vi.advanceTimersByTimeAsync(60_000);
     expect(onHangup).toHaveBeenCalledWith("idle_timeout");
-    expect(fetchCalls.some((c) => c.init.method === "DELETE")).toBe(true);
+    expect(fetchCalls.some((c) => c.url === "/api/realtime/hangup")).toBe(true);
+    expect(fetchCalls.some((c) => c.init.method === "DELETE")).toBe(false);
 
     // Now verify 120s hard ceiling even with continuous activity
     const fakePc2 = createFakePeerConnection();
@@ -425,10 +426,8 @@ describe("WhipClient handshake, retry, trickle ICE, timers, and pagehide cleanup
     await client3.connect(SAMPLE_SESSION, { micTrack: null, videoTrack: null });
     expect(pagehideCbs3).toHaveLength(1);
     pagehideCbs3[0]?.();
+    await Promise.resolve();
 
-    const deleteCall = fetchCalls.find((c) => c.init.method === "DELETE");
-    expect(deleteCall).toBeDefined();
-    expect(deleteCall?.init.keepalive).toBe(true);
     expect(beacons).toHaveLength(0);
 
     const hangupCall = fetchCalls.find((c) => c.url === "/api/realtime/hangup");
@@ -436,6 +435,57 @@ describe("WhipClient handshake, retry, trickle ICE, timers, and pagehide cleanup
     expect(hangupCall?.init.keepalive).toBe(true);
     expect(new Headers(hangupCall?.init.headers).get("X-User-Sign-Speak-Key")).toBe(
       "s8k_sk_byok_pagehide_1234"
+    );
+    // Worker hangup returned 200 -> no duplicate browser DELETE with s8k_cs_
+    expect(fetchCalls.some((c) => c.init.method === "DELETE")).toBe(false);
+  });
+
+  it("stops trickle-ICE PATCH immediately on disconnect/close and falls back to browser DELETE only when Worker hangup fails (W6-B E2E)", async () => {
+    const fakePc = createFakePeerConnection();
+    const fetchCalls: Array<{ url: string; init: RequestInit }> = [];
+
+    const fetchFn = vi.fn(async (input: string | URL | Request, init: RequestInit = {}) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      fetchCalls.push({ url, init });
+      if (url.endsWith("/realtime/calls") && init.method === "POST") {
+        return new Response("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n", {
+          status: 201,
+          headers: { Location: "/v1/realtime/calls/call_fallback_9" },
+        });
+      }
+      if (url === "/api/realtime/register") {
+        return new Response(JSON.stringify({ registered: true, serverKillAt: Date.now() + 125_000 }), {
+          status: 200,
+        });
+      }
+      if (url === "/api/realtime/hangup") {
+        return new Response(JSON.stringify({ error: { code: "unavailable" } }), { status: 503 });
+      }
+      return new Response(null, { status: 204 });
+    });
+
+    const client = new WhipClient({
+      fetchFn,
+      peerConnectionFactory: () => fakePc.pc,
+    });
+    await client.connect(SAMPLE_SESSION, { micTrack: null, videoTrack: null });
+
+    // Once connectionState is disconnected, late ICE candidates MUST NOT emit trickle-ICE PATCH
+    fakePc.pc.connectionState = "disconnected";
+    fakePc.pc.onconnectionstatechange?.();
+    fakePc.emitCandidate({
+      sdpMid: "0",
+      candidate: "candidate:9 1 UDP 2122252543 192.0.2.9 54409 typ host",
+    });
+    expect(fetchCalls.some((c) => c.init.method === "PATCH")).toBe(false);
+
+    // Worker /api/realtime/hangup returns 503 -> falls back to direct browser DELETE with s8k_cs_
+    await client.hangup("user");
+    const deleteCall = fetchCalls.find((c) => c.init.method === "DELETE");
+    expect(deleteCall).toBeDefined();
+    expect(deleteCall?.url).toBe("https://api.sign-speak.com/v1/realtime/calls/call_fallback_9");
+    expect(new Headers(deleteCall?.init.headers).get("Authorization")).toBe(
+      `Bearer ${SAMPLE_SESSION.clientSecret}`
     );
   });
 
