@@ -46,28 +46,16 @@ function blobToDataUrl(blob: Blob): Promise<string> {
   });
 }
 
-async function resolveInlineExhibitImage(
-  plateImage: string,
-  fallbackImage?: string,
-): Promise<string> {
+async function resolveInlineExhibitImage(plateImage: string): Promise<string> {
   if (/^data:image\//i.test(plateImage)) return plateImage;
-  const tryFetch = async (url: string): Promise<string | null> => {
-    try {
-      const resp = await fetch(url);
-      if (!resp.ok) return null;
-      const blob = await resp.blob();
-      return await blobToDataUrl(blob);
-    } catch {
-      return null;
-    }
-  };
-  const primary = await tryFetch(plateImage);
-  if (primary) return primary;
-  if (fallbackImage && fallbackImage !== plateImage) {
-    const fallback = await tryFetch(fallbackImage);
-    if (fallback) return fallback;
+  try {
+    const resp = await fetch(plateImage);
+    if (!resp.ok) return plateImage;
+    const blob = await resp.blob();
+    return await blobToDataUrl(blob);
+  } catch {
+    return plateImage;
   }
-  return plateImage;
 }
 
 function buildWordCountTimedSegments(
@@ -204,10 +192,7 @@ export function ActionDock({
   const handleExportHtml = async () => {
     setExportingHtml(true);
     try {
-      const inlinePlate = await resolveInlineExhibitImage(
-        exhibit.plateImage,
-        exhibit.plateFallbackImage,
-      );
+      const inlinePlate = await resolveInlineExhibitImage(exhibit.plateImage);
       const exhibitWithEmbeddedPlate: ExhibitAsset = {
         ...exhibit,
         plateImage: inlinePlate,

@@ -35,7 +35,6 @@ import {
   MoveIcon,
   PlayIcon,
   ScaleIcon,
-  SigningHandIcon,
   SlidersIcon,
   SparkTuneIcon,
   StopIcon,
@@ -355,9 +354,22 @@ export function SpatialStage({
   ]);
 
   // GPU-composited transform placement anchored flush to stage floor (bottom: 0) on desktop
+  const isLiveFirstCard = !showLiveCanvas && !exhibit.sampleVideo;
   const spatialAvatarWidthPx = Math.round(quadrant.avatarW * stageDims.width);
   const spatialAvatarHeightPx = Math.round(quadrant.avatarH * stageDims.height);
-  const spatialAvatarTranslateX = Math.round(quadrant.avatarX * stageDims.width);
+  const baseSpatialTranslateX = Math.round(quadrant.avatarX * stageDims.width);
+  // Mandate #1: Keep JWST Live-Avatar-first card in far upper-right obsidian margin
+  // clear of both the Kapton sunshield rear flap (Pin 2) and Pin 4's callout pill
+  const spatialAvatarTranslateX =
+    isLiveFirstCard &&
+    exhibit.id === 'jwst-optics' &&
+    !activePin.manualAvatarAnchor &&
+    !quadrant.dockedBelowStage
+      ? Math.max(
+          baseSpatialTranslateX,
+          Math.max(12, stageDims.width - spatialAvatarWidthPx - 16),
+        )
+      : baseSpatialTranslateX;
   const spatialFloorTopPx = Math.max(0, stageDims.height - spatialAvatarHeightPx);
   const spatialAvatarTopPx = activePin.manualAvatarAnchor
     ? Math.round(quadrant.avatarY * stageDims.height)
@@ -511,8 +523,10 @@ export function SpatialStage({
 
   const effectivePosterReady = posterReady || staticPosterLoaded;
 
-  // Compute exact desktop avatar near-shoulder & legacy PiP client coordinates for SVG overlays
-  // Eval-v1.2 Mandate #1 FIX: Attach JWST/DNA tether flush to .avatar-live-first-card border (zero mid-air gap)
+  // Mandate #1 FIX: Compute JWST/DNA tether endpoint deterministically from
+  // (spatialAvatarTranslateX, spatialAvatarTopPx, width, height) so there is ZERO
+  // getBoundingClientRect() race during .avatar-stage-anchor's 380ms CSS transform transition
+  // (gapToLeftEdge <= 2px immediately on exhibit switch).
   useLayoutEffect(() => {
     if (stageMode !== 'explore' || quadrant.dockedBelowStage || !stageBoxRef.current) {
       setAvatarShoulderClient(null);
@@ -523,13 +537,25 @@ export function SpatialStage({
       const box = stageBoxRef.current?.getBoundingClientRect();
       if (!box || box.width <= 0 || box.height <= 0) return;
 
-      if (!showLiveCanvas && !exhibit.sampleVideo && liveCardRef.current) {
-        const cardRect = liveCardRef.current.getBoundingClientRect();
-        if (cardRect.width > 0 && cardRect.height > 0) {
-          const shoulderX = quadrant.side === 'right' ? cardRect.left : cardRect.right;
-          const shoulderY = cardRect.top + cardRect.height * 0.46;
-          setAvatarShoulderClient({ x: shoulderX, y: shoulderY });
-        }
+      if (isLiveFirstCard) {
+        const pad = 12;
+        const topPad = exhibit.id === 'jwst-optics' ? 16 : pad;
+        const cardW =
+          liveCardRef.current?.offsetWidth ||
+          Math.min(Math.max(0, spatialAvatarWidthPx - pad * 2), 248);
+        const cardH = liveCardRef.current?.offsetHeight || 256;
+        const cardLeft =
+          quadrant.side === 'left'
+            ? spatialAvatarTranslateX + pad
+            : spatialAvatarTranslateX + spatialAvatarWidthPx - pad - cardW;
+        const cardRight = cardLeft + cardW;
+        const cardTop =
+          exhibit.id === 'jwst-optics'
+            ? spatialAvatarTopPx + topPad
+            : spatialAvatarTopPx + Math.max(pad, (spatialAvatarHeightPx - cardH) / 2);
+        const shoulderX = box.left + (quadrant.side === 'left' ? cardRight : cardLeft);
+        const shoulderY = box.top + cardTop + cardH * 0.46;
+        setAvatarShoulderClient({ x: shoulderX, y: shoulderY });
       } else {
         const avatarLeft = box.left + spatialAvatarTranslateX;
         const avatarRight = avatarLeft + spatialAvatarWidthPx;
@@ -554,16 +580,24 @@ export function SpatialStage({
       }
     };
     updateAnchors();
+    const cardObserver =
+      isLiveFirstCard && liveCardRef.current && typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(updateAnchors)
+        : null;
+    if (cardObserver && liveCardRef.current) {
+      cardObserver.observe(liveCardRef.current);
+    }
     window.addEventListener('scroll', updateAnchors, { passive: true });
     window.addEventListener('resize', updateAnchors, { passive: true });
     return () => {
+      cardObserver?.disconnect();
       window.removeEventListener('scroll', updateAnchors);
       window.removeEventListener('resize', updateAnchors);
     };
   }, [
     stageMode,
     exhibit.id,
-    exhibit.sampleVideo,
+    isLiveFirstCard,
     quadrant.dockedBelowStage,
     quadrant.side,
     spatialAvatarTranslateX,
@@ -608,8 +642,9 @@ export function SpatialStage({
       if (!canvas || vid.readyState < 2 || vid.videoWidth <= 0 || vid.videoHeight <= 0) {
         return false;
       }
-      const targetW = quadrant.dockedBelowStage ? 320 : 420;
-      const targetH = quadrant.dockedBelowStage ? 156 : 315;
+      // Mandate #4: 3:4 portrait signing canvas on mobile (240x320) vs 4:3 desktop (420x315)
+      const targetW = quadrant.dockedBelowStage ? 240 : 420;
+      const targetH = quadrant.dockedBelowStage ? 320 : 315;
       if (canvas.width !== targetW || canvas.height !== targetH) {
         canvas.width = targetW;
         canvas.height = targetH;
@@ -961,6 +996,7 @@ export function SpatialStage({
               src={exhibit.samplePoster}
               alt=""
               decoding="async"
+              fetchPriority="high"
               className={`avatar-instant-poster${staticPosterLoaded ? ' is-ready' : ''}`}
               onLoad={() => setStaticPosterLoaded(true)}
               onError={() => {
@@ -974,43 +1010,51 @@ export function SpatialStage({
             className={`avatar-poster-canvas${posterReady ? ' is-ready' : ''}`}
             aria-hidden="true"
           />
-          <div
-            className={`avatar-idle-overlay${previewPlaying ? ' is-playing' : ''}${effectivePosterReady ? ' has-poster' : ''}`}
-          >
-            <button
-              type="button"
-              className="avatar-play-btn"
-              aria-label={
-                previewPlaying
-                  ? 'Pause Public Domain ASL sample preview'
-                  : 'Play Public Domain ASL sample preview'
-              }
-              onClick={toggleSamplePreview}
+          {!quadrant.dockedBelowStage ? (
+            <div
+              className={`avatar-idle-overlay${previewPlaying ? ' is-playing' : ''}${effectivePosterReady ? ' has-poster' : ''}`}
             >
-              {previewPlaying ? <StopIcon size={14} /> : <PlayIcon size={14} />}
-              <span>{previewPlaying ? 'Pause' : 'Play ASL'}</span>
-            </button>
-            {!previewPlaying && !effectivePosterReady ? (
-              <span className="avatar-idle-caption">Spatial ASL preview</span>
-            ) : null}
-          </div>
+              <button
+                type="button"
+                className="avatar-play-btn"
+                aria-label={
+                  previewPlaying
+                    ? 'Pause Public Domain ASL sample preview'
+                    : 'Play Public Domain ASL sample preview'
+                }
+                onClick={toggleSamplePreview}
+              >
+                {previewPlaying ? <StopIcon size={14} /> : <PlayIcon size={14} />}
+                <span>{previewPlaying ? 'Pause' : 'Play ASL'}</span>
+              </button>
+              {!previewPlaying && !effectivePosterReady ? (
+                <span className="avatar-idle-caption">Spatial ASL preview</span>
+              ) : null}
+            </div>
+          ) : null}
         </div>
       ) : (
         <div
           className="avatar-preview-frame is-live-first"
           data-exhibit={exhibit.id}
+          data-side={quadrant.side}
           data-poster-ready="true"
           data-live-avatar-ready="true"
         >
           <div ref={liveCardRef} className="avatar-live-first-card">
-            <span className="avatar-live-first-emblem" aria-hidden="true">
-              <SigningHandIcon size={24} />
-            </span>
+            <img
+              src="/plates/empty-upload-emblem.webp"
+              width={112}
+              height={112}
+              decoding="async"
+              alt=""
+              className="emblem-plate-img avatar-live-first-plate"
+            />
             <p className="avatar-live-first-title">Live ASL Avatar Ready</p>
             <p className="avatar-live-first-sub">
               Real-time Sign-Speak slg.3 for {exhibit.shortLabel}
             </p>
-            {onStartLiveSession ? (
+            {!quadrant.dockedBelowStage && onStartLiveSession ? (
               <button
                 type="button"
                 className="avatar-play-btn"
@@ -1026,8 +1070,221 @@ export function SpatialStage({
     </div>
   );
 
+  const stageControlsToolbar = (
+    <div
+      className="stage-floating-controls"
+      role="toolbar"
+      aria-label="Spatial avatar stage controls"
+      ref={controlsMenuRef}
+    >
+      <div className="stage-popover-anchor">
+        <button
+          ref={avatarTriggerRef}
+          type="button"
+          className="stage-pill-control"
+          aria-expanded={avatarMenuOpen}
+          aria-haspopup="menu"
+          aria-controls="avatar-controls-popover"
+          aria-label="Avatar Controls: drag position, scale, signer subject, and 21 to 1 backing"
+          onClick={() => setAvatarMenuOpen((prev) => !prev)}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+              e.preventDefault();
+              setAvatarMenuOpen(true);
+              requestAnimationFrame(() => {
+                avatarPopoverRef.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus();
+              });
+            }
+          }}
+        >
+          <AvatarIcon size={16} />
+          <span>Avatar</span>
+        </button>
+
+        {avatarMenuOpen ? (
+          <div
+            ref={avatarPopoverRef}
+            id="avatar-controls-popover"
+            className="stage-controls-popover"
+            role="menu"
+            aria-label="Avatar stage settings"
+            onKeyDown={handleAvatarMenuKeyDown}
+          >
+            {/* Hide no-op Drag Avatar on <=640px mobile & Kiosk Mode */}
+            {!compactMobile && !kioskMode ? (
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={dragAnchorEnabled}
+                className="stage-popover-item"
+                onClick={() => {
+                  if (dragAnchorEnabled && activePin.manualAvatarAnchor) {
+                    onSetManualAnchor(null, true);
+                  }
+                  onToggleDragAnchor();
+                  setAvatarMenuOpen(false);
+                }}
+              >
+                <MoveIcon size={16} />
+                <span>Drag Avatar</span>
+                <span className="stage-popover-val">{dragAnchorEnabled ? 'On' : 'Off'}</span>
+              </button>
+            ) : null}
+
+            <button
+              type="button"
+              role="menuitem"
+              className="stage-popover-item"
+              onClick={() => {
+                onCycleAvatarScale();
+                setAvatarMenuOpen(false);
+              }}
+            >
+              <ScaleIcon size={16} />
+              <span>Avatar Scale</span>
+              <span className="stage-popover-val tabular-nums">{avatarScale}×</span>
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              className="stage-popover-item"
+              onClick={() => {
+                onCycleAvatarSubject();
+                setAvatarMenuOpen(false);
+              }}
+            >
+              <AvatarIcon size={16} />
+              <span>Signer Subject</span>
+              <span className="stage-popover-val">{AVATAR_LABELS[avatarSubject]}</span>
+            </button>
+
+            <button
+              type="button"
+              role="menuitemcheckbox"
+              aria-checked={slgBacking === 'solid'}
+              className="stage-popover-item"
+              onClick={() => {
+                onToggleSlgBacking();
+                setAvatarMenuOpen(false);
+              }}
+            >
+              <BackingIcon size={16} />
+              <span>21:1 Solid Backing</span>
+              <span className="stage-popover-val">
+                {slgBacking === 'solid' ? 'On' : 'Off'}
+              </span>
+            </button>
+
+            {onToggleCompareLegacyPip && !compactMobile ? (
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={compareLegacyPip}
+                className="stage-popover-item"
+                onClick={() => {
+                  onToggleCompareLegacyPip();
+                  setAvatarMenuOpen(false);
+                }}
+              >
+                <CompareIcon size={16} />
+                <span>Compare Legacy PiP</span>
+                <span className="stage-popover-val">
+                  {compareLegacyPip ? 'On' : 'Off'}
+                </span>
+              </button>
+            ) : null}
+
+            {/* Mandate #8: WebGL2 Alpha Matte Fine-Tuner (alphaLow / alphaHigh / despillStrength + 3 presets) */}
+            {onChangeAlphaTunerParam && onApplyAlphaPreset ? (
+              <div className="alpha-tuner-section">
+                <button
+                  type="button"
+                  className="stage-popover-item"
+                  aria-expanded={alphaTunerOpen}
+                  aria-controls="alpha-tuner-panel"
+                  onClick={() => setAlphaTunerOpen((prev) => !prev)}
+                >
+                  <SparkTuneIcon size={16} />
+                  <span>Alpha Matte Tuner</span>
+                  <span className="stage-popover-val">
+                    {alphaTunerOpen ? 'Hide' : alphaTuner.preset === 'dark_studio' ? 'Studio' : alphaTuner.preset === 'bright_pdf' ? 'PDF' : alphaTuner.preset === 'solid_21' ? '21:1' : 'Custom'}
+                  </span>
+                </button>
+
+                {alphaTunerOpen ? (
+                  <Suspense fallback={null}>
+                    <AlphaTunerPanel
+                      alphaTuner={alphaTuner}
+                      onChangeAlphaTunerParam={onChangeAlphaTunerParam}
+                      onApplyAlphaPreset={onApplyAlphaPreset}
+                    />
+                  </Suspense>
+                ) : null}
+              </div>
+            ) : null}
+
+            <button
+              type="button"
+              role="menuitem"
+              className="stage-popover-item"
+              onClick={() => {
+                if (samplePreviewVideoRef.current && !samplePreviewVideoRef.current.paused) {
+                  samplePreviewVideoRef.current.pause();
+                  setPreviewPlaying(false);
+                }
+                setAvatarMenuOpen(false);
+                onStopSigning();
+              }}
+            >
+              <StopIcon size={16} />
+              <span>Stop Signing</span>
+              <span className="stage-popover-val">Reset</span>
+            </button>
+          </div>
+        ) : null}
+      </div>
+
+      {!kioskMode ? (
+        <button
+          type="button"
+          className="stage-pill-control"
+          aria-label="Open Pin Studio drawer for pins, Q&A, glossary, and undo history"
+          onClick={() => {
+            setAvatarMenuOpen(false);
+            onOpenPinDrawer();
+          }}
+        >
+          <SlidersIcon size={16} />
+          <span>Pin Studio</span>
+        </button>
+      ) : null}
+
+      {onOpenStudyDialog && !kioskMode ? (
+        <button
+          type="button"
+          className="stage-pill-control"
+          aria-label="Open Deaf Study Studio for Pin Quiz and ASL Glossary Flashcards"
+          onClick={() => {
+            setAvatarMenuOpen(false);
+            onOpenStudyDialog();
+          }}
+        >
+          <BookOpenIcon size={16} />
+          <span>Study</span>
+        </button>
+      ) : null}
+    </div>
+  );
+
   const pageCount = exhibit.pageCount ?? 1;
   const currentPage = exhibit.currentPage ?? 1;
+
+  useEffect(() => {
+    if (addPinMode || pageCount > 1) {
+      void import('../styles/dialogs.css');
+    }
+  }, [addPinMode, pageCount]);
 
   return (
     <div className="stage-shell">
@@ -1155,11 +1412,41 @@ export function SpatialStage({
           ) : null}
         </div>
 
-        {/* Mobile (<=640px) Compact Docked Avatar Strip fused cleanly inside stage card */}
+        {/* Mandate #4: Mobile (<=640px) 3:4 Portrait Signer PiP beside compact vertical controls */}
         {quadrant.dockedBelowStage ? (
           <div className="avatar-mobile-dock">
-            <div className="avatar-stage-anchor is-mobile-docked">
+            <div
+              className="avatar-stage-anchor is-mobile-docked mobile-portrait-pip"
+              data-testid="mobile-portrait-pip"
+            >
               {avatarFrameContent}
+            </div>
+            <div className="mobile-portrait-controls">
+              {!showLiveCanvas && hasSamplePreview ? (
+                <button
+                  type="button"
+                  className="avatar-play-btn mobile-dock-play-btn"
+                  aria-label={
+                    previewPlaying
+                      ? 'Pause Public Domain ASL sample preview'
+                      : 'Play Public Domain ASL sample preview'
+                  }
+                  onClick={toggleSamplePreview}
+                >
+                  {previewPlaying ? <StopIcon size={14} /> : <PlayIcon size={14} />}
+                  <span>{previewPlaying ? 'Pause' : 'Play ASL'}</span>
+                </button>
+              ) : !showLiveCanvas && !hasSamplePreview && onStartLiveSession ? (
+                <button
+                  type="button"
+                  className="avatar-play-btn mobile-dock-play-btn"
+                  onClick={onStartLiveSession}
+                >
+                  <PlayIcon size={14} />
+                  <span>Start Live</span>
+                </button>
+              ) : null}
+              {stageControlsToolbar}
             </div>
           </div>
         ) : null}
@@ -1195,211 +1482,8 @@ export function SpatialStage({
           </div>
         ) : null}
 
-        {/* Dark Matte Frosted Labeled Stage Pills (Avatar + Pin Studio + Study) */}
-        <div
-          className="stage-floating-controls"
-          role="toolbar"
-          aria-label="Spatial avatar stage controls"
-          ref={controlsMenuRef}
-        >
-          <div className="stage-popover-anchor">
-            <button
-              ref={avatarTriggerRef}
-              type="button"
-              className="stage-pill-control"
-              aria-expanded={avatarMenuOpen}
-              aria-haspopup="menu"
-              aria-controls="avatar-controls-popover"
-              aria-label="Avatar Controls: drag position, scale, signer subject, and 21 to 1 backing"
-              onClick={() => setAvatarMenuOpen((prev) => !prev)}
-              onKeyDown={(e) => {
-                if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-                  e.preventDefault();
-                  setAvatarMenuOpen(true);
-                  requestAnimationFrame(() => {
-                    avatarPopoverRef.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus();
-                  });
-                }
-              }}
-            >
-              <AvatarIcon size={16} />
-              <span>Avatar</span>
-            </button>
-
-            {avatarMenuOpen ? (
-              <div
-                ref={avatarPopoverRef}
-                id="avatar-controls-popover"
-                className="stage-controls-popover"
-                role="menu"
-                aria-label="Avatar stage settings"
-                onKeyDown={handleAvatarMenuKeyDown}
-              >
-                {/* Eval-v1.2 Mandate #1 FIX: Hide no-op Drag Avatar on <=640px mobile & Kiosk Mode */}
-                {!compactMobile && !kioskMode ? (
-                  <button
-                    type="button"
-                    role="menuitemcheckbox"
-                    aria-checked={dragAnchorEnabled}
-                    className="stage-popover-item"
-                    onClick={() => {
-                      if (dragAnchorEnabled && activePin.manualAvatarAnchor) {
-                        onSetManualAnchor(null, true);
-                      }
-                      onToggleDragAnchor();
-                      setAvatarMenuOpen(false);
-                    }}
-                  >
-                    <MoveIcon size={16} />
-                    <span>Drag Avatar</span>
-                    <span className="stage-popover-val">{dragAnchorEnabled ? 'On' : 'Off'}</span>
-                  </button>
-                ) : null}
-
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="stage-popover-item"
-                  onClick={() => {
-                    onCycleAvatarScale();
-                    setAvatarMenuOpen(false);
-                  }}
-                >
-                  <ScaleIcon size={16} />
-                  <span>Avatar Scale</span>
-                  <span className="stage-popover-val tabular-nums">{avatarScale}×</span>
-                </button>
-
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="stage-popover-item"
-                  onClick={() => {
-                    onCycleAvatarSubject();
-                    setAvatarMenuOpen(false);
-                  }}
-                >
-                  <AvatarIcon size={16} />
-                  <span>Signer Subject</span>
-                  <span className="stage-popover-val">{AVATAR_LABELS[avatarSubject]}</span>
-                </button>
-
-                <button
-                  type="button"
-                  role="menuitemcheckbox"
-                  aria-checked={slgBacking === 'solid'}
-                  className="stage-popover-item"
-                  onClick={() => {
-                    onToggleSlgBacking();
-                    setAvatarMenuOpen(false);
-                  }}
-                >
-                  <BackingIcon size={16} />
-                  <span>21:1 Solid Backing</span>
-                  <span className="stage-popover-val">
-                    {slgBacking === 'solid' ? 'On' : 'Off'}
-                  </span>
-                </button>
-
-                {onToggleCompareLegacyPip && !compactMobile ? (
-                  <button
-                    type="button"
-                    role="menuitemcheckbox"
-                    aria-checked={compareLegacyPip}
-                    className="stage-popover-item"
-                    onClick={() => {
-                      onToggleCompareLegacyPip();
-                      setAvatarMenuOpen(false);
-                    }}
-                  >
-                    <CompareIcon size={16} />
-                    <span>Compare Legacy PiP</span>
-                    <span className="stage-popover-val">
-                      {compareLegacyPip ? 'On' : 'Off'}
-                    </span>
-                  </button>
-                ) : null}
-
-                {/* Mandate #8: WebGL2 Alpha Matte Fine-Tuner (alphaLow / alphaHigh / despillStrength + 3 presets) */}
-                {onChangeAlphaTunerParam && onApplyAlphaPreset ? (
-                  <div className="alpha-tuner-section">
-                    <button
-                      type="button"
-                      className="stage-popover-item"
-                      aria-expanded={alphaTunerOpen}
-                      aria-controls="alpha-tuner-panel"
-                      onClick={() => setAlphaTunerOpen((prev) => !prev)}
-                    >
-                      <SparkTuneIcon size={16} />
-                      <span>Alpha Matte Tuner</span>
-                      <span className="stage-popover-val">
-                        {alphaTunerOpen ? 'Hide' : alphaTuner.preset === 'dark_studio' ? 'Studio' : alphaTuner.preset === 'bright_pdf' ? 'PDF' : alphaTuner.preset === 'solid_21' ? '21:1' : 'Custom'}
-                      </span>
-                    </button>
-
-                    {alphaTunerOpen ? (
-                      <Suspense fallback={null}>
-                        <AlphaTunerPanel
-                          alphaTuner={alphaTuner}
-                          onChangeAlphaTunerParam={onChangeAlphaTunerParam}
-                          onApplyAlphaPreset={onApplyAlphaPreset}
-                        />
-                      </Suspense>
-                    ) : null}
-                  </div>
-                ) : null}
-
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="stage-popover-item"
-                  onClick={() => {
-                    if (samplePreviewVideoRef.current && !samplePreviewVideoRef.current.paused) {
-                      samplePreviewVideoRef.current.pause();
-                      setPreviewPlaying(false);
-                    }
-                    setAvatarMenuOpen(false);
-                    onStopSigning();
-                  }}
-                >
-                  <StopIcon size={16} />
-                  <span>Stop Signing</span>
-                  <span className="stage-popover-val">Reset</span>
-                </button>
-              </div>
-            ) : null}
-          </div>
-
-          {!kioskMode ? (
-            <button
-              type="button"
-              className="stage-pill-control"
-              aria-label="Open Pin Studio drawer for pins, Q&A, glossary, and undo history"
-              onClick={() => {
-                setAvatarMenuOpen(false);
-                onOpenPinDrawer();
-              }}
-            >
-              <SlidersIcon size={16} />
-              <span>Pin Studio</span>
-            </button>
-          ) : null}
-
-          {onOpenStudyDialog && !kioskMode ? (
-            <button
-              type="button"
-              className="stage-pill-control"
-              aria-label="Open Deaf Study Studio for Pin Quiz and ASL Glossary Flashcards"
-              onClick={() => {
-                setAvatarMenuOpen(false);
-                onOpenStudyDialog();
-              }}
-            >
-              <BookOpenIcon size={16} />
-              <span>Study</span>
-            </button>
-          ) : null}
-        </div>
+        {/* Desktop Matte Labeled Stage Pills (Avatar + Pin Studio + Study) */}
+        {!quadrant.dockedBelowStage ? stageControlsToolbar : null}
       </section>
     </div>
   );

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import '../styles/dialogs.css';
 import type { ExhibitAsset } from '../state/types';
 import { CheckIcon, EditIcon, TrashIcon, UploadIcon } from './Icons';
 
@@ -28,10 +29,12 @@ export function ExhibitLibraryPopover({
   const menuRef = useRef<HTMLDivElement | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) {
       setRenamingId(null);
+      setConfirmDeleteId(null);
       return;
     }
     const onKeyDown = (e: KeyboardEvent) => {
@@ -39,6 +42,10 @@ export function ExhibitLibraryPopover({
         e.preventDefault();
         if (renamingId) {
           setRenamingId(null);
+          return;
+        }
+        if (confirmDeleteId) {
+          setConfirmDeleteId(null);
           return;
         }
         onClose();
@@ -61,7 +68,7 @@ export function ExhibitLibraryPopover({
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('pointerdown', onPointerDown);
     };
-  }, [open, onClose, triggerRef, renamingId]);
+  }, [open, onClose, triggerRef, renamingId, confirmDeleteId]);
 
   if (!open) return null;
 
@@ -141,8 +148,10 @@ export function ExhibitLibraryPopover({
               const selected = item.id === activeExhibitId;
               const pageSuffix = (item.pageCount ?? 1) > 1 ? ` / ${item.pageCount}p` : '';
               const isRenaming = renamingId === item.id;
+              const isConfirmingDelete = confirmDeleteId === item.id;
               return (
-                <div key={item.id} className="library-custom-row">
+                <div key={item.id} className="library-custom-item-wrap">
+                  <div className="library-custom-row">
                   {isRenaming && onRenameCustomExhibit ? (
                     <form
                       className="library-rename-form"
@@ -212,6 +221,7 @@ export function ExhibitLibraryPopover({
                               aria-label={`Rename custom deck ${item.shortLabel}`}
                               onClick={(e) => {
                                 e.stopPropagation();
+                                setConfirmDeleteId(null);
                                 setRenamingId(item.id);
                                 setRenameDraft(item.title);
                               }}
@@ -224,9 +234,11 @@ export function ExhibitLibraryPopover({
                               type="button"
                               className="library-icon-btn is-danger"
                               aria-label={`Delete custom deck ${item.shortLabel}`}
+                              aria-expanded={isConfirmingDelete}
                               onClick={(e) => {
                                 e.stopPropagation();
-                                onDeleteCustomExhibit(item.id);
+                                setRenamingId(null);
+                                setConfirmDeleteId((cur) => (cur === item.id ? null : item.id));
                               }}
                             >
                               <TrashIcon size={14} />
@@ -236,6 +248,41 @@ export function ExhibitLibraryPopover({
                       ) : null}
                     </>
                   )}
+                  </div>
+                  {isConfirmingDelete && onDeleteCustomExhibit ? (
+                    <div
+                      className="confirm-inline-card"
+                      data-testid="confirm-inline-card"
+                      role="alert"
+                    >
+                      <p className="form-hint">
+                        Delete custom deck &ldquo;{item.shortLabel}&rdquo; permanently?
+                      </p>
+                      <div className="confirm-inline-actions">
+                        <button
+                          type="button"
+                          className="btn-pearl"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setConfirmDeleteId(null);
+                          }}
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-quiet-danger"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setConfirmDeleteId(null);
+                            onDeleteCustomExhibit(item.id);
+                          }}
+                        >
+                          Confirm Delete
+                        </button>
+                      </div>
+                    </div>
+                  ) : null}
                 </div>
               );
             })}

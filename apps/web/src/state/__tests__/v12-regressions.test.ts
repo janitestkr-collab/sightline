@@ -14,7 +14,7 @@ import { BUILTIN_EXHIBITS } from '../../exhibits';
 import { lookupGlossaryTermNote } from '../../exhibits/glossary-notes';
 import { ExhibitStageOverlay } from '../../exhibits/ExhibitStageOverlay';
 import {
-  buildStandaloneHtmlBundle,
+  buildStandaloneHtmlBundleAsync,
   loadCustomPdfSinglePass,
   solveSafeQuadrant,
 } from '../engine-bridge';
@@ -163,13 +163,13 @@ describe('Sightline v1.2 Mandates #1-#8 Regression Suite', () => {
     expect(html).not.toContain('preload="auto"');
   });
 
-  it('Mandate #2: offline HTML never stamps Pin 2 active segments onto Pin 1, bundles all 4 translations, and forwards radius + aspect dimensions', () => {
+  it('Mandate #2: offline HTML never stamps Pin 2 active segments onto Pin 1, bundles all 4 translations, and forwards radius + aspect dimensions', async () => {
     const noaa = BUILTIN_EXHIBITS[0]!;
     const pin2 = noaa.pins[1]!;
     const spy = vi.fn((_payload: InteractiveBundleExportPayload) => '<!DOCTYPE html><html></html>');
-    registerV2Engines({ generateInteractiveHtmlBundle: spy });
+    registerV2Engines({ generateInteractiveHtmlBundleAsync: async (p) => spy(p) });
 
-    buildStandaloneHtmlBundle({
+    await buildStandaloneHtmlBundleAsync({
       exhibit: noaa,
       segments: [
         {
@@ -182,6 +182,7 @@ describe('Sightline v1.2 Mandates #1-#8 Regression Suite', () => {
       ],
       translatedCaptions: {},
       activeLanguage: 'en',
+      diagramDataUrlOverride: 'data:image/webp;base64,AA==',
     });
 
     expect(spy).toHaveBeenCalledTimes(1);

@@ -46,6 +46,7 @@ export interface SubNavBarProps {
   onToggleKioskMode?: () => void;
   onOpenQrJoin?: () => void;
   onOpenCommandPalette?: () => void;
+  onEnsureLibraryHydrated?: () => void;
   onToggleLiveSession: () => void;
 }
 
@@ -82,6 +83,7 @@ export function SubNavBar({
   onToggleKioskMode,
   onOpenQrJoin,
   onOpenCommandPalette,
+  onEnsureLibraryHydrated,
   onToggleLiveSession,
 }: SubNavBarProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -198,6 +200,7 @@ export function SubNavBar({
                 aria-controls="exhibit-library-popover"
                 onClick={() => {
                   setSettingsOpen(false);
+                  if (!libraryOpen) onEnsureLibraryHydrated?.();
                   setLibraryOpen((prev) => !prev);
                 }}
               >

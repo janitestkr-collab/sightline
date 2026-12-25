@@ -159,7 +159,7 @@ export async function buildRichGlossaryFlashcards(
   });
 }
 
-export function useStudySlice(activeExhibitId: string) {
+export function useStudySlice(activeExhibitId: string, studyDialogOpen = false) {
   const [previewPlaybackRate, setPreviewPlaybackRate] = useState<number>(1);
   const [previewMirrored, setPreviewMirrored] = useState<boolean>(false);
   const [previewLoop, setPreviewLoop] = useState<boolean>(true);
@@ -167,10 +167,16 @@ export function useStudySlice(activeExhibitId: string) {
     readLocalFallback(activeExhibitId) ?? emptyProgress(activeExhibitId),
   );
 
+  // Sync fast localStorage read on exhibit change; defer IDB study-engine/deck-store
+  // dynamic import strictly until Deaf Study Studio opens (0 eager cold-boot chunks).
   useEffect(() => {
-    let cancelled = false;
     const local = readLocalFallback(activeExhibitId);
     setStudyProgress(local ?? emptyProgress(activeExhibitId));
+  }, [activeExhibitId]);
+
+  useEffect(() => {
+    if (!studyDialogOpen) return;
+    let cancelled = false;
     void loadPersistedStudyProgress(activeExhibitId).then((loaded) => {
       if (!cancelled) {
         setStudyProgress(loaded);
@@ -179,7 +185,7 @@ export function useStudySlice(activeExhibitId: string) {
     return () => {
       cancelled = true;
     };
-  }, [activeExhibitId]);
+  }, [activeExhibitId, studyDialogOpen]);
 
   const recordQuizPinResult = useCallback(
     (pinId: string, correct: boolean, currentStreak: number) => {

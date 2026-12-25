@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useRef } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useRef } from 'react';
 import { ActionDock } from './components/ActionDock';
 import { CaptionKaraokeRail } from './components/CaptionKaraokeRail';
 import { GuardrailBanner, ScopeFooter, StatusNoticeBanner } from './components/GuardrailBanner';
@@ -6,6 +6,7 @@ import { MinimizeIcon, PauseIcon, PlayIcon, QrCodeIcon } from './components/Icon
 import { SpatialStage } from './components/SpatialStage';
 import { SubNavBar } from './components/SubNavBar';
 import { TourChapterRail } from './components/TourChapterRail';
+import { buildStandaloneHtmlBundleAsync, triggerFileDownload } from './state/engine-bridge';
 import { useWorkspaceStore } from './state/workspace-store';
 
 // Mandate #4: Lazy-load all dialogs & drawers out of the critical initial bundle (<220 kB raw)
@@ -30,6 +31,9 @@ const QrJoinModal = lazy(() =>
 const CommandPaletteDialog = lazy(() =>
   import('./components/CommandPaletteDialog').then((m) => ({ default: m.CommandPaletteDialog })),
 );
+const SessionLifecycleModal = lazy(() =>
+  import('./components/SessionLifecycleModal').then((m) => ({ default: m.SessionLifecycleModal })),
+);
 
 export function App() {
   const store = useWorkspaceStore();
@@ -42,7 +46,31 @@ export function App() {
     store.engineState.phase === 'waiting' ||
     store.engineState.phase === 'admitted';
 
-  const modalOpen = store.activeModal !== 'none';
+  const modalOpen = store.activeModal !== 'none' || store.sessionConnecting;
+
+  const handleExportReceiptBundle = useCallback(async () => {
+    const slug = store.activeExhibit.id.replace(/[^a-z0-9-]+/gi, '-').toLowerCase();
+    const html = await buildStandaloneHtmlBundleAsync({
+      exhibit: store.activeExhibit,
+      segments: store.activeSegments,
+      translatedCaptions:
+        store.targetLanguage !== 'en' && store.translatedCaption
+          ? { [store.targetLanguage]: store.translatedCaption }
+          : {},
+      activeLanguage: store.targetLanguage,
+    });
+    triggerFileDownload(
+      new Blob([html], { type: 'text/html;charset=utf-8' }),
+      `sightline-${slug}-bundle.html`,
+    );
+    store.announcePolite('Exported standalone Braille-ready HTML bundle from session receipt.');
+  }, [
+    store.activeExhibit,
+    store.activeSegments,
+    store.targetLanguage,
+    store.translatedCaption,
+    store.announcePolite,
+  ]);
 
   // 4-mode accessibility: mark background chrome inert while any modal/drawer is open
   useEffect(() => {
@@ -50,6 +78,13 @@ export function App() {
     if (!el) return;
     el.inert = modalOpen;
   }, [modalOpen]);
+
+  // Load lazy chrome stylesheet on demand when Kiosk presenter mode activates
+  useEffect(() => {
+    if (store.kioskMode) {
+      void import('./styles/dialogs.css');
+    }
+  }, [store.kioskMode]);
 
   const activeGlossaryTerms = [
     ...store.activePin.glossaryTerms,
@@ -65,6 +100,7 @@ export function App() {
       data-modal-open={modalOpen ? 'true' : 'false'}
       data-kiosk-mode={store.kioskMode ? 'true' : 'false'}
       data-stage-mode={store.stageMode}
+      data-caption-scale={String(store.captionScale)}
     >
       <div ref={chromeRef} className="workspace-chrome">
         <a className="skip-link visually-hidden" href="#sightline-stage">
@@ -146,6 +182,7 @@ export function App() {
             onToggleKioskMode={store.toggleKioskMode}
             onOpenQrJoin={store.openQrModal}
             onOpenCommandPalette={store.openCommandPalette}
+            onEnsureLibraryHydrated={() => void store.hydrateIdbFromDisk()}
             onToggleLiveSession={() => {
               if (isLive) void store.endLiveSession();
               else void store.startLiveSession();
@@ -456,6 +493,26 @@ export function App() {
             onOpenByok={() => store.setByokOpen(true)}
             onExportDeckJson={() => void store.exportActiveDeckJson()}
             onClose={() => store.closeModal('command')}
+          />
+        </Suspense>
+      ) : null}
+
+      {store.sessionConnecting || store.receiptModalOpen ? (
+        <Suspense fallback={null}>
+          <SessionLifecycleModal
+            connecting={store.sessionConnecting}
+            phase={store.engineState.phase}
+            queuePosition={store.engineState.queuePosition}
+            exhibitTitle={store.activeExhibit.title}
+            receiptOpen={store.receiptModalOpen}
+            receipt={store.sessionReceipt}
+            onCancelConnecting={() => void store.cancelConnectingSession()}
+            onCloseReceipt={() => store.closeModal('receipt')}
+            onExportBundle={() => void handleExportReceiptBundle()}
+            onRestartSession={() => {
+              store.closeModal('receipt');
+              void store.startLiveSession();
+            }}
           />
         </Suspense>
       ) : null}

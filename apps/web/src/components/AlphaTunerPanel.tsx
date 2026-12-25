@@ -1,3 +1,4 @@
+import '../styles/dialogs.css';
 import type { AlphaMattePresetId, AlphaTunerParams } from '../state/types';
 
 export interface AlphaTunerPanelProps {

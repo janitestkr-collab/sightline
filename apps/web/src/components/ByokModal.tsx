@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import '../styles/dialogs.css';
 import { BYOK_KEY_REGEX } from '../state/engine-bridge';
 import { trapSheetFocus } from '../state/modal-slice';
 import type { UsageSummary } from '../state/types';
@@ -29,11 +30,6 @@ export function ByokModal({
     setDraftKey(byokKey ?? '');
     setTouched(false);
   }, [byokKey, open]);
-
-  useEffect(() => {
-    if (!open || !dialogRef.current) return;
-    return trapSheetFocus(dialogRef.current);
-  }, [open]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
