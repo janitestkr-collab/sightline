@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
- * Sightline v1.3 Craft & Hygiene CI Gate
+ * Sightline v1.5 Craft, Rules-of-Hooks & Hygiene CI Gate (11 Gates)
  *
  * Enforces zero-tolerance Architectural Matte materiality, motion, accessibility,
- * palette, and repository hygiene invariants across:
+ * palette, React Rules-of-Hooks, user-copy hygiene, and repository hygiene invariants across:
  *   - apps/web/src
  *   - packages/shared/src
  *   - workers/api/src
@@ -379,6 +379,696 @@ function findNestedButtons(strippedSource, rawLines, relPath) {
   return hits;
 }
 
+const COMPONENT_OR_HOOK_NAME_RE = /^(?:[A-Z]|use[A-Z])[A-Za-z0-9_]*$/;
+const REACT_HOOK_CALL_RE = /^use[A-Z][A-Za-z0-9_]*$/;
+const NON_STRING_PRECEDING_KEYWORDS = new Set([
+  'return',
+  'case',
+  'typeof',
+  'yield',
+  'await',
+  'throw',
+  'else',
+  'in',
+  'of',
+  'delete',
+  'void',
+  'export',
+  'from',
+  'import',
+]);
+const CONTROL_FLOW_KEYWORDS = new Set([
+  'if',
+  'for',
+  'while',
+  'switch',
+  'catch',
+  'with',
+  'function',
+  'return',
+  'throw',
+  'typeof',
+  'await',
+  'new',
+  'case',
+  'else',
+  'do',
+  'try',
+]);
+const RETURN_PREFIX_KEYWORDS = new Set([
+  'new',
+  'typeof',
+  'void',
+  'await',
+  'yield',
+  'delete',
+  'async',
+  'function',
+  'class',
+]);
+const RETURN_INFIX_KEYWORDS = new Set(['in', 'instanceof', 'as', 'satisfies']);
+const HOOK_DECL_PREV_KEYWORDS = new Set([
+  'function',
+  'const',
+  'let',
+  'var',
+  'import',
+  'export',
+  'type',
+  'interface',
+  'class',
+]);
+const REGEX_ALLOWED_PREV_TOKENS = new Set([
+  '',
+  '(',
+  ',',
+  '=',
+  ':',
+  '[',
+  '!',
+  '&',
+  '|',
+  '?',
+  '{',
+  '}',
+  ';',
+  '+',
+  '-',
+  '*',
+  '%',
+  '^',
+  '~',
+  '=>',
+  '&&',
+  '||',
+  '??',
+  '===',
+  '!==',
+  '==',
+  '!=',
+  '<=',
+  '>=',
+  'return',
+  'case',
+  'throw',
+  'in',
+  'of',
+  'typeof',
+  'void',
+  'delete',
+  'await',
+  'yield',
+]);
+
+/**
+ * Lightweight zero-dependency JS/TSX tokenizer operating on comment-stripped source.
+ * Preserves exact offsets and tracks newline boundaries (`lineStart`) so Rules-of-Hooks
+ * scanning tracks component brace scopes without misreading strings, regexes, or JSX prose.
+ */
+function tokenizeJsTsx(source) {
+  const tokens = [];
+  const len = source.length;
+  let i = 0;
+  let sawNewline = true;
+  const templateBraceStack = [];
+
+  const pushTok = (type, value, index) => {
+    tokens.push({ type, value, index, lineStart: sawNewline });
+    sawNewline = false;
+  };
+
+  const scanTemplateBody = (startIdx) => {
+    let k = startIdx;
+    while (k < len) {
+      const c = source[k];
+      if (c === '\\' && k + 1 < len) {
+        if (source[k + 1] === '\n') sawNewline = true;
+        k += 2;
+        continue;
+      }
+      if (c === '`') {
+        return k + 1;
+      }
+      if (c === '$' && source[k + 1] === '{') {
+        templateBraceStack.push(0);
+        pushTok('punct', '${', k);
+        return k + 2;
+      }
+      if (c === '\n') sawNewline = true;
+      k += 1;
+    }
+    return k;
+  };
+
+  while (i < len) {
+    const ch = source[i];
+    const next = source[i + 1];
+
+    if (ch === '\n') {
+      sawNewline = true;
+      i += 1;
+      continue;
+    }
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\f' || ch === '\v') {
+      i += 1;
+      continue;
+    }
+
+    // Template literal start
+    if (ch === '`') {
+      const start = i;
+      pushTok('template', '`', start);
+      i = scanTemplateBody(i + 1);
+      continue;
+    }
+
+    // Track `{` / `}` inside template `${ ... }` expressions
+    if (templateBraceStack.length > 0) {
+      if (ch === '{') {
+        templateBraceStack[templateBraceStack.length - 1] += 1;
+        pushTok('punct', '{', i);
+        i += 1;
+        continue;
+      }
+      if (ch === '}') {
+        const top = templateBraceStack[templateBraceStack.length - 1];
+        if (top > 0) {
+          templateBraceStack[templateBraceStack.length - 1] = top - 1;
+          pushTok('punct', '}', i);
+          i += 1;
+          continue;
+        }
+        templateBraceStack.pop();
+        pushTok('punct', '}', i);
+        i = scanTemplateBody(i + 1);
+        continue;
+      }
+    }
+
+    // Single or double-quoted strings (ignoring mid-word JSX prose contractions like `don't`)
+    if (ch === '"' || ch === "'") {
+      if (ch === "'" && i > 0 && /[A-Za-z0-9]/.test(source[i - 1]) && /[A-Za-z]/.test(next ?? '')) {
+        const prevTok = tokens[tokens.length - 1];
+        if (prevTok && prevTok.type === 'ident' && !NON_STRING_PRECEDING_KEYWORDS.has(prevTok.value)) {
+          i += 1;
+          continue;
+        }
+      }
+      const start = i;
+      const quote = ch;
+      i += 1;
+      while (i < len) {
+        const c = source[i];
+        i += 1;
+        if (c === '\\' && i < len) {
+          i += 1;
+          continue;
+        }
+        if (c === quote || c === '\n') {
+          if (c === '\n') sawNewline = true;
+          break;
+        }
+      }
+      pushTok('string', quote, start);
+      continue;
+    }
+
+    // Regex literal `/.../` (never matching JSX closing `</tag>` or division)
+    const prevVal = tokens.length > 0 ? tokens[tokens.length - 1].value : '';
+    if (ch === '/' && next !== '/' && next !== '*' && prevVal !== '<' && REGEX_ALLOWED_PREV_TOKENS.has(prevVal)) {
+      let j = i + 1;
+      let inClass = false;
+      let closed = false;
+      while (j < len) {
+        const c = source[j];
+        if (c === '\n' || c === '\r') break;
+        if (c === '\\' && j + 1 < len) {
+          j += 2;
+          continue;
+        }
+        if (c === '[') inClass = true;
+        else if (c === ']' && inClass) inClass = false;
+        else if (c === '/' && !inClass) {
+          closed = true;
+          j += 1;
+          while (j < len && /[dgimsuvy]/.test(source[j])) j += 1;
+          break;
+        }
+        j += 1;
+      }
+      if (closed) {
+        pushTok('regex', source.slice(i, j), i);
+        i = j;
+        continue;
+      }
+    }
+
+    // Identifiers
+    if (/[A-Za-z_$]/.test(ch)) {
+      const start = i;
+      i += 1;
+      while (i < len && /[A-Za-z0-9_$]/.test(source[i])) i += 1;
+      pushTok('ident', source.slice(start, i), start);
+      continue;
+    }
+
+    // Numbers
+    if (/[0-9]/.test(ch)) {
+      const start = i;
+      i += 1;
+      while (i < len && /[0-9A-Za-z_.]/.test(source[i])) i += 1;
+      pushTok('number', source.slice(start, i), start);
+      continue;
+    }
+
+    // Multi-char operators & JSX delimiters
+    const three = source.slice(i, i + 3);
+    if (three === '===' || three === '!==' || three === '...') {
+      pushTok('punct', three, i);
+      i += 3;
+      continue;
+    }
+    const two = source.slice(i, i + 2);
+    if (
+      two === '=>' ||
+      two === '?.' ||
+      two === '<=' ||
+      two === '>=' ||
+      two === '==' ||
+      two === '!=' ||
+      two === '&&' ||
+      two === '||' ||
+      two === '??' ||
+      two === '</' ||
+      two === '/>'
+    ) {
+      pushTok('punct', two, i);
+      i += 2;
+      continue;
+    }
+
+    pushTok('punct', ch, i);
+    i += 1;
+  }
+
+  return tokens;
+}
+
+function findMatchingDelim(tokens, openIdx, openVal, closeVal) {
+  let depth = 0;
+  for (let i = openIdx; i < tokens.length; i += 1) {
+    const v = tokens[i].value;
+    if (v === openVal) depth += 1;
+    else if (v === closeVal) {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Given the closing `)` index of a function parameter list, resolves the token index
+ * of the function body's opening `{` (skipping any TypeScript return-type annotation,
+ * including inline object return types like `): { path: string } {`).
+ */
+function findFunctionBodyBraceAfterParen(tokens, closeParenIdx) {
+  const next = tokens[closeParenIdx + 1];
+  if (!next) return -1;
+  if (next.value === '{') return closeParenIdx + 1;
+  if (next.value !== ':') return -1;
+
+  let i = closeParenIdx + 2;
+  let angleDepth = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  const TYPE_CONT_PREV = new Set([':', '|', '&', '=>', '<', ',', '(', '[', 'extends', 'infer', 'keyof', 'typeof', 'readonly']);
+
+  while (i < tokens.length) {
+    const v = tokens[i].value;
+    if (v === ';' && angleDepth === 0 && parenDepth === 0 && bracketDepth === 0) return -1;
+    if (v === '=' && angleDepth === 0 && parenDepth === 0 && bracketDepth === 0) return -1;
+
+    if (v === '(') {
+      parenDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (v === ')') {
+      parenDepth = Math.max(0, parenDepth - 1);
+      i += 1;
+      continue;
+    }
+    if (v === '[') {
+      bracketDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (v === ']') {
+      bracketDepth = Math.max(0, bracketDepth - 1);
+      i += 1;
+      continue;
+    }
+    if (v === '<') {
+      angleDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (v === '>' && angleDepth > 0) {
+      angleDepth -= 1;
+      i += 1;
+      continue;
+    }
+
+    if (v === '{') {
+      if (angleDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
+        const prev = tokens[i - 1]?.value ?? '';
+        if (!TYPE_CONT_PREV.has(prev)) {
+          return i;
+        }
+      }
+      const closeBrace = findMatchingDelim(tokens, i, '{', '}');
+      if (closeBrace === -1) return -1;
+      i = closeBrace + 1;
+      continue;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+/**
+ * Returns true if `tokens[identIdx]` is a React hook invocation: `useFoo(...)` or `useFoo<...>(...)`.
+ */
+function isHookInvocationAt(tokens, identIdx) {
+  const next = tokens[identIdx + 1];
+  if (!next) return false;
+  if (next.value === '(') return true;
+  if (next.value !== '<') return false;
+
+  let angleDepth = 0;
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  for (let k = identIdx + 1; k < tokens.length; k += 1) {
+    const v = tokens[k].value;
+    if (v === ';' && angleDepth === 0 && braceDepth === 0 && parenDepth === 0) return false;
+    if (v === '{') braceDepth += 1;
+    else if (v === '}') braceDepth = Math.max(0, braceDepth - 1);
+    else if (v === '(') parenDepth += 1;
+    else if (v === ')') parenDepth = Math.max(0, parenDepth - 1);
+    else if (v === '[') bracketDepth += 1;
+    else if (v === ']') bracketDepth = Math.max(0, bracketDepth - 1);
+    else if (v === '<' && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
+      angleDepth += 1;
+    } else if (v === '>' && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
+      angleDepth -= 1;
+      if (angleDepth === 0) {
+        return tokens[k + 1]?.value === '(';
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Rules-of-Hooks CI Gate (`no-hooks-after-early-return`):
+ * Scans TSX files tracking brace depth & function scopes per React component/custom hook
+ * and fails if any React `use*` hook call appears after a component-level `return` statement.
+ */
+function findHooksAfterEarlyReturn(strippedSource, rawLines, relPath) {
+  const tokens = tokenizeJsTsx(strippedSource);
+  const hits = [];
+  const braceStack = [];
+  const fnBodyMap = new Map();
+
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let pendingVarComponent = null;
+  let lastGtWasClosingTag = false;
+
+  const getEnclosingFn = () => {
+    for (let s = braceStack.length - 1; s >= 0; s -= 1) {
+      const frame = braceStack[s];
+      if (frame.kind === 'component' || frame.kind === 'nested-fn') return frame;
+    }
+    return null;
+  };
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    const prev = i > 0 ? tokens[i - 1] : null;
+    const next = i + 1 < tokens.length ? tokens[i + 1] : null;
+    const enclosingFn = getEnclosingFn();
+
+    // Track whether the most recent `>` closed a JSX closing tag (`</Tag>`) vs opening tag (`<Tag>`)
+    if (tok.value === '>') {
+      lastGtWasClosingTag = prev?.type === 'ident' && tokens[i - 2]?.value === '</';
+    }
+
+    // Track top-level `const ComponentName = ...` arrow/memo/forwardRef declarations
+    if (
+      !enclosingFn &&
+      tok.type === 'ident' &&
+      (tok.value === 'const' || tok.value === 'let' || tok.value === 'var') &&
+      next?.type === 'ident' &&
+      COMPONENT_OR_HOOK_NAME_RE.test(next.value)
+    ) {
+      pendingVarComponent = {
+        name: next.value,
+        braceDepth: braceStack.length,
+        seenEquals: false,
+      };
+    }
+
+    if (pendingVarComponent) {
+      if (
+        tok.value === '=' &&
+        braceStack.length === pendingVarComponent.braceDepth &&
+        parenDepth === 0 &&
+        bracketDepth === 0
+      ) {
+        pendingVarComponent.seenEquals = true;
+      } else if (
+        tok.value === ';' &&
+        braceStack.length === pendingVarComponent.braceDepth &&
+        parenDepth === 0 &&
+        bracketDepth === 0
+      ) {
+        pendingVarComponent = null;
+      } else if (
+        pendingVarComponent.seenEquals &&
+        (tok.value === '{' || tok.value === '[') &&
+        prev?.value === '=' &&
+        braceStack.length === pendingVarComponent.braceDepth &&
+        parenDepth === 0 &&
+        bracketDepth === 0
+      ) {
+        pendingVarComponent = null;
+      }
+    }
+
+    // Function declaration / expression: `function [Name][<T>](...)[: Ret] {`
+    if (tok.type === 'ident' && tok.value === 'function' && prev?.value !== '.' && prev?.value !== '?.') {
+      let k = i + 1;
+      if (tokens[k]?.value === '*') k += 1;
+      let fnName = null;
+      if (tokens[k]?.type === 'ident') {
+        fnName = tokens[k].value;
+        k += 1;
+      }
+      if (tokens[k]?.value === '<') {
+        const closeAngle = findMatchingDelim(tokens, k, '<', '>');
+        if (closeAngle !== -1) k = closeAngle + 1;
+      }
+      if (tokens[k]?.value === '(') {
+        const closeParen = findMatchingDelim(tokens, k, '(', ')');
+        if (closeParen !== -1) {
+          const bodyBraceIdx = findFunctionBodyBraceAfterParen(tokens, closeParen);
+          if (bodyBraceIdx !== -1) {
+            const resolvedName = fnName || (!enclosingFn && pendingVarComponent ? pendingVarComponent.name : null);
+            const isComponent = !enclosingFn && Boolean(resolvedName && COMPONENT_OR_HOOK_NAME_RE.test(resolvedName));
+            fnBodyMap.set(bodyBraceIdx, {
+              kind: isComponent ? 'component' : 'nested-fn',
+              name: resolvedName,
+            });
+            if (isComponent) pendingVarComponent = null;
+          }
+        }
+      }
+    }
+
+    // Arrow function with block body: `=> {`
+    if (tok.value === '=>' && next?.value === '{') {
+      const isTopComponent =
+        !enclosingFn &&
+        Boolean(pendingVarComponent) &&
+        pendingVarComponent.seenEquals &&
+        braceStack.length === pendingVarComponent.braceDepth;
+      fnBodyMap.set(i + 1, {
+        kind: isTopComponent ? 'component' : 'nested-fn',
+        name: isTopComponent ? pendingVarComponent.name : null,
+      });
+      if (isTopComponent) pendingVarComponent = null;
+    }
+
+    // Shorthand object / class method: `foo(...) [: Ret] {`
+    if (
+      tok.type === 'ident' &&
+      !CONTROL_FLOW_KEYWORDS.has(tok.value) &&
+      next?.value === '(' &&
+      prev?.value !== '.' &&
+      prev?.value !== '?.' &&
+      prev?.value !== 'new' &&
+      (tok.lineStart ||
+        prev?.value === '{' ||
+        prev?.value === ',' ||
+        prev?.value === ';' ||
+        prev?.value === 'async' ||
+        prev?.value === 'static' ||
+        prev?.value === 'get' ||
+        prev?.value === 'set' ||
+        prev?.value === 'public' ||
+        prev?.value === 'private' ||
+        prev?.value === 'protected')
+    ) {
+      const closeParen = findMatchingDelim(tokens, i + 1, '(', ')');
+      if (closeParen !== -1) {
+        const bodyBraceIdx = findFunctionBodyBraceAfterParen(tokens, closeParen);
+        if (bodyBraceIdx !== -1 && !fnBodyMap.has(bodyBraceIdx)) {
+          fnBodyMap.set(bodyBraceIdx, { kind: 'nested-fn', name: tok.value });
+        }
+      }
+    }
+
+    // Maintain brace, paren, and bracket stacks
+    if (tok.value === '(') {
+      parenDepth += 1;
+      continue;
+    }
+    if (tok.value === ')') {
+      parenDepth = Math.max(0, parenDepth - 1);
+      continue;
+    }
+    if (tok.value === '[') {
+      bracketDepth += 1;
+      continue;
+    }
+    if (tok.value === ']') {
+      bracketDepth = Math.max(0, bracketDepth - 1);
+      continue;
+    }
+    if (tok.value === '{' || tok.value === '${') {
+      const meta = tok.value === '{' ? fnBodyMap.get(i) : null;
+      braceStack.push({
+        kind: meta ? meta.kind : 'block',
+        name: meta ? meta.name : null,
+        earlyReturnLine: null,
+        parenDepth,
+        bracketDepth,
+      });
+      continue;
+    }
+    if (tok.value === '}') {
+      if (braceStack.length > 0) braceStack.pop();
+      continue;
+    }
+
+    // Detect component-level `return` statement (excluding nested functions, JSX text, & property access)
+    if (
+      tok.type === 'ident' &&
+      tok.value === 'return' &&
+      enclosingFn?.kind === 'component' &&
+      parenDepth === enclosingFn.parenDepth &&
+      bracketDepth === enclosingFn.bracketDepth &&
+      prev?.value !== '.' &&
+      prev?.value !== '?.' &&
+      next?.value !== ':'
+    ) {
+      const validSameLinePrev =
+        !prev ||
+        prev.value === '{' ||
+        prev.value === ';' ||
+        prev.value === ')' ||
+        prev.value === ':' ||
+        prev.value === 'else' ||
+        prev.value === 'do';
+      const validNewlinePrev = !prev || prev.value !== '>' || lastGtWasClosingTag;
+      // Reject unparenthesized JSX prose like `return to stage` (two consecutive bare idents on one line)
+      const next2 = i + 2 < tokens.length ? tokens[i + 2] : null;
+      const looksLikeJsxProse =
+        next?.type === 'ident' &&
+        !next.lineStart &&
+        !RETURN_PREFIX_KEYWORDS.has(next.value) &&
+        next2?.type === 'ident' &&
+        !next2.lineStart &&
+        !RETURN_INFIX_KEYWORDS.has(next2.value);
+
+      if ((tok.lineStart ? validNewlinePrev : validSameLinePrev) && !looksLikeJsxProse) {
+        if (enclosingFn.earlyReturnLine === null) {
+          enclosingFn.earlyReturnLine = lineNumberAt(strippedSource, tok.index);
+        }
+      }
+      continue;
+    }
+
+    // Detect any React `use*` hook call after an early return within the same component function
+    if (
+      tok.type === 'ident' &&
+      REACT_HOOK_CALL_RE.test(tok.value) &&
+      enclosingFn?.kind === 'component' &&
+      enclosingFn.earlyReturnLine !== null &&
+      !(prev && prev.type === 'ident' && HOOK_DECL_PREV_KEYWORDS.has(prev.value))
+    ) {
+      const isDirectOrReact =
+        (prev?.value !== '.' && prev?.value !== '?.') ||
+        (prev?.value === '.' && tokens[i - 2]?.type === 'ident' && tokens[i - 2].value === 'React');
+      if (isDirectOrReact && isHookInvocationAt(tokens, i)) {
+        const line = lineNumberAt(strippedSource, tok.index);
+        hits.push({
+          rule: 'no-hooks-after-early-return',
+          file: relPath,
+          line,
+          detail: `Hook "${tok.value}" in ${enclosingFn.name} called after early return at line ${enclosingFn.earlyReturnLine} — ${snippetAt(rawLines, line)}`,
+        });
+      }
+    }
+  }
+
+  return hits;
+}
+
+const INTERNAL_STORAGE_KEY_COPY_RE =
+  /\b(?:(?:studyProgress|customExhibits|idbDecks|deckStore|workspaceState|editTokens|exhibitPatches|alphaTuner)\.v\d+|sightline\.(?:byok|customExhibits|idbDecks|studyProgress|workspace|deck|prefs|settings|state)(?:\.[A-Za-z0-9_-]+)*|sightline-(?:study|decks|workspace|db)-v\d+)\b/g;
+const STORAGE_API_CALL_LINE_RE =
+  /\b(?:localStorage|sessionStorage)\.(?:getItem|setItem|removeItem)\s*\(|^\s*(?:export\s+)?const\s+[A-Z0-9_]*STORAGE_KEY[A-Z0-9_]*\s*=/;
+
+/**
+ * User-copy hygiene gate (`no-internal-storage-key-copy`):
+ * Fails if raw browser/IndexedDB storage key strings (e.g. `studyProgress.v1`)
+ * leak into rendered TSX component copy.
+ */
+function findInternalStorageKeyCopy(strippedSource, rawLines, relPath) {
+  const hits = [];
+  INTERNAL_STORAGE_KEY_COPY_RE.lastIndex = 0;
+  let match;
+  while ((match = INTERNAL_STORAGE_KEY_COPY_RE.exec(strippedSource)) !== null) {
+    const line = lineNumberAt(strippedSource, match.index);
+    const rawLine = rawLines[line - 1] ?? '';
+    if (STORAGE_API_CALL_LINE_RE.test(rawLine)) continue;
+    hits.push({
+      rule: 'no-internal-storage-key-copy',
+      file: relPath,
+      line,
+      detail: snippetAt(rawLines, line),
+    });
+    if (match.index === INTERNAL_STORAGE_KEY_COPY_RE.lastIndex) {
+      INTERNAL_STORAGE_KEY_COPY_RE.lastIndex += 1;
+    }
+  }
+  return hits;
+}
+
 // Constructed patterns (zero literal secrets, personal paths, or currency symbols in script source)
 const INSET_BEVEL_RE = /inset\s+0\s+[+-]?(?:1|0?\.5)px\s+0\b/gi;
 const PAINT_TRANSITION_DECL_RE = /transition(?:-property)?\s*:([^;{}]*)/gi;
@@ -499,6 +1189,16 @@ function scanFile(absPath, options = {}) {
     });
   }
 
+  // 7. React Rules-of-Hooks: no `use*` hook calls after a component-level early `return`
+  if (ext === '.tsx' && relPath.startsWith('apps/web/src/')) {
+    violations.push(...findHooksAfterEarlyReturn(stripped, rawLines, relPath));
+  }
+
+  // 8. User-facing copy hygiene: no raw internal storage key strings in rendered TSX copy
+  if (ext === '.tsx' && relPath.startsWith('apps/web/src/')) {
+    violations.push(...findInternalStorageKeyCopy(stripped, rawLines, relPath));
+  }
+
   return violations;
 }
 
@@ -509,6 +1209,8 @@ const RULE_LIST = [
   'no-nested-button',
   'no-ui-emoji',
   'no-residual-272729',
+  'no-hooks-after-early-return',
+  'no-internal-storage-key-copy',
   'no-secrets',
   'no-local-paths',
   'no-krw-symbols',
@@ -521,7 +1223,7 @@ function main() {
       [
         'Usage: node apps/web/scripts/craft-gate.mjs [--json]',
         '',
-        'Enforces Sightline v1.3 Architectural Matte Craft & Hygiene CI gates (= 0 violations)',
+        'Enforces Sightline v1.5 Architectural Matte Craft, Rules-of-Hooks & Hygiene CI gates (11 rules, = 0 violations)',
         'across apps/web/src, packages/shared/src, workers/api/src, and README.md.',
       ].join('\n'),
     );

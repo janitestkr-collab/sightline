@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 /**
- * Sightline v1.4 Real Headless CDP Browser Regression Suite (28 Checks)
+ * Sightline v1.5 Real Headless CDP Browser Regression Suite (34 Checks)
  *
  * Uses Node 22+ native WebSocket & HTTP fetch directly against local Edge/Chrome
  * DevTools Protocol (zero external Playwright/Puppeteer dependencies).
  *
+ * Always intercepts non-GET `/api/*` calls inside Chrome CDP `Fetch` so zero
+ * Sign-Speak credits are ever burned during live or local verification.
  * Always launches into an isolated temporary profile directory that is deleted
  * in `finally`. Automatically spawns `vite preview` when `--url` is omitted.
  *
@@ -589,6 +591,9 @@ async function runSuite(opts) {
   const httpErrors = [];
 
   let allowExpected404Deck = false;
+  let holdSessionPost = false;
+  const heldSessionRequestIds = [];
+  let interceptedApiMutations = 0;
 
   const record = (name, passed, detail) => {
     checks.push({ name, passed: Boolean(passed), detail });
@@ -601,23 +606,62 @@ async function runSuite(opts) {
     return info;
   };
 
+  const fulfillJson = async (requestId, statusCode, payloadObj) => {
+    if (!cdp) return;
+    const body = JSON.stringify(payloadObj);
+    await cdp.send('Fetch.fulfillRequest', {
+      requestId,
+      responseCode: statusCode,
+      responseHeaders: [{ name: 'Content-Type', value: 'application/json' }],
+      body: Buffer.from(body).toString('base64'),
+    });
+  };
+
+  const flushHeldSessionPosts = async () => {
+    while (heldSessionRequestIds.length > 0) {
+      const reqId = heldSessionRequestIds.shift();
+      if (!reqId) continue;
+      await fulfillJson(reqId, 200, { ok: false, cdpZeroCreditMock: true }).catch(() => {});
+    }
+  };
+
   const waitForPosterReadyWithin1s = async (domReadyAt, viewportLabel) => {
     const remainingBudget = Math.max(200, 1000 - (Date.now() - domReadyAt));
     const started = Date.now();
     let ready = false;
+    let coldPosterImg = null;
     while (Date.now() - started <= remainingBudget) {
-      ready = await cdp.eval(`(() => {
+      const probe = await cdp.eval(`(() => {
+        let posterReady = false;
         const nodes = Array.from(document.querySelectorAll('[data-poster-ready]'));
         for (const el of nodes) {
           const r = el.getBoundingClientRect();
           if (r.width > 10 && r.height > 10 && el.getAttribute('data-poster-ready') === 'true') {
-            return true;
+            posterReady = true;
+            break;
           }
         }
-        return false;
+        const img = document.querySelector('[data-testid="mobile-portrait-pip"] img.avatar-instant-poster')
+          || document.querySelector('[data-testid="mobile-portrait-pip"] img')
+          || document.querySelector('img.avatar-instant-poster');
+        let imgInfo = null;
+        if (img && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
+          imgInfo = {
+            src: img.currentSrc || img.getAttribute('src') || '',
+            naturalWidth: img.naturalWidth,
+            naturalHeight: img.naturalHeight,
+          };
+        }
+        return { posterReady, imgInfo };
       })()`);
-      if (ready) break;
-      await sleep(40);
+      if (probe?.imgInfo && !coldPosterImg) {
+        coldPosterImg = probe.imgInfo;
+      }
+      if (probe?.posterReady) {
+        ready = true;
+        break;
+      }
+      await sleep(35);
     }
     const elapsedFromDomMs = Date.now() - domReadyAt;
     return {
@@ -625,7 +669,150 @@ async function runSuite(opts) {
       elapsedFromDomMs,
       within1s: Boolean(ready) && elapsedFromDomMs <= 1000,
       viewportLabel,
+      coldPosterImg,
     };
+  };
+
+  const resolveColdPosterDimensions = async (capturedImg) => {
+    if (capturedImg && capturedImg.naturalWidth > 0 && capturedImg.naturalHeight > 0) {
+      return capturedImg;
+    }
+    return cdp.eval(`(async () => {
+      const liveImg = document.querySelector('[data-testid="mobile-portrait-pip"] img.avatar-instant-poster')
+        || document.querySelector('[data-testid="mobile-portrait-pip"] img');
+      if (liveImg && liveImg.complete && liveImg.naturalWidth > 0 && liveImg.naturalHeight > 0) {
+        return {
+          src: liveImg.currentSrc || liveImg.getAttribute('src') || '',
+          naturalWidth: liveImg.naturalWidth,
+          naturalHeight: liveImg.naturalHeight,
+        };
+      }
+      const resources = performance.getEntriesByType('resource')
+        .map((r) => r.name)
+        .filter((name) => /\\/samples\\/[^?#]*poster[^?#]*\\.webp/i.test(name));
+      const candidateUrl =
+        resources.find((u) => /portrait/i.test(u)) || resources[resources.length - 1] || null;
+      if (!candidateUrl) return null;
+      return await new Promise((resolve) => {
+        const probe = new Image();
+        probe.onload = () =>
+          resolve({
+            src: candidateUrl,
+            naturalWidth: probe.naturalWidth,
+            naturalHeight: probe.naturalHeight,
+          });
+        probe.onerror = () => resolve(null);
+        probe.src = candidateUrl;
+      });
+    })()`);
+  };
+
+  const measureMobileTetherAndPip = async (viewportLabel, coldPosterCandidate) => {
+    const geom = await cdp.eval(`(() => {
+      const svg = document.querySelector('.exhibit-svg-root');
+      const pip = document.querySelector('[data-testid="mobile-portrait-pip"]');
+      if (!svg || !pip) {
+        return { ok: false, reason: 'missing svg or mobile-portrait-pip' };
+      }
+      const path =
+        svg.querySelector('[data-testid="exhibit-tether-line"]') ||
+        svg.querySelector('.exhibit-tether-line') ||
+        svg.querySelector('.exhibit-tether');
+      const dot =
+        svg.querySelector('[data-testid="exhibit-tether-dot"]') ||
+        svg.querySelector('.exhibit-tether + circle') ||
+        svg.querySelector('.exhibit-tether-line + circle') ||
+        (path && path.nextElementSibling && path.nextElementSibling.tagName.toLowerCase() === 'circle'
+          ? path.nextElementSibling
+          : null);
+      if (!path) {
+        return { ok: false, reason: 'missing mobile tether path' };
+      }
+      const pipRect = pip.getBoundingClientRect();
+      const pipCenterX = pipRect.left + pipRect.width / 2;
+      let tetherEndX = null;
+      let tetherEndY = null;
+      if (dot) {
+        const dr = dot.getBoundingClientRect();
+        if (dr.width > 0 && dr.height > 0) {
+          tetherEndX = dr.left + dr.width / 2;
+          tetherEndY = dr.top + dr.height / 2;
+        }
+      }
+      if (tetherEndX === null) {
+        const dAttr = path.getAttribute('d') || '';
+        const nums = dAttr.match(/-?\\d+(?:\\.\\d+)?/g);
+        const ctm = typeof svg.getScreenCTM === 'function' ? svg.getScreenCTM() : null;
+        if (nums && nums.length >= 2 && ctm) {
+          const pt = new DOMPoint(
+            Number(nums[nums.length - 2]),
+            Number(nums[nums.length - 1]),
+          ).matrixTransform(ctm);
+          tetherEndX = pt.x;
+          tetherEndY = pt.y;
+        }
+      }
+      if (tetherEndX === null || pipRect.width <= 0) {
+        return { ok: false, reason: 'unable to project tether endpoint' };
+      }
+      const offsetPx = Math.round((tetherEndX - pipCenterX) * 10) / 10;
+      const tetherInsidePipX =
+        tetherEndX >= pipRect.left - 1 &&
+        tetherEndX <= pipRect.right + 1 &&
+        Math.abs(offsetPx) <= 10;
+      return {
+        ok: true,
+        pipLeft: Math.round(pipRect.left * 10) / 10,
+        pipRight: Math.round(pipRect.right * 10) / 10,
+        pipCenterX: Math.round(pipCenterX * 10) / 10,
+        pipSize: Math.round(pipRect.width) + 'x' + Math.round(pipRect.height),
+        tetherEndX: Math.round(tetherEndX * 10) / 10,
+        tetherEndY: tetherEndY !== null ? Math.round(tetherEndY * 10) / 10 : null,
+        offsetPx,
+        tetherInsidePipX,
+      };
+    })()`);
+    const poster = await resolveColdPosterDimensions(coldPosterCandidate);
+    const portraitPosterOk = Boolean(
+      poster && poster.naturalWidth > 0 && poster.naturalHeight > poster.naturalWidth,
+    );
+    return {
+      viewport: viewportLabel,
+      ...geom,
+      poster,
+      portraitPosterOk,
+    };
+  };
+
+  const waitForApiReadyState = async ({ timeoutMs = 6000, requireDesktopCta = true } = {}) => {
+    try {
+      const waitRes = await cdp.waitFor(
+        `(() => {
+          const badge = (document.querySelector('.status-badge-dark')?.textContent || '').trim();
+          const cta = (document.querySelector('button.btn-outline-pill.subnav-desktop-only')?.textContent || '').trim();
+          const badgeReady = /\\bAPI Ready\\b/i.test(badge);
+          const ctaReady = /Start Live Session/i.test(cta);
+          if (${requireDesktopCta ? 'badgeReady && ctaReady' : 'badgeReady'}) {
+            return { badge, cta, badgeReady, ctaReady };
+          }
+          return null;
+        })()`,
+        { timeoutMs, intervalMs: 80, label: 'API Ready / Start Live Session' },
+      );
+      return { ready: true, ...waitRes.value };
+    } catch {
+      const current = await cdp.eval(`(() => {
+        const badge = (document.querySelector('.status-badge-dark')?.textContent || '').trim();
+        const cta = (document.querySelector('button.btn-outline-pill.subnav-desktop-only')?.textContent || '').trim();
+        return {
+          badge,
+          cta,
+          badgeReady: /\\bAPI Ready\\b/i.test(badge),
+          ctaReady: /Start Live Session/i.test(cta),
+        };
+      })()`);
+      return { ready: false, ...current };
+    }
   };
 
   const measureLayoutAndPins = async () =>
@@ -692,52 +879,71 @@ async function runSuite(opts) {
       }
     }
 
-    // Optional offline API responder ONLY when auto-spawned vite preview has no local Worker on :8787
-    if (useOfflineApiStub) {
-      await cdp.send('Fetch.enable', {
-        patterns: [{ urlPattern: '*/api/*', requestStage: 'Request' }],
-      });
-      cdp.on('Fetch.requestPaused', async (ev) => {
-        const reqUrl = ev.request?.url || '';
-        try {
+    // ALWAYS intercept `/api/*` via CDP Fetch so non-GET mutations NEVER hit Sign-Speak (0 credits burned)
+    // while read-only GET `/api/usage-summary` & `/api/decks/*` continue to live Worker (or offline stub when local)
+    await cdp.send('Fetch.enable', {
+      patterns: [{ urlPattern: '*/api/*', requestStage: 'Request' }],
+    });
+    cdp.on('Fetch.requestPaused', async (ev) => {
+      const reqUrl = ev.request?.url || '';
+      const method = (ev.request?.method || 'GET').toUpperCase();
+      try {
+        if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+          interceptedApiMutations += 1;
+          if (reqUrl.includes('/api/realtime/session')) {
+            if (holdSessionPost) {
+              heldSessionRequestIds.push(ev.requestId);
+              return;
+            }
+            await fulfillJson(ev.requestId, 200, {
+              ok: false,
+              cdpZeroCreditMock: true,
+            });
+            return;
+          }
+          await fulfillJson(ev.requestId, 200, {
+            ok: true,
+            cdpZeroCreditMock: true,
+          });
+          return;
+        }
+
+        if (useOfflineApiStub) {
           if (reqUrl.includes('/api/usage-summary')) {
-            const body = JSON.stringify({
+            await fulfillJson(ev.requestId, 200, {
               ok: true,
               available: true,
-              signSpeakKeyConfigured: false,
-              activeSessions: 0,
-              maxConcurrentSessions: 2,
-              dailyUsedCr: 0,
-              dailyLimitCr: 80,
-              creditsUsed: 0,
-              creditsLimit: 400,
-            });
-            await cdp.send('Fetch.fulfillRequest', {
-              requestId: ev.requestId,
-              responseCode: 200,
-              responseHeaders: [{ name: 'Content-Type', value: 'application/json' }],
-              body: Buffer.from(body).toString('base64'),
+              signSpeakKeyConfigured: true,
+              demoWindow: {
+                dailyCapCr: 80,
+                dailyUsedCr: 0,
+                ipCapCr: 10,
+                ipUsedCr: 0,
+                activeSessions: 0,
+                maxSessions: 2,
+              },
+              accountRolling30d: {
+                inputSecondsUsed: 0,
+                inputSecondsCap: 36000,
+                creditsUsed: 0,
+                creditsBudget: 400,
+              },
             });
             return;
           }
           if (reqUrl.includes('/api/decks/deck_nonexistent12')) {
-            const body = JSON.stringify({
+            await fulfillJson(ev.requestId, 404, {
               error: { code: 'not_found', message: 'Shared deck not found.' },
-            });
-            await cdp.send('Fetch.fulfillRequest', {
-              requestId: ev.requestId,
-              responseCode: 404,
-              responseHeaders: [{ name: 'Content-Type', value: 'application/json' }],
-              body: Buffer.from(body).toString('base64'),
             });
             return;
           }
-          await cdp.send('Fetch.continueRequest', { requestId: ev.requestId });
-        } catch {
-          // Ignore race if page navigated away
         }
-      });
-    }
+
+        await cdp.send('Fetch.continueRequest', { requestId: ev.requestId });
+      } catch {
+        // Ignore race if page navigated away
+      }
+    });
 
     // Track console, uncaught page, and HTTP/network errors globally
     cdp.on('Runtime.exceptionThrown', (ev) => {
@@ -808,6 +1014,16 @@ async function runSuite(opts) {
       'desktop_1440_pin_targets_ge_44px',
       deskLayout.pinCount >= 4 && deskLayout.minPinW >= 44 && deskLayout.minPinH >= 44,
       `pins=${deskLayout.pinCount}, min=${deskLayout.minPinW}x${deskLayout.minPinH}px`,
+    );
+
+    // =========================================================================
+    // 1b. API READY / START LIVE SESSION BEFORE MAIN README CAPTURE (v1.5 #34)
+    // =========================================================================
+    const apiReadyMain = await waitForApiReadyState({ timeoutMs: 6000, requireDesktopCta: true });
+    record(
+      'desktop_1440_api_ready_readme_capture',
+      apiReadyMain.ready && apiReadyMain.badgeReady && apiReadyMain.ctaReady,
+      `badge="${apiReadyMain.badge}", cta="${apiReadyMain.cta}"`,
     );
     await captureShot('desktop-1440-main.png');
 
@@ -1073,18 +1289,136 @@ async function runSuite(opts) {
         JSON.stringify(tunerCheck),
       );
       await captureShot('desktop-1440-alpha-tuner.png');
+    } catch (err) {
+      record('desktop_1440_alpha_tuner_unclipped', false, err.message);
+    }
 
+    // =========================================================================
+    // 3b-2. ALPHA MATTE TUNER elementsFromPoint AT 1440x900 & 1280x680 (v1.5 #30)
+    // =========================================================================
+    try {
+      const probeAlphaTunerSubnavClearance = async (width, height) => {
+        await cdp.setViewport(width, height, false);
+        await sleep(200);
+
+        const popOpen = await cdp.eval(`Boolean(document.querySelector('#avatar-controls-popover'))`);
+        if (!popOpen) {
+          await cdp.eval(`(() => {
+            const btn = document.querySelector('button[aria-controls="avatar-controls-popover"]');
+            if (!btn) throw new Error('Avatar popover trigger not found');
+            btn.click();
+          })()`);
+          await cdp.waitFor(`Boolean(document.querySelector('#avatar-controls-popover'))`, {
+            timeoutMs: 3000,
+            label: `#avatar-controls-popover (${width}x${height})`,
+          });
+        }
+
+        const panelOpen = await cdp.eval(
+          `Boolean(document.querySelector('[data-testid="alpha-tuner-panel"]'))`,
+        );
+        if (!panelOpen) {
+          await cdp.eval(`(() => {
+            const pop = document.querySelector('#avatar-controls-popover');
+            const toggle = pop?.querySelector('button[aria-controls="alpha-tuner-panel"]')
+              || Array.from(pop?.querySelectorAll('button') ?? []).find((b) => /Alpha Matte Tuner/i.test(b.textContent || ''));
+            if (!toggle) throw new Error('Alpha Matte Tuner toggle not found');
+            toggle.click();
+          })()`);
+          await cdp.waitFor(`Boolean(document.querySelector('[data-testid="alpha-tuner-panel"]'))`, {
+            timeoutMs: 5000,
+            label: `[data-testid="alpha-tuner-panel"] (${width}x${height})`,
+          });
+        }
+        await sleep(200);
+
+        return cdp.eval(`(() => {
+          const subnav = document.querySelector('header.subnav, .subnav');
+          const pop = document.querySelector('#avatar-controls-popover')
+            || document.querySelector('.stage-controls-popover');
+          const panel = document.querySelector('[data-testid="alpha-tuner-panel"]');
+          if (!pop || !panel) return { ok: false, reason: 'missing popover or panel' };
+          const dragBtn = Array.from(pop.querySelectorAll('button')).find((b) =>
+            /Drag Avatar/i.test(b.textContent || ''),
+          );
+          if (!dragBtn) return { ok: false, reason: 'missing Drag Avatar button' };
+          const subnavBottom = subnav ? subnav.getBoundingClientRect().bottom : 0;
+          const popRect = pop.getBoundingClientRect();
+          const dragRect = dragBtn.getBoundingClientRect();
+          const occludedPxBySubnav = Math.max(0, Math.round((subnavBottom - popRect.top) * 10) / 10);
+          const dragOccludedPxBySubnav = Math.max(0, Math.round((subnavBottom - dragRect.top) * 10) / 10);
+          const sampleX = dragRect.left + dragRect.width / 2;
+          const sampleY = dragRect.top + Math.min(4, Math.max(1, dragRect.height / 2));
+          const inViewport =
+            sampleX >= 0 &&
+            sampleY >= 0 &&
+            sampleX <= window.innerWidth &&
+            sampleY <= window.innerHeight;
+          const stack = inViewport ? document.elementsFromPoint(sampleX, sampleY) : [];
+          const topEl = stack[0] ?? null;
+          const topTag = topEl
+            ? topEl.tagName.toLowerCase() +
+              (topEl.className && typeof topEl.className === 'string'
+                ? '.' + topEl.className.trim().split(/\\s+/).slice(0, 2).join('.')
+                : '')
+            : 'none';
+          const hitsPopoverButton = Boolean(
+            topEl && (topEl === dragBtn || dragBtn.contains(topEl) || topEl.closest('button') === dragBtn),
+          );
+          const hitsSubnav = Boolean(topEl && topEl.closest('.subnav'));
+          const pass =
+            popRect.top >= subnavBottom + 4 &&
+            occludedPxBySubnav === 0 &&
+            dragOccludedPxBySubnav === 0 &&
+            hitsPopoverButton &&
+            !hitsSubnav;
+          return {
+            ok: true,
+            pass,
+            subnavBottom: Math.round(subnavBottom * 10) / 10,
+            popoverTop: Math.round(popRect.top * 10) / 10,
+            dragTop: Math.round(dragRect.top * 10) / 10,
+            occludedPxBySubnav,
+            dragOccludedPxBySubnav,
+            hitsPopoverButton,
+            hitsSubnav,
+            topTag,
+          };
+        })()`);
+      };
+
+      const alpha1440 = await probeAlphaTunerSubnavClearance(1440, 900);
+      // Close before resizing to 1280x680 so fresh open layout/clamping is verified cleanly
       await cdp.pressShortcut({ key: 'Escape', code: 'Escape', keyCode: 27 });
-      await sleep(150);
+      await sleep(100);
       await cdp.eval(`(() => {
         if (document.querySelector('#avatar-controls-popover')) {
           document.querySelector('button[aria-controls="avatar-controls-popover"]')?.click();
         }
       })()`);
-      await sleep(120);
+      await sleep(100);
+      const alpha1280 = await probeAlphaTunerSubnavClearance(1280, 680);
+      await captureShot('desktop-1280x680-alpha-tuner.png');
+
+      record(
+        'desktop_1440_1280_alpha_tuner_elements_from_point',
+        Boolean(alpha1440.ok && alpha1440.pass && alpha1280.ok && alpha1280.pass),
+        `1440x900=${JSON.stringify(alpha1440)}, 1280x680=${JSON.stringify(alpha1280)}`,
+      );
     } catch (err) {
-      record('desktop_1440_alpha_tuner_unclipped', false, err.message);
+      record('desktop_1440_1280_alpha_tuner_elements_from_point', false, err.message);
+    } finally {
       await cdp.pressShortcut({ key: 'Escape', code: 'Escape', keyCode: 27 }).catch(() => {});
+      await sleep(120);
+      await cdp
+        .eval(`(() => {
+          if (document.querySelector('#avatar-controls-popover')) {
+            document.querySelector('button[aria-controls="avatar-controls-popover"]')?.click();
+          }
+        })()`)
+        .catch(() => {});
+      await cdp.setViewport(1440, 900, false).catch(() => {});
+      await sleep(150);
     }
 
     // =========================================================================
@@ -1217,9 +1551,10 @@ async function runSuite(opts) {
     }
 
     // =========================================================================
-    // 4. OFFLINE HTML EXPORT (scriptTagCount === 0, Pin 1 intact, 4 items/lang)
+    // 4. OFFLINE HTML EXPORT (scriptTagCount === 0, Pin 1 intact, dynamic expectedPinCount/lang)
     // =========================================================================
     try {
+      const expectedPinCount = await cdp.eval(`document.querySelectorAll('[data-pin-group]').length`);
       await cdp.eval(`(() => {
         window.__sightlineExportedHtml = null;
         window.__sightlineOrigCreateObjectURL = URL.createObjectURL.bind(URL);
@@ -1253,6 +1588,7 @@ async function runSuite(opts) {
       });
 
       const exportReport = await cdp.eval(`(() => {
+        const expectedPins = ${Number(expectedPinCount) || 0};
         const html = window.__sightlineExportedHtml;
         if (window.__sightlineOrigCreateObjectURL) {
           URL.createObjectURL = window.__sightlineOrigCreateObjectURL;
@@ -1263,34 +1599,36 @@ async function runSuite(opts) {
         const pin1Intact = /Charge Separation/i.test(pin1Heading) && !/Stepped Leader/i.test(pin1Heading);
         const langs = ['es', 'ko', 'fr', 'zh'];
         const langCounts = {};
-        let allStrictly4 = true;
+        let allMatchExpectedPinCount = expectedPins >= 4;
         let hasBogusDuplicate = false;
         for (const lang of langs) {
           const items = Array.from(doc.querySelectorAll('section[lang="' + lang + '"] ol > li'));
           langCounts[lang] = items.length;
-          if (items.length !== 4) allStrictly4 = false;
+          if (items.length !== expectedPins) allMatchExpectedPinCount = false;
           if (items.some((li) => /Active Spatial Caption/i.test(li.textContent || ''))) {
             hasBogusDuplicate = true;
           }
         }
         return {
           byteSize: html.length,
+          expectedPinCount: expectedPins,
           scriptTagCount,
           pin1Heading,
           pin1Intact,
           langCounts,
-          allStrictly4,
+          allMatchExpectedPinCount,
           hasBogusDuplicate,
         };
       })()`);
 
       record(
         'desktop_1440_offline_html_export',
-        exportReport.scriptTagCount === 0 &&
+        exportReport.expectedPinCount >= 4 &&
+          exportReport.scriptTagCount === 0 &&
           exportReport.pin1Intact &&
-          exportReport.allStrictly4 &&
+          exportReport.allMatchExpectedPinCount &&
           !exportReport.hasBogusDuplicate,
-        `scripts=${exportReport.scriptTagCount}, pin1="${exportReport.pin1Heading}", langCounts=${JSON.stringify(exportReport.langCounts)}, bogusDup=${exportReport.hasBogusDuplicate}`,
+        `expectedPins=${exportReport.expectedPinCount}, scripts=${exportReport.scriptTagCount}, pin1="${exportReport.pin1Heading}", langCounts=${JSON.stringify(exportReport.langCounts)}, bogusDup=${exportReport.hasBogusDuplicate}`,
       );
     } catch (err) {
       await cdp.eval(`if (window.__sightlineOrigCreateObjectURL) URL.createObjectURL = window.__sightlineOrigCreateObjectURL;`).catch(() => {});
@@ -1428,6 +1766,531 @@ async function runSuite(opts) {
       await cdp.pressShortcut({ key: 'Escape', code: 'Escape', keyCode: 27 }).catch(() => {});
       await sleep(120);
       await cdp.pressShortcut({ key: 'Escape', code: 'Escape', keyCode: 27 }).catch(() => {});
+    }
+
+    // =========================================================================
+    // 6a-1. INLINE DELETE CONFIRM UNCLIPPED IN PIN STUDIO & LIBRARY (v1.5 #33)
+    // =========================================================================
+    try {
+      const inspectConfirmCard = async (containerSelector, confirmRegexSource) =>
+        cdp.eval(`(() => {
+          const container = document.querySelector(${JSON.stringify(containerSelector)});
+          const card = container?.querySelector('.confirm-inline-card, [data-testid="confirm-inline-card"]');
+          if (!container || !card) {
+            return { ok: false, reason: 'missing container or .confirm-inline-card' };
+          }
+          const buttons = Array.from(card.querySelectorAll('button'));
+          const cancelBtn = buttons.find((b) => /^Cancel$/i.test((b.textContent || '').trim()));
+          const confirmRe = new RegExp(${JSON.stringify(confirmRegexSource)}, 'i');
+          const confirmBtn = buttons.find((b) => confirmRe.test((b.textContent || '').trim()));
+          if (!cancelBtn || !confirmBtn) {
+            return { ok: false, reason: 'missing Cancel or Confirm Delete button' };
+          }
+          const checkBtn = (btn) => {
+            const r = btn.getBoundingClientRect();
+            let clipTop = 0;
+            let clipBottom = window.innerHeight;
+            let clipLeft = 0;
+            let clipRight = window.innerWidth;
+            let anc = btn.parentElement;
+            while (anc && anc !== document.body && anc !== document.documentElement) {
+              const cs = getComputedStyle(anc);
+              const ovY = (cs.overflowY || cs.overflow || '').toLowerCase();
+              const ovX = (cs.overflowX || cs.overflow || '').toLowerCase();
+              if (/(hidden|clip|auto|scroll)/.test(ovY)) {
+                const ar = anc.getBoundingClientRect();
+                clipTop = Math.max(clipTop, ar.top);
+                clipBottom = Math.min(clipBottom, ar.bottom);
+              }
+              if (/(hidden|clip|auto|scroll)/.test(ovX)) {
+                const ar = anc.getBoundingClientRect();
+                clipLeft = Math.max(clipLeft, ar.left);
+                clipRight = Math.min(clipRight, ar.right);
+              }
+              anc = anc.parentElement;
+            }
+            const unclipped =
+              r.width > 0 &&
+              r.height > 0 &&
+              r.top >= clipTop - 1 &&
+              r.bottom <= clipBottom + 1 &&
+              r.left >= clipLeft - 1 &&
+              r.right <= clipRight + 1;
+            const cx = r.left + r.width / 2;
+            const cyMid = r.top + r.height / 2;
+            const cyBot = r.bottom - Math.min(3, r.height / 4);
+            const hitMid =
+              cx >= 0 && cyMid >= 0 && cx <= window.innerWidth && cyMid <= window.innerHeight
+                ? document.elementsFromPoint(cx, cyMid)[0] ?? null
+                : null;
+            const hitBot =
+              cx >= 0 && cyBot >= 0 && cx <= window.innerWidth && cyBot <= window.innerHeight
+                ? document.elementsFromPoint(cx, cyBot)[0] ?? null
+                : null;
+            const hittable = Boolean(
+              hitMid && (hitMid === btn || btn.contains(hitMid)) &&
+              hitBot && (hitBot === btn || btn.contains(hitBot)),
+            );
+            return {
+              label: (btn.textContent || '').trim(),
+              top: Math.round(r.top * 10) / 10,
+              bottom: Math.round(r.bottom * 10) / 10,
+              clipTop: Math.round(clipTop * 10) / 10,
+              clipBottom: Math.round(clipBottom * 10) / 10,
+              unclipped,
+              hittable,
+            };
+          };
+          const cancelInfo = checkBtn(cancelBtn);
+          const confirmInfo = checkBtn(confirmBtn);
+          return {
+            ok: true,
+            pass: cancelInfo.unclipped && cancelInfo.hittable && confirmInfo.unclipped && confirmInfo.hittable,
+            cancelInfo,
+            confirmInfo,
+          };
+        })()`);
+
+      // Part A: Pin Studio inline Delete Pin confirmation
+      const pinCountBeforeDelete = await cdp.eval(`document.querySelectorAll('[data-pin-group]').length`);
+      await cdp.eval(`(() => {
+        const btns = Array.from(document.querySelectorAll('.stage-floating-controls button'));
+        const pinBtn = btns.find((b) => /Pin Studio/i.test(b.textContent || ''));
+        if (!pinBtn) throw new Error('Pin Studio button not found');
+        pinBtn.click();
+      })()`);
+      await cdp.waitFor(`document.querySelectorAll('dialog[open]').length >= 1`, {
+        timeoutMs: 8000,
+        label: 'Pin Studio dialog open for inline confirm check',
+      });
+      await sleep(180);
+      await cdp.eval(`(() => {
+        const dlg = document.querySelector('dialog[open]');
+        const delBtn = Array.from(dlg?.querySelectorAll('button') ?? []).find((b) =>
+          /^Delete Pin$/i.test((b.textContent || '').trim()),
+        );
+        if (!delBtn) throw new Error('Delete Pin button not found in Pin Studio');
+        delBtn.scrollIntoView({ block: 'center' });
+        delBtn.click();
+      })()`);
+      await cdp.waitFor(
+        `Boolean(document.querySelector('dialog[open] .confirm-inline-card'))`,
+        { timeoutMs: 3000, label: 'Pin Studio .confirm-inline-card' },
+      );
+      await sleep(220);
+      const pinConfirmCheck = await inspectConfirmCard('dialog[open]', 'Confirm Delete');
+
+      // Cancel must leave pin count intact
+      await cdp.eval(`(() => {
+        const card = document.querySelector('dialog[open] .confirm-inline-card');
+        const cancelBtn = Array.from(card?.querySelectorAll('button') ?? []).find((b) =>
+          /^Cancel$/i.test((b.textContent || '').trim()),
+        );
+        cancelBtn?.click();
+      })()`);
+      await sleep(140);
+      await cdp.pressShortcut({ key: 'Escape', code: 'Escape', keyCode: 27 });
+      await sleep(160);
+      const pinCountAfterCancel = await cdp.eval(`document.querySelectorAll('[data-pin-group]').length`);
+
+      // Part B: ExhibitLibraryPopover inline custom-deck delete confirmation
+      const deckCountBefore = await cdp.eval(
+        `Number((document.querySelector('.library-count-badge')?.textContent || '0').trim())`,
+      );
+      await cdp.eval(`(() => {
+        const input = document.querySelector('input[aria-label="Upload slide, diagram, or PDF"]');
+        if (!input) throw new Error('Upload file input not found');
+        const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 450"><rect width="800" height="450" fill="#141820"/></svg>';
+        const file = new File([svg], 'cdp-custom-deck.svg', { type: 'image/svg+xml' });
+        const dt = new DataTransfer();
+        dt.items.add(file);
+        input.files = dt.files;
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`);
+      await cdp.waitFor(
+        `Number((document.querySelector('.library-count-badge')?.textContent || '0').trim()) > ${deckCountBefore}`,
+        { timeoutMs: 8000, label: 'temporary custom deck uploaded' },
+      );
+      await sleep(200);
+      // Dismiss AutoPinReviewDialog if it opened
+      const openDialogAfterUpload = await cdp.eval(`document.querySelectorAll('dialog[open]').length`);
+      if (openDialogAfterUpload > 0) {
+        await cdp.pressShortcut({ key: 'Escape', code: 'Escape', keyCode: 27 });
+        await sleep(180);
+      }
+
+      await cdp.eval(`(() => {
+        const trigger = document.querySelector('.exhibit-library-trigger');
+        if (!trigger) throw new Error('Exhibit library trigger not found');
+        if (!document.querySelector('#exhibit-library-popover')) trigger.click();
+      })()`);
+      await cdp.waitFor(
+        `Boolean(document.querySelector('#exhibit-library-popover button.library-icon-btn.is-danger'))`,
+        { timeoutMs: 5000, label: 'custom deck delete button in ExhibitLibraryPopover' },
+      );
+      await sleep(120);
+      await cdp.eval(`(() => {
+        const delBtn = document.querySelector('#exhibit-library-popover button.library-icon-btn.is-danger');
+        if (!delBtn) throw new Error('Custom deck trash button not found');
+        delBtn.click();
+      })()`);
+      await cdp.waitFor(
+        `Boolean(document.querySelector('#exhibit-library-popover .confirm-inline-card'))`,
+        { timeoutMs: 3000, label: 'ExhibitLibraryPopover .confirm-inline-card' },
+      );
+      await sleep(240);
+
+      const libraryConfirmCheck = await inspectConfirmCard(
+        '#exhibit-library-popover',
+        'Confirm Delete',
+      );
+      await captureShot('desktop-1440-library-delete-confirm.png');
+
+      // Confirm deletion of the temporary custom deck so workspace returns to clean curated state
+      await cdp.eval(`(() => {
+        const card = document.querySelector('#exhibit-library-popover .confirm-inline-card');
+        const confirmBtn = Array.from(card?.querySelectorAll('button') ?? []).find((b) =>
+          /Confirm Delete/i.test((b.textContent || '').trim()),
+        );
+        confirmBtn?.click();
+      })()`);
+      await cdp.waitFor(
+        `Number((document.querySelector('.library-count-badge')?.textContent || '0').trim()) === ${deckCountBefore}`,
+        { timeoutMs: 4000, label: 'temporary custom deck removed' },
+      );
+      await sleep(140);
+      await cdp.pressShortcut({ key: 'Escape', code: 'Escape', keyCode: 27 });
+      await sleep(140);
+
+      // Ensure NOAA Physics is active again
+      const isNoaaActive = await cdp.eval(`Boolean(document.querySelector('[data-pin-group="noaa-leader"]'))`);
+      if (!isNoaaActive) {
+        await cdp.eval(`document.querySelector('.exhibit-library-trigger')?.click()`);
+        await cdp.waitFor(`Boolean(document.querySelector('#exhibit-library-popover'))`, {
+          timeoutMs: 3000,
+          label: 'library popover for NOAA restore',
+        });
+        await cdp.eval(`(() => {
+          const items = Array.from(document.querySelectorAll('#exhibit-library-popover button[role="menuitemradio"]'));
+          items.find((b) => /NOAA Physics/i.test(b.textContent || ''))?.click();
+        })()`);
+        await cdp.waitFor(`Boolean(document.querySelector('[data-pin-group="noaa-leader"]'))`, {
+          timeoutMs: 4000,
+          label: 'NOAA Physics restored',
+        });
+        await sleep(160);
+      }
+
+      record(
+        'desktop_1440_inline_delete_confirm_unclipped',
+        Boolean(
+          pinConfirmCheck.ok &&
+            pinConfirmCheck.pass &&
+            pinCountAfterCancel === pinCountBeforeDelete &&
+            libraryConfirmCheck.ok &&
+            libraryConfirmCheck.pass,
+        ),
+        `pinStudio=${JSON.stringify(pinConfirmCheck)}, library=${JSON.stringify(libraryConfirmCheck)}, pinsPreserved=${pinCountBeforeDelete}->${pinCountAfterCancel}`,
+      );
+    } catch (err) {
+      record('desktop_1440_inline_delete_confirm_unclipped', false, err.message);
+      await cdp.pressShortcut({ key: 'Escape', code: 'Escape', keyCode: 27 }).catch(() => {});
+      await sleep(120);
+      await cdp.pressShortcut({ key: 'Escape', code: 'Escape', keyCode: 27 }).catch(() => {});
+    }
+
+    // =========================================================================
+    // 6a-2. SESSION LIFECYCLE CONNECTING (FETCH-INTERCEPTED, 0 CR) + RECEIPT (v1.5 #32)
+    // =========================================================================
+    try {
+      const interceptedBefore = interceptedApiMutations;
+      holdSessionPost = true;
+
+      await cdp.eval(`(() => {
+        const btn = document.querySelector('button.btn-outline-pill.subnav-desktop-only');
+        if (!btn) throw new Error('SubNav session CTA button not found');
+        btn.click();
+      })()`);
+
+      await cdp.waitFor(
+        `(() => {
+          const dlg = document.querySelector('[data-testid="session-connecting-modal"]');
+          if (!dlg || !dlg.hasAttribute('open')) return false;
+          const r = dlg.getBoundingClientRect();
+          return r.width > 200 && r.height > 120;
+        })()`,
+        { timeoutMs: 5000, label: '[data-testid="session-connecting-modal"]' },
+      );
+
+      // Wait briefly so POST /api/realtime/session arrives inside CDP Fetch interceptor
+      const holdDeadline = Date.now() + 2000;
+      while (heldSessionRequestIds.length === 0 && Date.now() < holdDeadline) {
+        await sleep(40);
+      }
+      await sleep(150);
+
+      const connectingInfo = await cdp.eval(`(() => {
+        const dlg = document.querySelector('[data-testid="session-connecting-modal"]');
+        if (!dlg) return { ok: false };
+        const steps = Array.from(dlg.querySelectorAll('.session-steps-list > .session-step-row'));
+        const text = (dlg.textContent || '').replace(/\\s+/g, ' ').trim();
+        const cancelBtn = Array.from(dlg.querySelectorAll('button')).find((b) =>
+          /^Cancel$/i.test((b.textContent || '').trim()),
+        );
+        return {
+          ok: true,
+          stepsCount: steps.length,
+          hasStep1: /Lease & WebGL2 Shader Ready/i.test(text),
+          hasStep2: /Sign-Speak WebRTC Connected|Queue Position/i.test(text),
+          hasCancel: Boolean(cancelBtn),
+        };
+      })()`);
+      await captureShot('desktop-1440-connecting.png');
+
+      // Click Cancel and confirm connecting modal closes cleanly without opening Receipt
+      await cdp.eval(`(() => {
+        const dlg = document.querySelector('[data-testid="session-connecting-modal"]');
+        const cancelBtn = Array.from(dlg?.querySelectorAll('button') ?? []).find((b) =>
+          /^Cancel$/i.test((b.textContent || '').trim()),
+        );
+        if (!cancelBtn) throw new Error('Cancel button not found in Connecting modal');
+        cancelBtn.click();
+      })()`);
+
+      await cdp.waitFor(
+        `!document.querySelector('[data-testid="session-connecting-modal"]')`,
+        { timeoutMs: 4000, label: 'Connecting modal closed after Cancel' },
+      );
+      await sleep(140);
+      const receiptAfterCancel = await cdp.eval(
+        `Boolean(document.querySelector('[data-testid="session-receipt-modal"]'))`,
+      );
+      const closedAfterCancel = !receiptAfterCancel;
+
+      // Release held session POST (0 credits!) and trigger End Session -> 2x2 Receipt modal
+      holdSessionPost = false;
+      await flushHeldSessionPosts();
+      await sleep(200);
+
+      const liveNow = await cdp.eval(
+        `document.querySelector('button.btn-outline-pill.subnav-desktop-only')?.getAttribute('data-live') === 'true'`,
+      );
+      if (!liveNow) {
+        await cdp.eval(`document.querySelector('button.btn-outline-pill.subnav-desktop-only')?.click()`);
+        await cdp.waitFor(
+          `document.querySelector('button.btn-outline-pill.subnav-desktop-only')?.getAttribute('data-live') === 'true'`,
+          { timeoutMs: 5000, label: 'local preview session active (Fetch-intercepted)' },
+        );
+        await sleep(200);
+      }
+
+      await cdp.eval(`document.querySelector('button.btn-outline-pill.subnav-desktop-only')?.click()`);
+      await cdp.waitFor(
+        `(() => {
+          const dlg = document.querySelector('[data-testid="session-receipt-modal"]');
+          if (!dlg || !dlg.hasAttribute('open')) return false;
+          const r = dlg.getBoundingClientRect();
+          return r.width > 200 && r.height > 140;
+        })()`,
+        { timeoutMs: 5000, label: '[data-testid="session-receipt-modal"]' },
+      );
+      await sleep(180);
+
+      const receiptInfo = await cdp.eval(`(() => {
+        const dlg = document.querySelector('[data-testid="session-receipt-modal"]');
+        if (!dlg) return { ok: false };
+        const cards = Array.from(dlg.querySelectorAll('.session-receipt-grid .budget-metric'));
+        const rects = cards.map((el) => el.getBoundingClientRect());
+        const values = cards.map((el) => el.querySelector('.budget-metric-value'));
+        const allTabular =
+          values.length === 4 &&
+          values.every((v) => {
+            if (!v || !(v.textContent || '').trim()) return false;
+            const cs = getComputedStyle(v);
+            return v.classList.contains('tabular-nums') || /tabular-nums/i.test(cs.fontVariantNumeric || '');
+          });
+        const is2x2Grid =
+          rects.length === 4 &&
+          Math.abs(rects[0].top - rects[1].top) <= 6 &&
+          rects[1].left > rects[0].left + 20 &&
+          Math.abs(rects[2].top - rects[3].top) <= 6 &&
+          rects[3].left > rects[2].left + 20 &&
+          rects[2].top >= rects[0].bottom - 2;
+        const labels = cards.map((el) => (el.querySelector('.budget-metric-label')?.textContent || '').trim());
+        const btns = Array.from(dlg.querySelectorAll('button')).map((b) => (b.textContent || '').trim());
+        return {
+          ok: true,
+          metricCount: cards.length,
+          is2x2Grid,
+          allTabular,
+          labels,
+          hasExport: btns.some((t) => /Export Bundle/i.test(t)),
+          hasRestart: btns.some((t) => /Restart Session/i.test(t)),
+        };
+      })()`);
+      await captureShot('desktop-1440-receipt.png');
+
+      await cdp.pressShortcut({ key: 'Escape', code: 'Escape', keyCode: 27 });
+      await sleep(160);
+      await cdp.eval(`(() => {
+        const dlg = document.querySelector('[data-testid="session-receipt-modal"]');
+        if (dlg && typeof dlg.close === 'function') dlg.close();
+      })()`);
+      await sleep(120);
+
+      const interceptedDelta = interceptedApiMutations - interceptedBefore;
+      record(
+        'desktop_1440_session_lifecycle_connecting_receipt',
+        Boolean(
+          interceptedDelta >= 1 &&
+            connectingInfo.ok &&
+            connectingInfo.stepsCount === 2 &&
+            connectingInfo.hasStep1 &&
+            connectingInfo.hasStep2 &&
+            connectingInfo.hasCancel &&
+            closedAfterCancel &&
+            receiptInfo.ok &&
+            receiptInfo.metricCount === 4 &&
+            receiptInfo.is2x2Grid &&
+            receiptInfo.allTabular &&
+            receiptInfo.hasExport &&
+            receiptInfo.hasRestart,
+        ),
+        `intercepted=${interceptedDelta}, connecting=${JSON.stringify(connectingInfo)}, closedAfterCancel=${closedAfterCancel}, receipt=${JSON.stringify(receiptInfo)}`,
+      );
+    } catch (err) {
+      holdSessionPost = false;
+      await flushHeldSessionPosts();
+      record('desktop_1440_session_lifecycle_connecting_receipt', false, err.message);
+      await cdp.pressShortcut({ key: 'Escape', code: 'Escape', keyCode: 27 }).catch(() => {});
+    }
+
+    // =========================================================================
+    // 6a-3. ASK IN ASL -> BIDIRECTIONAL + CONSENT SHEET ROUNDTRIP (v1.5 #29)
+    // =========================================================================
+    try {
+      const pageErrorsBeforeBi = pageErrors.length;
+      await cdp.eval(`(() => {
+        const btn = document.querySelector('.dock-ask-cta');
+        if (!btn) throw new Error('.dock-ask-cta (Ask in ASL) button not found');
+        btn.click();
+      })()`);
+
+      await cdp.waitFor(
+        `(() => {
+          const pane = document.querySelector('section.bidirectional-stage');
+          const mode = document.querySelector('.app-shell')?.getAttribute('data-stage-mode');
+          if (!pane || mode !== 'bidirectional') return false;
+          const r = pane.getBoundingClientRect();
+          return r.width > 300 && r.height > 200;
+        })()`,
+        { timeoutMs: 8000, label: 'BidirectionalStagePane render' },
+      );
+      await sleep(220);
+
+      const biRendered = await cdp.eval(`(() => {
+        const pane = document.querySelector('section.bidirectional-stage');
+        return {
+          rendered: Boolean(pane),
+          hasCameraPane: Boolean(pane?.querySelector('.bidirectional-camera-pane')),
+          hasDualPass: Boolean(pane?.querySelector('.dual-pass-grid')),
+          stageMode: document.querySelector('.app-shell')?.getAttribute('data-stage-mode') ?? null,
+        };
+      })()`);
+      await captureShot('desktop-1440-bidirectional.png');
+
+      // Open ConsentSheet via Webcam toggle button and verify /plates/consent-emblem.webp
+      await cdp.eval(`(() => {
+        const btn = Array.from(document.querySelectorAll('.camera-toggle-pill button, .camera-no-clip-placeholder button')).find((b) =>
+          /Webcam/i.test(b.textContent || ''),
+        );
+        if (!btn) throw new Error('Webcam button not found inside BidirectionalStagePane');
+        btn.click();
+      })()`);
+      await cdp.waitFor(
+        `Boolean(document.querySelector('dialog.apple-dialog[open] #consent-dialog-title'))`,
+        { timeoutMs: 5000, label: 'ConsentSheet dialog open' },
+      );
+
+      const consentEmblemWait = await cdp.waitFor(
+        `(() => {
+          const dlg = document.querySelector('dialog.apple-dialog[open]');
+          const img = dlg?.querySelector('img[src*="/plates/consent-emblem.webp"]');
+          if (!img || !img.complete || img.naturalWidth === 0 || img.naturalHeight === 0) return null;
+          return {
+            src: img.getAttribute('src') || img.currentSrc || '',
+            naturalWidth: img.naturalWidth,
+            naturalHeight: img.naturalHeight,
+          };
+        })()`,
+        { timeoutMs: 5000, intervalMs: 80, label: '/plates/consent-emblem.webp loaded' },
+      );
+      const consentEmblem = consentEmblemWait.value;
+      await captureShot('desktop-1440-consent-sheet.png');
+
+      // Close ConsentSheet cleanly without invoking getUserMedia
+      await cdp.eval(`(() => {
+        const closeBtn = document.querySelector('dialog.apple-dialog[open] button[aria-label="Close biometric consent dialog"]');
+        if (closeBtn) closeBtn.click();
+        else document.querySelector('dialog.apple-dialog[open]')?.close?.();
+      })()`);
+      await cdp.waitFor(`document.querySelectorAll('dialog[open]').length === 0`, {
+        timeoutMs: 3000,
+        label: 'ConsentSheet closed',
+      });
+      await sleep(140);
+
+      // Return to Explore stage
+      await cdp.eval(`(() => {
+        const backBtn = Array.from(document.querySelectorAll('.bidirectional-footer-actions button')).find((b) =>
+          /Back to Stage/i.test(b.textContent || ''),
+        ) || document.querySelector('.dock-ask-cta');
+        if (!backBtn) throw new Error('Back to Stage button not found');
+        backBtn.click();
+      })()`);
+      await cdp.waitFor(
+        `document.querySelector('.app-shell')?.getAttribute('data-stage-mode') === 'explore' && Boolean(document.querySelector('.exhibit-svg-root'))`,
+        { timeoutMs: 5000, label: 'returned to Explore stage' },
+      );
+      await sleep(180);
+
+      // End the Fetch-intercepted local_preview session & dismiss Receipt so Explore is idle again
+      const liveAfterReturn = await cdp.eval(
+        `document.querySelector('button.btn-outline-pill.subnav-desktop-only')?.getAttribute('data-live') === 'true'`,
+      );
+      if (liveAfterReturn) {
+        await cdp.eval(`document.querySelector('button.btn-outline-pill.subnav-desktop-only')?.click()`);
+        await sleep(220);
+        await cdp.pressShortcut({ key: 'Escape', code: 'Escape', keyCode: 27 });
+        await sleep(120);
+        await cdp.eval(`(() => {
+          const dlg = document.querySelector('[data-testid="session-receipt-modal"]');
+          if (dlg && typeof dlg.close === 'function') dlg.close();
+        })()`);
+        await sleep(120);
+      }
+
+      const deltaPageErrors = pageErrors.length - pageErrorsBeforeBi;
+      record(
+        'desktop_1440_ask_in_asl_bidirectional_roundtrip',
+        Boolean(
+          biRendered.rendered &&
+            biRendered.hasCameraPane &&
+            biRendered.hasDualPass &&
+            deltaPageErrors === 0 &&
+            consentEmblem &&
+            consentEmblem.src.includes('/plates/consent-emblem.webp') &&
+            consentEmblem.naturalWidth >= 100 &&
+            consentEmblem.naturalHeight >= 100,
+        ),
+        `bi=${JSON.stringify(biRendered)}, deltaPageErrors=${deltaPageErrors}, consentEmblem=${JSON.stringify(consentEmblem)}, returnedToExplore=true`,
+      );
+    } catch (err) {
+      record('desktop_1440_ask_in_asl_bidirectional_roundtrip', false, err.message);
+      // Recover cleanly via cold reload if a React boundary crash unmounted the tree
+      await cdp.setViewport(1440, 900, false).catch(() => {});
+      await cdp.navigateCold(targetUrl).catch(() => {});
+      await sleep(200);
     }
 
     // =========================================================================
@@ -1969,12 +2832,16 @@ async function runSuite(opts) {
     // =========================================================================
     // 11. MOBILE 390x844 COLD LOAD
     // =========================================================================
+    const mobileTetherProbes = [];
+
     await cdp.setViewport(390, 844, true);
     const mob390Nav = await cdp.navigateCold(targetUrl, { waitForLoad: false });
     const mob390Poster = await waitForPosterReadyWithin1s(mob390Nav.domReadyAt, '390x844');
     await mob390Nav.loadPromise;
+    await waitForApiReadyState({ timeoutMs: 2500, requireDesktopCta: false });
     await sleep(150);
     const mob390Layout = await measureLayoutAndPins();
+    mobileTetherProbes.push(await measureMobileTetherAndPip('390x844', mob390Poster.coldPosterImg));
 
     record(
       'mobile_390_overflow',
@@ -2002,6 +2869,7 @@ async function runSuite(opts) {
     await mob360Nav.loadPromise;
     await sleep(150);
     const mob360Layout = await measureLayoutAndPins();
+    mobileTetherProbes.push(await measureMobileTetherAndPip('360x800', mob360Poster.coldPosterImg));
     const askCta = await cdp.eval(`(() => {
       const btn = document.querySelector('.dock-ask-cta')
         || Array.from(document.querySelectorAll('button')).find((b) => /Ask in ASL/i.test(b.textContent || ''));
@@ -2045,6 +2913,9 @@ async function runSuite(opts) {
       const mob360ShortPoster = await waitForPosterReadyWithin1s(mob360ShortNav.domReadyAt, '360x640');
       await mob360ShortNav.loadPromise;
       await sleep(150);
+      mobileTetherProbes.push(
+        await measureMobileTetherAndPip('360x640', mob360ShortPoster.coldPosterImg),
+      );
 
       const shortCheck = await cdp.eval(`(() => {
         const overflowPx = Math.max(0, document.documentElement.scrollWidth - window.innerWidth);
@@ -2086,6 +2957,29 @@ async function runSuite(opts) {
     } catch (err) {
       record('mobile_360x640_ask_above_fold', false, err.message);
     }
+
+    // =========================================================================
+    // 12c. MOBILE TETHER INSIDE PORTRAIT PIP & COLD PORTRAIT POSTER (v1.5 #31)
+    // =========================================================================
+    const mobileTetherAllPass =
+      mobileTetherProbes.length === 3 &&
+      mobileTetherProbes.every(
+        (p) =>
+          p.ok &&
+          p.tetherInsidePipX === true &&
+          Math.abs(p.offsetPx) <= 10 &&
+          p.portraitPosterOk === true,
+      );
+    record(
+      'mobile_tether_inside_portrait_pip',
+      mobileTetherAllPass,
+      mobileTetherProbes
+        .map(
+          (p) =>
+            `${p.viewport}: inside=${p.tetherInsidePipX} (offset=${p.offsetPx}px, pip=${p.pipSize}), poster=${p.poster ? `${p.poster.naturalWidth}x${p.poster.naturalHeight}` : 'none'}`,
+        )
+        .join(' | '),
+    );
 
     // =========================================================================
     // 13. GLOBAL CONSOLE / PAGE / HTTP ERRORS & UNIQUE SCREENSHOT SHA-256
@@ -2132,6 +3026,7 @@ async function runSuite(opts) {
     totalChecks: checks.length,
     passedChecks: checks.length - failedChecks.length,
     failedChecks: failedChecks.length,
+    interceptedApiMutations,
     checks,
     screenshots: savedShots.map((s) => ({
       filename: s.filename,
@@ -2151,7 +3046,7 @@ async function runSuite(opts) {
     console.log(`Sightline CDP E2E Regression Suite — ${targetUrl}`);
     for (const c of checks) {
       const tag = c.passed ? 'PASS' : 'FAIL';
-      console.log(`  [${tag}] ${c.name.padEnd(44)} ${c.detail}`);
+      console.log(`  [${tag}] ${c.name.padEnd(50)} ${c.detail}`);
     }
     if (consoleErrors.length > 0 || pageErrors.length > 0 || httpErrors.length > 0) {
       console.log('\nCaptured Runtime/Network Errors:');
@@ -2160,7 +3055,7 @@ async function runSuite(opts) {
       for (const e of httpErrors) console.log(`  [http]    ${e}`);
     }
     console.log(
-      `\nResult: ${summary.passed ? 'PASS' : 'FAIL'} (${summary.passedChecks}/${summary.totalChecks} checks passed, ${savedShots.length} unique screenshots)`,
+      `\nResult: ${summary.passed ? 'PASS' : 'FAIL'} (${summary.passedChecks}/${summary.totalChecks} checks passed, ${savedShots.length} unique screenshots, ${interceptedApiMutations} POST /api/* intercepted, 0 credits spent)`,
     );
   }
 
