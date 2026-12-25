@@ -682,3 +682,428 @@ describe("BudgetGuardDO (SQLite WAL tables, $80 reserve, rolling caps, T+125s al
     ).toEqual({ ok: false, released: false });
   });
 });
+
+function makeDeckPayloadJson(pinIds: string[] = ["pin-1"], title = "JWST Optics"): string {
+  return JSON.stringify({
+    schemaVersion: 2,
+    slug: "jwst-optics",
+    shortLabel: "JWST Optics",
+    title,
+    subtitle: "Infrared space telescope optics.",
+    sourceKind: "builtin",
+    plateImage: "/exhibits/jwst-optics.jpg",
+    plateAlt: "JWST optical path diagram.",
+    aspectWidth: 1600,
+    aspectHeight: 900,
+    pageCount: 1,
+    currentPage: 1,
+    attribution: {
+      author: "NASA",
+      license: "Public Domain",
+      date: "2022-07-12",
+    },
+    glossary: ["JWST", "Beryllium"],
+    pins: pinIds.map((id, idx) => ({
+      id,
+      index: idx + 1,
+      x: 0.35,
+      y: 0.4,
+      radius: 0.13,
+      pageNumber: 1,
+      origin: "builtin",
+      title: `Pin ${idx + 1}`,
+      summary: "Summary text.",
+      signingScript: "Signing script text.",
+      glossaryTerms: ["JWST"],
+      annotations: [],
+    })),
+  });
+}
+
+describe("BudgetGuardDO v2 isolated cloud decks & pin_threads SQLite persistence", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("initializes decks, pin_threads, and deck_rate_limits tables with PRAGMA foreign_keys = ON cascade", async () => {
+    const stub = getGuardStub("v2-decks-schema-check");
+
+    const { tables, foreignKeysOn } = await runInDurableObject(
+      stub,
+      async (_instance: BudgetGuardDO, state) => {
+        const rows = state.storage.sql
+          .exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+          .toArray();
+        const fkRow = state.storage.sql
+          .exec<{ foreign_keys: number }>("PRAGMA foreign_keys")
+          .toArray()[0];
+        return {
+          tables: rows.map((r) => r.name),
+          foreignKeysOn: Number(fkRow?.foreign_keys ?? 0),
+        };
+      },
+    );
+
+    expect(tables).toContain("decks");
+    expect(tables).toContain("pin_threads");
+    expect(tables).toContain("deck_rate_limits");
+    expect(foreignKeysOn).toBe(1);
+
+    // Verify ON DELETE CASCADE removes child pin_threads when parent deck is deleted
+    const payloadJson = makeDeckPayloadJson(["pin-1"]);
+    const saved = await stub.saveDeck({
+      slug: "jwst-optics",
+      title: "JWST Optics",
+      payloadJson,
+      payloadBytes: new TextEncoder().encode(payloadJson).byteLength,
+      ipHash: "author_fk",
+      initialThreads: [
+        {
+          pinId: "pin-1",
+          authorRole: "deaf_signer",
+          authorLabel: "Visitor",
+          language: "en",
+          bodyText: "How cold is the mirror?",
+          sourceModality: "slr_live",
+          slgSigned: false,
+        },
+      ],
+      nowMs: 1_796_161_000_000,
+    });
+    expect(saved.threadCount).toBe(1);
+
+    const remainingThreads = await runInDurableObject(
+      stub,
+      async (_instance: BudgetGuardDO, state) => {
+        state.storage.sql.exec("PRAGMA foreign_keys = ON;");
+        state.storage.sql.exec("DELETE FROM decks WHERE deck_id = ?", saved.deckId);
+        const row = state.storage.sql
+          .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM pin_threads WHERE deck_id = ?", saved.deckId)
+          .toArray()[0];
+        return Number(row?.cnt ?? -1);
+      },
+    );
+    expect(remainingThreads).toBe(0);
+  });
+
+  it("enforces checkDeckRpm strictly inside deck_rate_limits with zero touch to credit ledger tables", async () => {
+    const stub = getGuardStub("v2-decks-rpm-isolated");
+    const t0 = Date.parse("2027-01-02T12:00:10Z");
+
+    // Exhaust deck_write (limit 3 for fast unit test)
+    expect(
+      (await stub.checkDeckRpm({ ipHash: "deck_ip_1", kind: "deck_write", limit: 3, nowMs: t0 })).ok,
+    ).toBe(true);
+    expect(
+      (await stub.checkDeckRpm({ ipHash: "deck_ip_1", kind: "deck_write", limit: 3, nowMs: t0 + 100 })).ok,
+    ).toBe(true);
+    expect(
+      (await stub.checkDeckRpm({ ipHash: "deck_ip_1", kind: "deck_write", limit: 3, nowMs: t0 + 200 })).ok,
+    ).toBe(true);
+    const blockedWrite = await stub.checkDeckRpm({
+      ipHash: "deck_ip_1",
+      kind: "deck_write",
+      limit: 3,
+      nowMs: t0 + 300,
+    });
+    expect(blockedWrite.ok).toBe(false);
+    expect(blockedWrite.retryAfterSec).toBeGreaterThanOrEqual(1);
+
+    // deck_read uses independent read_count column in the same minute
+    expect(
+      (await stub.checkDeckRpm({ ipHash: "deck_ip_1", kind: "deck_read", limit: 2, nowMs: t0 + 400 })).ok,
+    ).toBe(true);
+    expect(
+      (await stub.checkDeckRpm({ ipHash: "deck_ip_1", kind: "deck_read", limit: 2, nowMs: t0 + 500 })).ok,
+    ).toBe(true);
+    expect(
+      (await stub.checkDeckRpm({ ipHash: "deck_ip_1", kind: "deck_read", limit: 2, nowMs: t0 + 600 })).ok,
+    ).toBe(false);
+
+    // Next minute resets both write_count and read_count cleanly
+    expect(
+      (await stub.checkDeckRpm({ ipHash: "deck_ip_1", kind: "deck_write", limit: 3, nowMs: t0 + 61_000 })).ok,
+    ).toBe(true);
+    expect(
+      (await stub.checkDeckRpm({ ipHash: "deck_ip_1", kind: "deck_read", limit: 2, nowMs: t0 + 61_100 })).ok,
+    ).toBe(true);
+
+    // Credit ledger tables remain completely empty
+    const ledgerCounts = await runInDurableObject(stub, async (_inst, state) => {
+      const count = (tbl: string) =>
+        Number(
+          state.storage.sql
+            .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM ${tbl}`)
+            .toArray()[0]?.cnt ?? -1,
+        );
+      return {
+        activeLeases: count("active_leases"),
+        dailySpend: count("daily_spend"),
+        ipDailySpend: count("ip_daily_spend"),
+        usageCache: count("usage_cache"),
+        uploadedFiles: count("uploaded_files"),
+        alarm: await state.storage.getAlarm(),
+      };
+    });
+    expect(ledgerCounts).toEqual({
+      activeLeases: 0,
+      dailySpend: 0,
+      ipDailySpend: 0,
+      usageCache: 0,
+      uploadedFiles: 0,
+      alarm: null,
+    });
+  });
+
+  it("supports same-IP in-place deck updates preserving threads, cross-IP fork protection, and initialThreads deduplication", async () => {
+    const stub = getGuardStub("v2-decks-update-and-fork");
+    const t0 = 1_796_162_000_000;
+    const payloadV1 = makeDeckPayloadJson(["pin-1", "pin-2"], "Original Title");
+
+    const created = await stub.saveDeck({
+      slug: "jwst-optics",
+      title: "Original Title",
+      payloadJson: payloadV1,
+      payloadBytes: new TextEncoder().encode(payloadV1).byteLength,
+      ipHash: "owner_ip",
+      initialThreads: [
+        {
+          pinId: "pin-1",
+          authorRole: "deaf_signer",
+          authorLabel: "Signer A",
+          language: "en",
+          bodyText: "First question",
+          sourceModality: "slr_live",
+          slgSigned: false,
+        },
+        // Exact duplicate should be deduplicated
+        {
+          pinId: "pin-1",
+          authorRole: "deaf_signer",
+          authorLabel: "Signer A",
+          language: "en",
+          bodyText: "First question",
+          sourceModality: "slr_live",
+          slgSigned: false,
+        },
+        // Non-existent pinId should be filtered out
+        {
+          pinId: "pin-does-not-exist",
+          authorRole: "curator",
+          authorLabel: "Curator",
+          language: "en",
+          bodyText: "Orphan thread",
+          sourceModality: "curated",
+          slgSigned: false,
+        },
+      ],
+      nowMs: t0,
+    });
+
+    expect(created.deckId).toMatch(/^deck_[a-z0-9]{10,24}$/);
+    expect(created.forked).toBe(false);
+    expect(created.threadCount).toBe(1);
+
+    // Append another thread
+    const appended = await stub.appendPinThread({
+      deckId: created.deckId,
+      pinId: "pin-2",
+      authorRole: "hearing_partner",
+      authorLabel: "Docent",
+      language: "en",
+      bodyText: "Second message",
+      sourceModality: "typed_reply",
+      slgSigned: true,
+      nowMs: t0 + 1_000,
+    });
+    expect(appended.ok).toBe(true);
+    if (!appended.ok) throw new Error("expected appended thread");
+    expect(appended.deckThreadCount).toBe(2);
+
+    // Same IP updates in place (forked: false) and preserves both existing threads
+    const payloadV2 = makeDeckPayloadJson(["pin-1", "pin-2"], "Updated Title");
+    const updated = await stub.saveDeck({
+      requestedDeckId: created.deckId,
+      slug: "jwst-optics",
+      title: "Updated Title",
+      payloadJson: payloadV2,
+      payloadBytes: new TextEncoder().encode(payloadV2).byteLength,
+      ipHash: "owner_ip",
+      nowMs: t0 + 2_000,
+    });
+    expect(updated.deckId).toBe(created.deckId);
+    expect(updated.forked).toBe(false);
+    expect(updated.createdAtMs).toBe(t0);
+    expect(updated.updatedAtMs).toBe(t0 + 2_000);
+    expect(updated.threadCount).toBe(2);
+
+    // Different IP targeting owner's deckId MUST fork to a fresh deck_id and leave original untouched
+    const payloadFork = makeDeckPayloadJson(["pin-1"], "Forked Title");
+    const forked = await stub.saveDeck({
+      requestedDeckId: created.deckId,
+      slug: "jwst-optics",
+      title: "Forked Title",
+      payloadJson: payloadFork,
+      payloadBytes: new TextEncoder().encode(payloadFork).byteLength,
+      ipHash: "other_ip",
+      nowMs: t0 + 3_000,
+    });
+    expect(forked.forked).toBe(true);
+    expect(forked.deckId).not.toBe(created.deckId);
+    expect(forked.deckId).toMatch(/^deck_[a-z0-9]{10,24}$/);
+
+    const originalAfterFork = await stub.getDeckWithThreads(created.deckId);
+    expect(originalAfterFork).not.toBeNull();
+    expect(originalAfterFork!.title).toBe("Updated Title");
+    expect(originalAfterFork!.threads).toHaveLength(2);
+  });
+
+  it("enforces appendPinThread deck_not_found, pin_not_found, and 200-thread ceiling", async () => {
+    const stub = getGuardStub("v2-decks-thread-limits");
+    const t0 = 1_796_163_000_000;
+
+    const missingDeck = await stub.appendPinThread({
+      deckId: "deck_missing00001",
+      pinId: "pin-1",
+      authorRole: "curator",
+      authorLabel: "Curator",
+      language: "en",
+      bodyText: "Hello",
+      sourceModality: "curated",
+      slgSigned: false,
+      nowMs: t0,
+    });
+    expect(missingDeck).toEqual({ ok: false, reason: "deck_not_found" });
+
+    const payloadJson = makeDeckPayloadJson(["pin-1"]);
+    const saved = await stub.saveDeck({
+      slug: "jwst-optics",
+      title: "Thread Limit Deck",
+      payloadJson,
+      payloadBytes: new TextEncoder().encode(payloadJson).byteLength,
+      ipHash: "ip_thr",
+      nowMs: t0,
+    });
+
+    const missingPin = await stub.appendPinThread({
+      deckId: saved.deckId,
+      pinId: "pin-999",
+      authorRole: "curator",
+      authorLabel: "Curator",
+      language: "en",
+      bodyText: "Wrong pin",
+      sourceModality: "curated",
+      slgSigned: false,
+      nowMs: t0 + 100,
+    });
+    expect(missingPin).toEqual({ ok: false, reason: "pin_not_found" });
+
+    // Seed 199 threads directly in SQLite so test runs fast, then verify 200th succeeds and 201st fails
+    await runInDurableObject(stub, async (_inst, state) => {
+      for (let i = 0; i < 199; i += 1) {
+        state.storage.sql.exec(
+          `INSERT INTO pin_threads
+            (thread_id, deck_id, pin_id, author_role, author_label, language, body_text, asl_gloss_hint, source_modality, slg_signed, created_at_ms)
+           VALUES (?, ?, 'pin-1', 'curator', 'Curator', 'en', ?, NULL, 'curated', 0, ?)`,
+          `thr_seed_${String(i).padStart(6, "0")}`,
+          saved.deckId,
+          `Message ${i}`,
+          t0 + i + 1,
+        );
+      }
+    });
+
+    const msg200 = await stub.appendPinThread({
+      deckId: saved.deckId,
+      pinId: "pin-1",
+      authorRole: "deaf_signer",
+      authorLabel: "Visitor",
+      language: "en",
+      bodyText: "Message 200",
+      sourceModality: "slr_live",
+      slgSigned: false,
+      nowMs: t0 + 10_000,
+    });
+    expect(msg200.ok).toBe(true);
+    if (!msg200.ok) throw new Error("expected 200th thread");
+    expect(msg200.deckThreadCount).toBe(200);
+
+    const msg201 = await stub.appendPinThread({
+      deckId: saved.deckId,
+      pinId: "pin-1",
+      authorRole: "deaf_signer",
+      authorLabel: "Visitor",
+      language: "en",
+      bodyText: "Message 201",
+      sourceModality: "slr_live",
+      slgSigned: false,
+      nowMs: t0 + 11_000,
+    });
+    expect(msg201).toEqual({ ok: false, reason: "thread_limit_reached" });
+  });
+
+  it("prunes oldest 10 decks via LRU (cascading pin_threads) once global count reaches 500", async () => {
+    const stub = getGuardStub("v2-decks-lru-pruning");
+    const t0 = 1_796_164_000_000;
+    const payloadJson = makeDeckPayloadJson(["pin-1"], "Seeded Deck");
+    const payloadBytes = new TextEncoder().encode(payloadJson).byteLength;
+
+    // Seed 500 decks directly with ascending updated_at_ms, plus child threads on the oldest 10
+    await runInDurableObject(stub, async (_inst, state) => {
+      state.storage.sql.exec("PRAGMA foreign_keys = ON;");
+      for (let i = 0; i < 500; i += 1) {
+        const deckId = `deck_lru_${String(i).padStart(6, "0")}`;
+        const ts = t0 + i * 1000;
+        state.storage.sql.exec(
+          `INSERT INTO decks (deck_id, slug, title, payload_json, payload_bytes, creator_ip_hash, created_at_ms, updated_at_ms)
+           VALUES (?, 'jwst-optics', ?, ?, ?, 'seed_ip', ?, ?)`,
+          deckId,
+          `Deck ${i}`,
+          payloadJson,
+          payloadBytes,
+          ts,
+          ts,
+        );
+        if (i < 12) {
+          state.storage.sql.exec(
+            `INSERT INTO pin_threads
+              (thread_id, deck_id, pin_id, author_role, author_label, language, body_text, asl_gloss_hint, source_modality, slg_signed, created_at_ms)
+             VALUES (?, ?, 'pin-1', 'curator', 'Curator', 'en', 'Child thread', NULL, 'curated', 0, ?)`,
+            `thr_lru_${String(i).padStart(6, "0")}`,
+            deckId,
+            ts,
+          );
+        }
+      }
+    });
+
+    // Inserting 501st deck MUST evict oldest 10 (0..9) + cascade their pin_threads, leaving 491 decks
+    const created501 = await stub.saveDeck({
+      slug: "jwst-optics",
+      title: "Deck 501",
+      payloadJson,
+      payloadBytes,
+      ipHash: "fresh_ip",
+      nowMs: t0 + 600_000,
+    });
+    expect(created501.deckId).toMatch(/^deck_[a-z0-9]{10,24}$/);
+
+    const stateCheck = await runInDurableObject(stub, async (_inst, state) => {
+      const deckCnt = Number(
+        state.storage.sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM decks").toArray()[0]?.cnt ?? -1,
+      );
+      const threadCnt = Number(
+        state.storage.sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM pin_threads").toArray()[0]?.cnt ?? -1,
+      );
+      return { deckCnt, threadCnt };
+    });
+
+    expect(stateCheck.deckCnt).toBe(491);
+    // Only threads for deck 10 and 11 survive (0..9 cascaded cleanly)
+    expect(stateCheck.threadCnt).toBe(2);
+    expect(await stub.getDeckWithThreads("deck_lru_000000")).toBeNull();
+    expect(await stub.getDeckWithThreads("deck_lru_000009")).toBeNull();
+    expect(await stub.getDeckWithThreads("deck_lru_000010")).not.toBeNull();
+    expect(await stub.getDeckWithThreads(created501.deckId)).not.toBeNull();
+  });
+});

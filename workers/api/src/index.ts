@@ -3,6 +3,11 @@ import { BudgetGuardDO } from "./budget-guard-do.js";
 import type { AppEnv } from "./env.js";
 import { handleCatalog } from "./routes/catalog.js";
 import {
+  handleCreateDeck,
+  handleCreatePinThread,
+  handleGetDeck,
+} from "./routes/decks.js";
+import {
   handleRealtimeHangup,
   handleRealtimeRegister,
   handleRealtimeSession,
@@ -194,8 +199,54 @@ export default {
         );
       }
 
-      const guard = env.BUDGET_GUARD.get(env.BUDGET_GUARD.idFromName("global"));
       const ipHash = await hashClientIp(request, env);
+
+      if (path === "/api/decks" || path.startsWith("/api/decks/")) {
+        const deckStore = env.BUDGET_GUARD.get(env.BUDGET_GUARD.idFromName("decks-store"));
+
+        if (request.method === "POST" && path === "/api/decks") {
+          return withCorsHeaders(
+            await handleCreateDeck(request, deckStore, ipHash),
+            request,
+            env,
+          );
+        }
+
+        const deckThreadsMatch = /^\/api\/decks\/([^/]+)\/threads$/.exec(path);
+        if (request.method === "POST" && deckThreadsMatch?.[1]) {
+          return withCorsHeaders(
+            await handleCreatePinThread(
+              request,
+              deckStore,
+              ipHash,
+              decodePathParam(deckThreadsMatch[1], "deckId"),
+            ),
+            request,
+            env,
+          );
+        }
+
+        const getDeckMatch = /^\/api\/decks\/([^/]+)$/.exec(path);
+        if (request.method === "GET" && getDeckMatch?.[1]) {
+          return withCorsHeaders(
+            await handleGetDeck(
+              deckStore,
+              ipHash,
+              decodePathParam(getDeckMatch[1], "deckId"),
+            ),
+            request,
+            env,
+          );
+        }
+
+        throw new WorkerApiError({
+          status: 404,
+          code: "not_found",
+          message: `Route ${request.method} ${path} not found.`,
+        });
+      }
+
+      const guard = env.BUDGET_GUARD.get(env.BUDGET_GUARD.idFromName("global"));
 
       if (request.method === "POST" && path === "/api/realtime/session") {
         return withCorsHeaders(
