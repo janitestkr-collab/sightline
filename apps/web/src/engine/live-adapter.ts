@@ -44,6 +44,7 @@ import { SessionFsmController } from './session-fsm';
 import type {
   RealtimeSessionResponse,
   SessionFsmState,
+  SlgRenderDoneEvent,
   StageSurfaceHex,
   TranscriptSegment as EngineTranscriptSegment,
 } from './types';
@@ -54,6 +55,7 @@ export interface SightlineExtendedEngineAdapter extends SightlineEngineAdapter {
   stopManualSigning: () => Promise<void>;
   replaceVideoTrack: (track: MediaStreamTrack | null) => Promise<void>;
   attachAudioTrack: (track: MediaStreamTrack | null) => Promise<void>;
+  subscribeSlgRenderDone: (listener: (ev: SlgRenderDoneEvent) => void) => () => void;
 }
 
 export interface LiveAdapterOptions {
@@ -657,6 +659,7 @@ export function createSightlineLiveAdapter(
   } | null = null;
 
   const syntheticPreview = new SyntheticDoubleHeightPreviewSource();
+  const slgRenderDoneListeners = new Set<(ev: SlgRenderDoneEvent) => void>();
   let localPreviewTimerId: ReturnType<typeof setInterval> | null = null;
   let karaokePlayer: KaraokeTtsPlayer | null = null;
   let karaokeFallbackTimerId: ReturnType<typeof setInterval> | null = null;
@@ -1081,6 +1084,30 @@ export function createSightlineLiveAdapter(
               fsmController.requestSlgRender(spokenText);
             }
           }
+
+          // Sightline v2.0 Guided Tour synchronization hook for slg.render.done events
+          if (event.type === 'slg.render.done') {
+            const doneEv: SlgRenderDoneEvent = {
+              itemId: event.item_id,
+              status: event.status,
+            };
+            try {
+              (
+                callbacks as {
+                  onSlgRenderDone?: (ev: SlgRenderDoneEvent) => void;
+                }
+              ).onSlgRenderDone?.(doneEv);
+            } catch {
+              // Isolate callback exceptions from WebRTC data channel dispatch
+            }
+            for (const listener of slgRenderDoneListeners) {
+              try {
+                listener(doneEv);
+              } catch {
+                // Isolate listener exceptions from WebRTC data channel dispatch
+              }
+            }
+          }
         },
         onTrack: (track, streams) => {
           if (track.kind === 'video') {
@@ -1273,6 +1300,13 @@ export function createSightlineLiveAdapter(
           fsmController.requestSlgCancel();
         }
       }
+    },
+
+    subscribeSlgRenderDone(listener: (ev: SlgRenderDoneEvent) => void): () => void {
+      slgRenderDoneListeners.add(listener);
+      return () => {
+        slgRenderDoneListeners.delete(listener);
+      };
     },
 
     async startManualSigning() {

@@ -144,9 +144,18 @@ export interface GlossaryExtractionResult {
   readonly hint: string;
 }
 
+export interface PdfTextItemLike {
+  readonly str?: string;
+  readonly transform?: readonly number[];
+  readonly width?: number;
+  readonly height?: number;
+  readonly hasEOL?: boolean;
+}
+
 export interface PdfViewportLike {
   readonly width: number;
   readonly height: number;
+  convertToViewportPoint?: (x: number, y: number) => readonly number[];
 }
 
 export interface PdfPageLike {
@@ -155,7 +164,7 @@ export interface PdfPageLike {
     readonly canvasContext: unknown;
     readonly viewport: PdfViewportLike;
   }): { readonly promise: Promise<void> };
-  getTextContent(): Promise<{ readonly items: readonly { readonly str?: string }[] }>;
+  getTextContent(): Promise<{ readonly items: readonly PdfTextItemLike[] }>;
 }
 
 export interface PdfDocumentLike {

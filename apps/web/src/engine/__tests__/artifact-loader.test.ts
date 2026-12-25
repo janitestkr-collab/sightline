@@ -191,4 +191,51 @@ describe("artifact-loader SVG sanitizer & glossary extractor", () => {
       (globalThis as { createImageBitmap?: unknown }).createImageBitmap = origCreateImageBitmap;
     }
   });
+
+  it("supports geometry-preserving PdfTextItemLike and convertToViewportPoint while remaining backward-compatible", async () => {
+    const convertSpy = vi.fn((x: number, y: number) => [x, 900 - y] as const);
+    const fakePdfJs: PdfJsModuleLike = {
+      getDocument: vi.fn(() => ({
+        promise: Promise.resolve({
+          numPages: 1,
+          getPage: vi.fn(async () => ({
+            getViewport: ({ scale }: { scale: number }) => ({
+              width: Math.round(1200 * scale),
+              height: Math.round(900 * scale),
+              convertToViewportPoint: convertSpy,
+            }),
+            render: () => ({ promise: Promise.resolve() }),
+            getTextContent: async () => ({
+              items: [
+                {
+                  str: "JWST Primary Mirror",
+                  transform: [18, 0, 0, 18, 220, 640],
+                  width: 190,
+                  height: 18,
+                  hasEOL: true,
+                },
+              ],
+            }),
+          })),
+          destroy: vi.fn(async () => {}),
+        }),
+      })),
+    };
+
+    const fakeCanvas = {
+      width: 0,
+      height: 0,
+      getContext: vi.fn(() => ({})),
+      toDataURL: vi.fn(() => "data:image/png;base64,iVBORw0KGgo="),
+    };
+
+    const artifact = await loadPdfArtifact(new Uint8Array([0x25, 0x50, 0x44, 0x46]), {
+      filename: "jwst.pdf",
+      pdfJs: fakePdfJs,
+      createCanvas: () => fakeCanvas,
+    });
+
+    expect(artifact.extractedText).toBe("JWST Primary Mirror");
+    expect(artifact.glossaryTerms).toContain("JWST");
+  });
 });

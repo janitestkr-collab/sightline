@@ -644,6 +644,52 @@ describe('live-adapter P0-1, P0-2, P1-2, P1-9, P2-5 WebRTC choreography', () => 
 
     await adapter.stopRealtimeSession();
   });
+
+  it('notifies subscribeSlgRenderDone listeners and optional callbacks.onSlgRenderDone on slg.render.done without disrupting FSM', async () => {
+    const h = createMockHarness();
+    const received: Array<{ itemId: string; status: 'completed' | 'canceled' }> = [];
+    const callbackReceived: Array<{ itemId: string; status: 'completed' | 'canceled' }> = [];
+
+    const unsub = h.adapter.subscribeSlgRenderDone((ev) => {
+      received.push(ev);
+    });
+    const unsubThrowing = h.adapter.subscribeSlgRenderDone(() => {
+      throw new Error('listener boom');
+    });
+
+    await h.adapter.startRealtimeSession(
+      {
+        avatar: 'v2-subject-1',
+        slgBackground: 'transparent',
+        asrHint: 'NOAA',
+        videoSource: 'sample',
+        modalities: ['slg'],
+      },
+      {
+        onState: vi.fn(),
+        onSlgRenderDone: (ev: { itemId: string; status: 'completed' | 'canceled' }) => {
+          callbackReceived.push(ev);
+        },
+      } as Parameters<typeof h.adapter.startRealtimeSession>[1],
+    );
+
+    h.emitServerEvent({ type: 'session.admitted', session: { id: 'call_live_1' } });
+    h.emitServerEvent({ type: 'slg.render.done', item_id: 'slg_1', status: 'completed' });
+    h.emitServerEvent({ type: 'slg.render.done', item_id: 'slg_2', status: 'canceled' });
+
+    expect(received).toEqual([
+      { itemId: 'slg_1', status: 'completed' },
+      { itemId: 'slg_2', status: 'canceled' },
+    ]);
+    expect(callbackReceived).toEqual(received);
+
+    unsub();
+    unsubThrowing();
+    h.emitServerEvent({ type: 'slg.render.done', item_id: 'slg_3', status: 'completed' });
+    expect(received).toHaveLength(2);
+
+    await h.adapter.stopRealtimeSession();
+  });
 });
 
 describe('F3 clean preview crop, bottom-anchored dark-curtain key, and prefers-reduced-motion pause', () => {

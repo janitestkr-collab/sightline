@@ -143,4 +143,112 @@ describe("bundle-exporter WebVTT, timed MP3, and standalone WCAG AAA HTML bundle
     expect(html).toContain('<img src="data:image/svg+xml;charset=utf-8,');
     expect(html).toContain("xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22");
   });
+
+  it("renders a zero-script CSS :checked Interactive Offline Museum Player with 44x44 hotspots, SVG mask spotlights, language switcher, Theater/Large toggles, and escaped Q&A threads", () => {
+    const html = generateStandaloneHtmlBundle({
+      exhibitTitle: "JWST Optical Path",
+      exhibitSlug: "jwst-optics",
+      exhibitAlt: "JWST 18-segment optical path diagram.",
+      languageCode: "en",
+      exportedAtIso: "2026-12-25T20:00:00Z",
+      attribution: "NASA / STScI (Public Domain)",
+      diagramDataUrl: "data:image/png;base64,iVBORw0KGgo=",
+      pins: [
+        {
+          id: "jwst-primary",
+          index: 1,
+          title: "18-Segment Primary Mirror",
+          explanation: "Gold-coated beryllium mirror segments gather infrared light.",
+          x: 0.36,
+          y: 0.34,
+          radius: 0.14,
+          glossaryTerms: ["JWST", "Beryllium"],
+        },
+        {
+          id: "jwst-sunshield",
+          index: 2,
+          title: "5-Layer Kapton Sunshield",
+          explanation: "Five tensioned membranes block solar heat.",
+          x: 0.33,
+          y: 0.74,
+          radius: 0.14,
+          glossaryTerms: ["Kapton Sunshield"],
+        },
+      ],
+      glossaryTerms: ["JWST", "Beryllium", "Kapton Sunshield"],
+      translations: [
+        {
+          languageCode: "ko",
+          languageLabel: "Korean",
+          pinSummaries: [
+            {
+              pinId: "jwst-primary",
+              title: "18분할 주경",
+              text: "금으로 코팅된 베릴륨 반사경이 적외선을 모읍니다.",
+            },
+          ],
+        },
+      ],
+      threads: [
+        {
+          threadId: "thr_1",
+          pinId: "jwst-primary",
+          authorRole: "deaf_signer",
+          authorLabel: "Maya <script>x()</script>",
+          language: "en",
+          bodyText: "Why is beryllium chosen over glass for the segments?",
+          sourceModality: "slr_live",
+          slgSigned: false,
+          createdAtIso: "2026-12-25T19:55:00Z",
+        },
+        {
+          threadId: "thr_2",
+          pinId: "jwst-primary",
+          authorRole: "hearing_partner",
+          authorLabel: "Curator Lee",
+          language: "en",
+          bodyText: "Beryllium stays rigid at 40 kelvin while keeping launch mass low.",
+          sourceModality: "typed_reply",
+          slgSigned: true,
+        },
+      ],
+    });
+
+    // Strict zero-script & Architectural Matte / Apple DESIGN.md CSS invariants preserved
+    expect(html).not.toMatch(/<script/i);
+    expect(html).not.toMatch(/\bon[a-z]+\s*=/i);
+    expect(html).not.toMatch(/https?:\/\/cdn/i);
+    expect(html).not.toMatch(/linear-gradient|radial-gradient/i);
+    expect(html).not.toMatch(/box-shadow|text-shadow/i);
+    expect(html).not.toMatch(/font-weight:\s*500/i);
+
+    // Pure CSS :checked state controls (pin radios, language radios, Theater & Large Print toggles)
+    expect(html).toContain('id="sl-pin-1"');
+    expect(html).toContain('id="sl-pin-2"');
+    expect(html).toContain('id="sl-lang-en"');
+    expect(html).toContain('id="sl-lang-ko"');
+    expect(html).toContain('id="sl-theater"');
+    expect(html).toContain('id="sl-large"');
+    expect(html).toContain("#sl-pin-1:checked ~ .player-shell");
+    expect(html).toContain("#sl-lang-ko:checked ~ .player-shell");
+    expect(html).toContain("#sl-theater:checked ~ .player-shell");
+    expect(html).toContain("#sl-large:checked ~ .player-shell");
+
+    // 44x44 clickable pin hotspots + SVG <mask> spotlights
+    expect(html).toContain("min-width: 44px");
+    expect(html).toContain("min-height: 44px");
+    expect(html).toContain('class="spot-overlay"');
+    expect(html).toContain("<mask ");
+    expect(html).toContain('for="sl-pin-1"');
+    expect(html).toContain('for="sl-pin-2"');
+
+    // Escaped Q&A threads inside active pin reader & linear Braille landmarks preserved
+    expect(html).toContain("Maya &lt;script&gt;x()&lt;/script&gt;");
+    expect(html).toContain("Deaf Signer");
+    expect(html).toContain("Hearing Reply");
+    expect(html).toContain("Beryllium stays rigid at 40 kelvin");
+    expect(html).toContain('href="#main-content"');
+    expect(html).toContain('<main id="main-content"');
+    expect(html).toContain('<th scope="col">');
+  });
 });
