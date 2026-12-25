@@ -59,6 +59,7 @@ describe("BudgetGuardDO (SQLite WAL tables, $80 reserve, rolling caps, T+125s al
     // Releasing leaseA1 frees a slot cleanly and records usage
     const released = await stub.releaseRealtimeLease({
       leaseId: leaseA1.leaseId,
+      ipHash: "ip_a",
       inputSeconds: 30,
       slgSeconds: 15,
       nowMs: now + 35_000,
@@ -211,6 +212,7 @@ describe("BudgetGuardDO (SQLite WAL tables, $80 reserve, rolling caps, T+125s al
 
     const reg1 = await stub.registerRealtimeCall({
       leaseId: lease1.leaseId,
+      ipHash: "zombie_ip_1",
       callId: "call_zombie_99",
       nowMs: startMs,
     });
@@ -227,6 +229,7 @@ describe("BudgetGuardDO (SQLite WAL tables, $80 reserve, rolling caps, T+125s al
 
     const reg2 = await stub.registerRealtimeCall({
       leaseId: lease2.leaseId,
+      ipHash: "zombie_ip_2",
       callId: "call_later_100",
       nowMs: startMs + 60_000,
     });
@@ -288,5 +291,229 @@ describe("BudgetGuardDO (SQLite WAL tables, $80 reserve, rolling caps, T+125s al
 
     const stale = await stub.getUsageSummary({ ipHash: "u1", nowMs: t0 + 6 * 60 * 1000 });
     expect(stale.usageCache?.fresh).toBe(false);
+  });
+
+  it("enforces lease ipHash ownership and callId integrity on register and release (P0-4)", async () => {
+    const stub = getGuardStub("p0-4-ownership");
+    const t0 = Date.parse("2027-01-02T10:00:00Z");
+
+    const lease = await stub.acquireRealtimeLease({ ipHash: "victim_ip", nowMs: t0 });
+    expect(lease.ok).toBe(true);
+    if (!lease.ok) throw new Error("expected lease");
+
+    // Attacker IP cannot register a call onto victim's lease
+    const hijackReg = await stub.registerRealtimeCall({
+      leaseId: lease.leaseId,
+      ipHash: "attacker_ip",
+      callId: "call_hijack",
+      nowMs: t0 + 1000,
+    });
+    expect(hijackReg.registered).toBe(false);
+
+    // Victim IP registers genuine callId
+    const ownerReg = await stub.registerRealtimeCall({
+      leaseId: lease.leaseId,
+      ipHash: "victim_ip",
+      callId: "call_victim_real",
+      nowMs: t0 + 2000,
+    });
+    expect(ownerReg.registered).toBe(true);
+
+    // Attacker IP cannot release victim's lease even when guessing leaseId + callId
+    const hijackRel = await stub.releaseRealtimeLease({
+      leaseId: lease.leaseId,
+      ipHash: "attacker_ip",
+      callId: "call_victim_real",
+      nowMs: t0 + 5000,
+    });
+    expect(hijackRel.ended).toBe(false);
+
+    // Unknown leaseId with victim callId must NOT delete active_leases by call_id
+    const orphanRel = await stub.releaseRealtimeLease({
+      leaseId: "lease_nonexistent",
+      ipHash: "attacker_ip",
+      callId: "call_victim_real",
+      nowMs: t0 + 6000,
+    });
+    expect(orphanRel.ended).toBe(false);
+
+    // Owner supplying a mismatched callId must be rejected
+    const mismatchRel = await stub.releaseRealtimeLease({
+      leaseId: lease.leaseId,
+      ipHash: "victim_ip",
+      callId: "call_someone_else",
+      nowMs: t0 + 7000,
+    });
+    expect(mismatchRel.ended).toBe(false);
+
+    // Victim lease is still active after all invalid release attempts
+    const stillActive = await stub.getUsageSummary({ ipHash: "victim_ip", nowMs: t0 + 8000 });
+    expect(stillActive.demoWindow.activeSessions).toBe(1);
+
+    // Owner release with matching callId succeeds and returns stored callId
+    const okRel = await stub.releaseRealtimeLease({
+      leaseId: lease.leaseId,
+      ipHash: "victim_ip",
+      callId: "call_victim_real",
+      inputSeconds: 8,
+      slgSeconds: 4,
+      nowMs: t0 + 10_000,
+    });
+    expect(okRel.ended).toBe(true);
+    expect(okRel.callId).toBe("call_victim_real");
+  });
+
+  it("bounds recorded realtime credits to server wall-clock elapsed time and conservative floor (P0-4)", async () => {
+    const stub = getGuardStub("p0-4-wall-clock-bounds");
+    const t0 = Date.parse("2027-01-02T11:00:00Z");
+
+    // 1. Zero-credit bypass attempt: 60s registered call reporting 0s MUST record conservative floor (>= 0.5 cr)
+    const l1 = await stub.acquireRealtimeLease({ ipHash: "ip_zero_bypass", nowMs: t0 });
+    expect(l1.ok).toBe(true);
+    if (!l1.ok) throw new Error("expected l1");
+    await stub.registerRealtimeCall({
+      leaseId: l1.leaseId,
+      ipHash: "ip_zero_bypass",
+      callId: "call_zero_1",
+      nowMs: t0 + 500,
+    });
+
+    const r1 = await stub.releaseRealtimeLease({
+      leaseId: l1.leaseId,
+      ipHash: "ip_zero_bypass",
+      callId: "call_zero_1",
+      inputSeconds: 0,
+      slgSeconds: 0,
+      nowMs: t0 + 60_000,
+    });
+    expect(r1.ended).toBe(true);
+    expect(r1.creditsRecorded).toBeGreaterThanOrEqual(0.5);
+    expect(r1.creditsRecorded).toBeLessThanOrEqual(1.0);
+
+    // 2. 240-credit DoS attempt: 2s registered call reporting 14400s MUST be clamped to wall-clock (<< 1 cr)
+    const l2 = await stub.acquireRealtimeLease({ ipHash: "ip_dos_fast", nowMs: t0 + 70_000 });
+    expect(l2.ok).toBe(true);
+    if (!l2.ok) throw new Error("expected l2");
+    await stub.registerRealtimeCall({
+      leaseId: l2.leaseId,
+      ipHash: "ip_dos_fast",
+      callId: "call_dos_1",
+      nowMs: t0 + 70_500,
+    });
+
+    const r2 = await stub.releaseRealtimeLease({
+      leaseId: l2.leaseId,
+      ipHash: "ip_dos_fast",
+      callId: "call_dos_1",
+      inputSeconds: 14_400,
+      slgSeconds: 14_400,
+      nowMs: t0 + 72_000,
+    });
+    expect(r2.ended).toBe(true);
+    expect(r2.creditsRecorded).toBeGreaterThan(0);
+    expect(r2.creditsRecorded).toBeLessThan(0.5);
+
+    // 3. Long wall-clock (>120s) reporting 14400s MUST still be capped at 120s (<= 6.8 cr, never 240 cr)
+    const l3 = await stub.acquireRealtimeLease({ ipHash: "ip_dos_long", nowMs: t0 + 100_000 });
+    expect(l3.ok).toBe(true);
+    if (!l3.ok) throw new Error("expected l3");
+    await stub.registerRealtimeCall({
+      leaseId: l3.leaseId,
+      ipHash: "ip_dos_long",
+      callId: "call_dos_2",
+      nowMs: t0 + 101_000,
+    });
+
+    const r3 = await stub.releaseRealtimeLease({
+      leaseId: l3.leaseId,
+      ipHash: "ip_dos_long",
+      callId: "call_dos_2",
+      inputSeconds: 14_400,
+      slgSeconds: 14_400,
+      nowMs: t0 + 400_000,
+    });
+    expect(r3.ended).toBe(true);
+    expect(r3.creditsRecorded).toBeLessThanOrEqual(6.801);
+  });
+
+  it("reconciles upstream cached usage into checkBudgetCapacity and enforces daily caps after 2027-01-05 (P1-7)", async () => {
+    const stub = getGuardStub("p1-7-reconcile-and-post-judging");
+
+    // Pre-judging: local daily_spend is 0, but upstream usage_cache already reports 80 cr used
+    const preJudgingDay = Date.parse("2026-12-29T12:00:00Z");
+    await stub.setUsageCache(
+      JSON.stringify({
+        inputSecondsUsed: 4_000,
+        inputSecondsCap: 36_000,
+        creditsUsed: 80,
+        creditsBudget: 400,
+      }),
+      preJudgingDay,
+    );
+
+    const preBlocked = await stub.reserveRestBudget({
+      ipHash: "pre_ip_1",
+      estimatedCredits: 0.5,
+      estimatedInputSeconds: 30,
+      nowMs: preJudgingDay + 1000,
+    });
+    expect(preBlocked.ok).toBe(false);
+    if (!preBlocked.ok) {
+      expect(preBlocked.reason).toBe("dev_budget_exhausted");
+    }
+
+    // Account-level ceiling reconciliation during judging (399.5 cr already cached upstream)
+    const judgingDay = Date.parse("2027-01-02T12:00:00Z");
+    await stub.setUsageCache(
+      JSON.stringify({
+        inputSecondsUsed: 20_000,
+        inputSecondsCap: 36_000,
+        creditsUsed: 399.5,
+        creditsBudget: 400,
+      }),
+      judgingDay,
+    );
+    const acctBlocked = await stub.reserveRestBudget({
+      ipHash: "judge_ip_over",
+      estimatedCredits: 1,
+      estimatedInputSeconds: 30,
+      nowMs: judgingDay + 1000,
+    });
+    expect(acctBlocked.ok).toBe(false);
+    if (!acctBlocked.ok) {
+      expect(acctBlocked.reason).toBe("account_quota_exhausted");
+    }
+
+    // Post-judging (after 2027-01-05): daily 64 cr cap MUST remain enforced
+    const postStub = getGuardStub("p1-7-post-judging-daily-cap");
+    const postDay = Date.parse("2027-01-10T12:00:00Z");
+    for (let i = 0; i < 6; i += 1) {
+      const ok = await postStub.reserveRestBudget({
+        ipHash: `post_ip_${i}`,
+        estimatedCredits: 10,
+        estimatedInputSeconds: 400,
+        nowMs: postDay + i * 1000,
+      });
+      expect(ok.ok).toBe(true);
+    }
+    const ok4 = await postStub.reserveRestBudget({
+      ipHash: "post_ip_6",
+      estimatedCredits: 4,
+      estimatedInputSeconds: 100,
+      nowMs: postDay + 7000,
+    });
+    expect(ok4.ok).toBe(true);
+
+    // 65th credit on 2027-01-10 must be rejected with daily_budget_exhausted
+    const postBlocked = await postStub.reserveRestBudget({
+      ipHash: "post_ip_7",
+      estimatedCredits: 1,
+      estimatedInputSeconds: 60,
+      nowMs: postDay + 8000,
+    });
+    expect(postBlocked.ok).toBe(false);
+    if (!postBlocked.ok) {
+      expect(postBlocked.reason).toBe("daily_budget_exhausted");
+    }
   });
 });

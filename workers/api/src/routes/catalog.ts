@@ -1,10 +1,13 @@
 import {
+  BYOK_HEADER_NAME,
+  DEMO_BUDGET_POLICY,
   SIGN_SPEAK_AVATARS,
   SIGN_SPEAK_MODELS,
   type CatalogResponse,
 } from "@sightline/shared";
+import type { BudgetGuardDO } from "../budget-guard-do.js";
 import type { AppEnv } from "../env.js";
-import { getApiBase, resolveAuth } from "../sign-speak-client.js";
+import { getApiBase, resolveAuth, WorkerApiError } from "../sign-speak-client.js";
 
 function fallbackCatalog(): CatalogResponse {
   return {
@@ -31,15 +34,42 @@ function fallbackCatalog(): CatalogResponse {
   };
 }
 
-export async function handleCatalog(request: Request, env: AppEnv): Promise<Response> {
-  let apiKey: string | null = null;
-  try {
-    apiKey = resolveAuth(request, env).apiKey;
-  } catch {
-    return Response.json(fallbackCatalog(), {
-      headers: { "Cache-Control": "public, max-age=300" },
+export async function handleCatalog(
+  request: Request,
+  env: AppEnv,
+  guard: DurableObjectStub<BudgetGuardDO>,
+  ipHash: string,
+): Promise<Response> {
+  const hasByokHeader = Boolean(request.headers.get(BYOK_HEADER_NAME)?.trim());
+  const rpm = await guard.checkAndConsumeRpm(
+    ipHash,
+    hasByokHeader ? DEMO_BUDGET_POLICY.BYOK_RPM_LIMIT : DEMO_BUDGET_POLICY.DEMO_RPM_LIMIT,
+  );
+  if (!rpm.ok) {
+    throw new WorkerApiError({
+      status: 429,
+      code: "rate_limited",
+      message: "Too many catalog requests. Please wait a moment.",
+      retryAfterSec: rpm.retryAfterSec,
     });
   }
+
+  let apiKey: string | null = null;
+  let isByok = hasByokHeader;
+  try {
+    const auth = resolveAuth(request, env);
+    apiKey = auth.apiKey;
+    isByok = auth.mode === "byok";
+  } catch {
+    return Response.json(fallbackCatalog(), {
+      headers: {
+        "Cache-Control": isByok ? "private, no-store" : "public, max-age=300",
+      },
+    });
+  }
+
+  const upstreamCacheHeader = isByok ? "private, no-store" : "public, max-age=300";
+  const fallbackCacheHeader = isByok ? "private, no-store" : "public, max-age=60";
 
   const apiBase = getApiBase(env);
   const headers = { Authorization: `Bearer ${apiKey}` };
@@ -53,7 +83,7 @@ export async function handleCatalog(request: Request, env: AppEnv): Promise<Resp
 
     if (!modelsRes.ok || !avatarsRes.ok || !languagesRes.ok) {
       return Response.json(fallbackCatalog(), {
-        headers: { "Cache-Control": "public, max-age=60" },
+        headers: { "Cache-Control": fallbackCacheHeader },
       });
     }
 
@@ -90,11 +120,11 @@ export async function handleCatalog(request: Request, env: AppEnv): Promise<Resp
     };
 
     return Response.json(payload, {
-      headers: { "Cache-Control": "public, max-age=300" },
+      headers: { "Cache-Control": upstreamCacheHeader },
     });
   } catch {
     return Response.json(fallbackCatalog(), {
-      headers: { "Cache-Control": "public, max-age=60" },
+      headers: { "Cache-Control": fallbackCacheHeader },
     });
   }
 }

@@ -43,6 +43,7 @@ export type AcquireLeaseResult =
 
 export interface RegisterCallParams {
   leaseId: string;
+  ipHash: string;
   callId: string;
   nowMs?: number;
 }
@@ -50,20 +51,32 @@ export interface RegisterCallParams {
 export interface RegisterCallResult {
   registered: boolean;
   serverKillAt: number;
+  reason?: "lease_not_found" | "call_id_mismatch";
 }
 
 export interface ReleaseLeaseParams {
   leaseId: string;
+  ipHash: string;
   callId?: string;
   inputSeconds?: number;
   slgSeconds?: number;
   nowMs?: number;
 }
 
-export interface ReleaseLeaseResult {
-  ended: true;
-  creditsRecorded: number;
-}
+export type ReleaseLeaseResult =
+  | {
+      ok: true;
+      ended: true;
+      callId: string | null;
+      creditsRecorded: number;
+    }
+  | {
+      ok: false;
+      ended: false;
+      reason: "lease_not_found" | "call_id_mismatch";
+      callId: null;
+      creditsRecorded: 0;
+    };
 
 export interface ReserveRestParams {
   ipHash: string;
@@ -282,6 +295,61 @@ export class BudgetGuardDO extends DurableObject<AppEnv> {
     return { ok: true, count: nextCount, limit, retryAfterSec: 0 };
   }
 
+  private getCachedUpstreamSpend(): {
+    creditsUsed: number;
+    inputSecondsUsed: number;
+    inputSecondsCap: number;
+    creditsBudget: number;
+  } {
+    const cacheRow = this.ctx.storage.sql
+      .exec<UsageCacheRow>("SELECT fetched_at_ms, payload_json FROM usage_cache WHERE id = 1")
+      .toArray()[0];
+
+    const fallback = {
+      creditsUsed: 0,
+      inputSecondsUsed: 0,
+      inputSecondsCap: ACCOUNT_LIMITS.ROLLING_30D_INPUT_SECONDS_CAP,
+      creditsBudget: ACCOUNT_LIMITS.HACKATHON_GRANT_CREDITS,
+    };
+
+    if (!cacheRow) {
+      return fallback;
+    }
+
+    try {
+      const parsed = JSON.parse(cacheRow.payload_json) as {
+        creditsUsed?: unknown;
+        inputSecondsUsed?: unknown;
+        inputSecondsCap?: unknown;
+        creditsBudget?: unknown;
+      };
+      return {
+        creditsUsed:
+          typeof parsed.creditsUsed === "number" && Number.isFinite(parsed.creditsUsed)
+            ? Math.max(0, parsed.creditsUsed)
+            : 0,
+        inputSecondsUsed:
+          typeof parsed.inputSecondsUsed === "number" && Number.isFinite(parsed.inputSecondsUsed)
+            ? Math.max(0, parsed.inputSecondsUsed)
+            : 0,
+        inputSecondsCap:
+          typeof parsed.inputSecondsCap === "number" &&
+          Number.isFinite(parsed.inputSecondsCap) &&
+          parsed.inputSecondsCap > 0
+            ? Math.min(ACCOUNT_LIMITS.ROLLING_30D_INPUT_SECONDS_CAP, parsed.inputSecondsCap)
+            : ACCOUNT_LIMITS.ROLLING_30D_INPUT_SECONDS_CAP,
+        creditsBudget:
+          typeof parsed.creditsBudget === "number" &&
+          Number.isFinite(parsed.creditsBudget) &&
+          parsed.creditsBudget > 0
+            ? Math.min(ACCOUNT_LIMITS.HACKATHON_GRANT_CREDITS, parsed.creditsBudget)
+            : ACCOUNT_LIMITS.HACKATHON_GRANT_CREDITS,
+      };
+    } catch {
+      return fallback;
+    }
+  }
+
   private checkBudgetCapacity(
     dayUtc: string,
     ipHash: string,
@@ -292,13 +360,16 @@ export class BudgetGuardDO extends DurableObject<AppEnv> {
     | { ok: false; reason: BudgetDenialReason; ipUsedCr: number } {
     const { startDay, endDay } = this.getJudgingBounds();
     const { totalCredits, totalInputSec } = this.getSpendTotals();
+    const upstream = this.getCachedUpstreamSpend();
+    const effectiveTotalCredits = Math.max(totalCredits, upstream.creditsUsed);
+    const effectiveTotalInputSec = Math.max(totalInputSec, upstream.inputSecondsUsed);
     const ipRow = this.getIpRow(dayUtc, ipHash);
     const ipUsedCr = Number(ipRow.credits_est);
 
-    // 1. Account-level hard ceilings (400 cr / 36,000 input-seconds)
+    // 1. Account-level hard ceilings reconciled with upstream /v1/usage cache (400 cr / 36,000 input-seconds)
     if (
-      totalCredits + addCredits > ACCOUNT_LIMITS.HACKATHON_GRANT_CREDITS + 1e-9 ||
-      totalInputSec + addInputSec > ACCOUNT_LIMITS.ROLLING_30D_INPUT_SECONDS_CAP + 1e-9
+      effectiveTotalCredits + addCredits > upstream.creditsBudget + 1e-9 ||
+      effectiveTotalInputSec + addInputSec > upstream.inputSecondsCap + 1e-9
     ) {
       return { ok: false, reason: "account_quota_exhausted", ipUsedCr };
     }
@@ -310,19 +381,21 @@ export class BudgetGuardDO extends DurableObject<AppEnv> {
 
     const todaySpend = this.getWindowSpend("day_utc = ?", dayUtc);
 
-    // 3. Window partition enforcement ($80 reserve before judging; rolling 64 cr/day during judging)
+    // 3. Window partition enforcement ($80 reserve before judging; rolling 64 cr/day during & after judging)
     if (dayUtc < startDay) {
       const devSpend = this.getWindowSpend("day_utc < ?", startDay);
+      const effectiveDevCredits = Math.max(devSpend.credits, upstream.creditsUsed);
+      const effectiveDevInputSec = Math.max(devSpend.inputSec, upstream.inputSecondsUsed);
       if (
-        devSpend.credits + addCredits > DEMO_BUDGET_POLICY.DEV_MAX_CREDITS + 1e-9 ||
-        devSpend.inputSec + addInputSec > DEMO_BUDGET_POLICY.DEV_MAX_INPUT_SECONDS + 1e-9
+        effectiveDevCredits + addCredits > DEMO_BUDGET_POLICY.DEV_MAX_CREDITS + 1e-9 ||
+        effectiveDevInputSec + addInputSec > DEMO_BUDGET_POLICY.DEV_MAX_INPUT_SECONDS + 1e-9
       ) {
         return { ok: false, reason: "dev_budget_exhausted", ipUsedCr };
       }
       return {
         ok: true,
         dailyCapCr: DEMO_BUDGET_POLICY.DEV_MAX_CREDITS,
-        dailyUsedCr: round3(devSpend.credits),
+        dailyUsedCr: round3(effectiveDevCredits),
         ipUsedCr: round3(ipUsedCr),
       };
     }
@@ -356,6 +429,14 @@ export class BudgetGuardDO extends DurableObject<AppEnv> {
         dailyUsedCr: round3(todaySpend.credits),
         ipUsedCr: round3(ipUsedCr),
       };
+    }
+
+    // Post-judging window (> endDay): continue enforcing the daily 64 cr / 6,120s ceilings
+    if (
+      todaySpend.credits + addCredits > DEMO_BUDGET_POLICY.JUDGING_DAILY_CREDITS_CAP + 1e-9 ||
+      todaySpend.inputSec + addInputSec > DEMO_BUDGET_POLICY.JUDGING_DAILY_INPUT_SECONDS_CAP + 1e-9
+    ) {
+      return { ok: false, reason: "daily_budget_exhausted", ipUsedCr };
     }
 
     return {
@@ -516,20 +597,30 @@ export class BudgetGuardDO extends DurableObject<AppEnv> {
 
     const existing = this.ctx.storage.sql
       .exec<ActiveLeaseRow>(
-        "SELECT lease_id, ip_hash, call_id, created_at_ms, kill_at_ms FROM active_leases WHERE lease_id = ?",
+        "SELECT lease_id, ip_hash, call_id, created_at_ms, kill_at_ms FROM active_leases WHERE lease_id = ? AND ip_hash = ?",
         params.leaseId,
+        params.ipHash,
       )
       .toArray()[0];
 
     if (!existing) {
-      return { registered: false, serverKillAt: killAtMs };
+      return { registered: false, serverKillAt: killAtMs, reason: "lease_not_found" };
+    }
+
+    if (existing.call_id !== null && existing.call_id !== params.callId) {
+      return {
+        registered: false,
+        serverKillAt: Number(existing.kill_at_ms),
+        reason: "call_id_mismatch",
+      };
     }
 
     this.ctx.storage.sql.exec(
-      "UPDATE active_leases SET call_id = ?, kill_at_ms = ? WHERE lease_id = ?",
+      "UPDATE active_leases SET call_id = ?, kill_at_ms = ? WHERE lease_id = ? AND ip_hash = ?",
       params.callId,
       killAtMs,
       params.leaseId,
+      params.ipHash,
     );
 
     await this.syncNextAlarm();
@@ -546,32 +637,72 @@ export class BudgetGuardDO extends DurableObject<AppEnv> {
 
     const existing = this.ctx.storage.sql
       .exec<ActiveLeaseRow>(
-        "SELECT lease_id, ip_hash, call_id, created_at_ms, kill_at_ms FROM active_leases WHERE lease_id = ?",
+        "SELECT lease_id, ip_hash, call_id, created_at_ms, kill_at_ms FROM active_leases WHERE lease_id = ? AND ip_hash = ?",
         params.leaseId,
+        params.ipHash,
       )
       .toArray()[0];
 
-    let creditsRecorded = 0;
-
-    if (existing) {
-      this.ctx.storage.sql.exec("DELETE FROM active_leases WHERE lease_id = ?", params.leaseId);
-
-      const inputSeconds = Math.max(0, params.inputSeconds ?? 0);
-      const slgSeconds = Math.max(0, params.slgSeconds ?? 0);
-      const slrCredits =
-        (inputSeconds / 60) * OFFICIAL_CREDIT_RATES_PER_MIN.slr.realtime["iris.5.glance"];
-      const slgCredits = (slgSeconds / 60) * OFFICIAL_CREDIT_RATES_PER_MIN.slg.realtime;
-      creditsRecorded = round3(slrCredits + slgCredits);
-
-      this.recordSpendSync(dayUtc, existing.ip_hash, creditsRecorded, inputSeconds + slgSeconds);
-    } else if (params.callId) {
-      this.ctx.storage.sql.exec("DELETE FROM active_leases WHERE call_id = ?", params.callId);
+    if (!existing) {
+      return {
+        ok: false,
+        ended: false,
+        reason: "lease_not_found",
+        callId: null,
+        creditsRecorded: 0,
+      };
     }
+
+    if (params.callId !== undefined && params.callId !== existing.call_id) {
+      return {
+        ok: false,
+        ended: false,
+        reason: "call_id_mismatch",
+        callId: null,
+        creditsRecorded: 0,
+      };
+    }
+
+    this.ctx.storage.sql.exec(
+      "DELETE FROM active_leases WHERE lease_id = ? AND ip_hash = ?",
+      params.leaseId,
+      params.ipHash,
+    );
+
+    const elapsedSec = Math.min(
+      DEMO_BUDGET_POLICY.SESSION_MAX_DURATION_SEC,
+      Math.max(0, (nowMs - Number(existing.created_at_ms)) / 1000),
+    );
+    const rawInputSec = Math.max(0, params.inputSeconds ?? 0);
+    const rawSlgSec = Math.max(0, params.slgSeconds ?? 0);
+    const inputFloorSec =
+      existing.call_id !== null
+        ? Math.min(
+            DEMO_BUDGET_POLICY.SESSION_MAX_DURATION_SEC,
+            Math.max(5, elapsedSec * 0.5),
+          )
+        : 0;
+    const boundedInputSec = Math.max(inputFloorSec, Math.min(rawInputSec, elapsedSec));
+    const boundedSlgSec = Math.min(rawSlgSec, elapsedSec);
+
+    const slrCredits =
+      (boundedInputSec / 60) * OFFICIAL_CREDIT_RATES_PER_MIN.slr.realtime["iris.5.glance"];
+    const slgCredits = (boundedSlgSec / 60) * OFFICIAL_CREDIT_RATES_PER_MIN.slg.realtime;
+    const creditsRecorded = round3(slrCredits + slgCredits);
+
+    this.recordSpendSync(
+      dayUtc,
+      existing.ip_hash,
+      creditsRecorded,
+      boundedInputSec + boundedSlgSec,
+    );
 
     await this.syncNextAlarm();
 
     return {
+      ok: true,
       ended: true,
+      callId: existing.call_id,
       creditsRecorded,
     };
   }

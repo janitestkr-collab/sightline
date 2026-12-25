@@ -26,6 +26,11 @@ function formatVttTimestamp(seconds: number): string {
   return `${String(hours).padStart(2, "0")}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}.${String(ms).padStart(3, "0")}`;
 }
 
+function sanitizeDispositionStem(raw: string): string {
+  const cleaned = raw.replace(/[^A-Za-z0-9_-]/g, "_").replace(/^_+|_+$/g, "").slice(0, 128);
+  return cleaned || "translation";
+}
+
 function buildWebVtt(segments: TranslationSegment[]): string {
   const blocks = segments.map(
     (seg) => `${formatVttTimestamp(seg.start)} --> ${formatVttTimestamp(seg.end)}\n${seg.text}`,
@@ -57,6 +62,22 @@ export async function handleFileUpload(
       code: "invalid_content_type",
       message: "File uploads must use multipart/form-data.",
     });
+  }
+
+  const contentLengthRaw = request.headers.get("Content-Length");
+  if (contentLengthRaw !== null) {
+    const contentLength = Number(contentLengthRaw);
+    if (Number.isFinite(contentLength) && contentLength > DEMO_BUDGET_POLICY.DEMO_MAX_UPLOAD_BYTES) {
+      throw new WorkerApiError({
+        status: 413,
+        code: "payload_too_large",
+        message:
+          auth.mode === "demo"
+            ? "Demo uploads are limited to 25 MB. Add your own Sign-Speak key (BYOK) or compress your clip."
+            : "Upload payload exceeds the 25 MB Worker request limit.",
+        ...(auth.mode === "demo" ? { allowByok: true } : {}),
+      });
+    }
   }
 
   const formData = await request.formData().catch(() => null);
@@ -97,15 +118,17 @@ export async function handleFileUpload(
 
   if (
     auth.mode === "demo" &&
-    uploaded.durationSec !== null &&
-    uploaded.durationSec > DEMO_BUDGET_POLICY.DEMO_MAX_MEDIA_DURATION_SEC
+    (uploaded.durationSec === null ||
+      uploaded.durationSec > DEMO_BUDGET_POLICY.DEMO_MAX_MEDIA_DURATION_SEC)
   ) {
     await deleteUpstreamFile(env, auth.apiKey, uploaded.fileId);
     throw new WorkerApiError({
       status: 413,
       code: "demo_duration_exceeded",
       message:
-        "Demo uploads are capped at 60 seconds to preserve shared judging credits. Trim your clip or supply your own Sign-Speak key (BYOK).",
+        uploaded.durationSec === null
+          ? "Demo uploads require verifiable media duration <= 60 seconds. Provide a standard MP4/WebM clip or supply your own Sign-Speak key (BYOK)."
+          : "Demo uploads are capped at 60 seconds to preserve shared judging credits. Trim your clip or supply your own Sign-Speak key (BYOK).",
       allowByok: true,
     });
   }
@@ -260,9 +283,24 @@ async function fetchUpstreamTranslation(
 export async function handleGetTranslation(
   request: Request,
   env: AppEnv,
+  guard: DurableObjectStub<BudgetGuardDO>,
+  ipHash: string,
   translationId: string,
 ): Promise<Response> {
   const auth = resolveAuth(request, env);
+  const rpm = await guard.checkAndConsumeRpm(
+    ipHash,
+    auth.mode === "byok" ? DEMO_BUDGET_POLICY.BYOK_RPM_LIMIT : DEMO_BUDGET_POLICY.DEMO_RPM_LIMIT,
+  );
+  if (!rpm.ok) {
+    throw new WorkerApiError({
+      status: 429,
+      code: "rate_limited",
+      message: "Too many translation status requests. Please wait a moment.",
+      retryAfterSec: rpm.retryAfterSec,
+    });
+  }
+
   const upstream = await fetchUpstreamTranslation(env, auth.apiKey, translationId);
 
   if (upstream.status === "failed") {
@@ -298,9 +336,24 @@ export async function handleGetTranslation(
 export async function handleGetTranslationVtt(
   request: Request,
   env: AppEnv,
+  guard: DurableObjectStub<BudgetGuardDO>,
+  ipHash: string,
   translationId: string,
 ): Promise<Response> {
   const auth = resolveAuth(request, env);
+  const rpm = await guard.checkAndConsumeRpm(
+    ipHash,
+    auth.mode === "byok" ? DEMO_BUDGET_POLICY.BYOK_RPM_LIMIT : DEMO_BUDGET_POLICY.DEMO_RPM_LIMIT,
+  );
+  if (!rpm.ok) {
+    throw new WorkerApiError({
+      status: 429,
+      code: "rate_limited",
+      message: "Too many VTT export requests. Please wait a moment.",
+      retryAfterSec: rpm.retryAfterSec,
+    });
+  }
+
   const upstream = await fetchUpstreamTranslation(env, auth.apiKey, translationId);
 
   if (upstream.status !== "completed") {
@@ -311,6 +364,8 @@ export async function handleGetTranslationVtt(
     });
   }
 
+  const safeFileStem = sanitizeDispositionStem(translationId);
+
   if (upstream.caption_file?.url) {
     const vttRes = await fetch(upstream.caption_file.url);
     if (!vttRes.ok) {
@@ -320,7 +375,7 @@ export async function handleGetTranslationVtt(
       status: 200,
       headers: {
         "Content-Type": "text/vtt; charset=utf-8",
-        "Content-Disposition": `attachment; filename="${translationId}.vtt"`,
+        "Content-Disposition": `attachment; filename="${safeFileStem}.vtt"`,
       },
     });
   }
@@ -331,7 +386,7 @@ export async function handleGetTranslationVtt(
     status: 200,
     headers: {
       "Content-Type": "text/vtt; charset=utf-8",
-      "Content-Disposition": `attachment; filename="${translationId}.vtt"`,
+      "Content-Disposition": `attachment; filename="${safeFileStem}.vtt"`,
     },
   });
 }
@@ -339,9 +394,24 @@ export async function handleGetTranslationVtt(
 export async function handleCancelTranslation(
   request: Request,
   env: AppEnv,
+  guard: DurableObjectStub<BudgetGuardDO>,
+  ipHash: string,
   translationId: string,
 ): Promise<Response> {
   const auth = resolveAuth(request, env);
+  const rpm = await guard.checkAndConsumeRpm(
+    ipHash,
+    auth.mode === "byok" ? DEMO_BUDGET_POLICY.BYOK_RPM_LIMIT : DEMO_BUDGET_POLICY.DEMO_RPM_LIMIT,
+  );
+  if (!rpm.ok) {
+    throw new WorkerApiError({
+      status: 429,
+      code: "rate_limited",
+      message: "Too many cancel requests. Please wait a moment.",
+      retryAfterSec: rpm.retryAfterSec,
+    });
+  }
+
   const apiBase = getApiBase(env);
   const res = await fetch(
     `${apiBase}/sign/translations/${encodeURIComponent(translationId)}/cancel`,

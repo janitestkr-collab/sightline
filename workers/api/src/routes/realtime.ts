@@ -125,7 +125,12 @@ export async function handleRealtimeSession(
     });
   } catch (err) {
     if (auth.mode === "demo") {
-      await guard.releaseRealtimeLease({ leaseId, inputSeconds: 0, slgSeconds: 0 });
+      await guard.releaseRealtimeLease({
+        leaseId,
+        ipHash,
+        inputSeconds: 0,
+        slgSeconds: 0,
+      });
     }
     throw err;
   }
@@ -135,6 +140,7 @@ export async function handleRealtimeRegister(
   request: Request,
   env: AppEnv,
   guard: DurableObjectStub<BudgetGuardDO>,
+  ipHash: string,
 ): Promise<Response> {
   const auth = resolveAuth(request, env);
   const body = await request.json().catch(() => null);
@@ -148,7 +154,14 @@ export async function handleRealtimeRegister(
     });
   }
 
-  if (auth.mode === "byok" && parsed.data.sessionLeaseId.startsWith("byok_")) {
+  if (auth.mode === "byok") {
+    if (!parsed.data.sessionLeaseId.startsWith("byok_")) {
+      throw new WorkerApiError({
+        status: 404,
+        code: "lease_not_found",
+        message: "Session lease was not found or already closed.",
+      });
+    }
     return Response.json({
       registered: true,
       serverKillAt: Date.now() + DEMO_BUDGET_POLICY.SERVER_KILL_ALARM_DELAY_SEC * 1000,
@@ -157,10 +170,18 @@ export async function handleRealtimeRegister(
 
   const reg = await guard.registerRealtimeCall({
     leaseId: parsed.data.sessionLeaseId,
+    ipHash,
     callId: parsed.data.callId,
   });
 
   if (!reg.registered) {
+    if (reg.reason === "call_id_mismatch") {
+      throw new WorkerApiError({
+        status: 403,
+        code: "call_id_mismatch",
+        message: "A different callId is already bound to this session lease.",
+      });
+    }
     throw new WorkerApiError({
       status: 404,
       code: "lease_not_found",
@@ -178,6 +199,7 @@ export async function handleRealtimeHangup(
   request: Request,
   env: AppEnv,
   guard: DurableObjectStub<BudgetGuardDO>,
+  ipHash: string,
 ): Promise<Response> {
   const auth = resolveAuth(request, env);
   const body = await request.json().catch(() => null);
@@ -191,19 +213,47 @@ export async function handleRealtimeHangup(
     });
   }
 
-  try {
+  if (auth.mode === "byok") {
+    if (!parsed.data.sessionLeaseId.startsWith("byok_")) {
+      throw new WorkerApiError({
+        status: 404,
+        code: "lease_not_found",
+        message: "Session lease was not found or already closed.",
+      });
+    }
     if (parsed.data.callId) {
       await hangupRealtimeCall(env, auth.apiKey, parsed.data.callId);
     }
-  } finally {
-    if (auth.mode === "demo") {
-      await guard.releaseRealtimeLease({
-        leaseId: parsed.data.sessionLeaseId,
-        callId: parsed.data.callId,
-        inputSeconds: parsed.data.reportedInputSeconds,
-        slgSeconds: parsed.data.reportedSlgSeconds,
+    return Response.json({ ended: true });
+  }
+
+  // Enforce ownership + callId match inside BudgetGuardDO BEFORE calling upstream DELETE
+  const released = await guard.releaseRealtimeLease({
+    leaseId: parsed.data.sessionLeaseId,
+    ipHash,
+    callId: parsed.data.callId,
+    inputSeconds: parsed.data.reportedInputSeconds,
+    slgSeconds: parsed.data.reportedSlgSeconds,
+  });
+
+  if (!released.ok) {
+    if (released.reason === "call_id_mismatch") {
+      throw new WorkerApiError({
+        status: 403,
+        code: "call_id_mismatch",
+        message: "Provided callId does not match the registered session lease.",
       });
     }
+    throw new WorkerApiError({
+      status: 404,
+      code: "lease_not_found",
+      message: "Session lease was not found or already closed.",
+    });
+  }
+
+  // Hang up ONLY the server-stored lease.call_id
+  if (released.callId) {
+    await hangupRealtimeCall(env, auth.apiKey, released.callId);
   }
 
   return Response.json({ ended: true });

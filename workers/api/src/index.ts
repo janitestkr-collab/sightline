@@ -24,22 +24,34 @@ import { WorkerApiError } from "./sign-speak-client.js";
 
 export { BudgetGuardDO };
 
-function resolveCorsOrigin(request: Request, env: AppEnv): string {
+function resolveCorsOrigin(request: Request, env: AppEnv): string | null {
+  const requestOrigin = new URL(request.url).origin;
+  const reqOrigin = request.headers.get("Origin");
+  if (reqOrigin && reqOrigin === requestOrigin) {
+    return reqOrigin;
+  }
+
   const configured = env.ALLOWED_ORIGINS?.trim() || "*";
   if (configured === "*") {
     return "*";
   }
-  const reqOrigin = request.headers.get("Origin");
-  const allowedList = configured.split(",").map((s) => s.trim());
+
+  const allowedList = configured
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
   if (reqOrigin && allowedList.includes(reqOrigin)) {
     return reqOrigin;
   }
-  return allowedList[0] ?? "*";
+  return null;
 }
 
 function withCorsHeaders(response: Response, request: Request, env: AppEnv): Response {
   const headers = new Headers(response.headers);
-  headers.set("Access-Control-Allow-Origin", resolveCorsOrigin(request, env));
+  const allowOrigin = resolveCorsOrigin(request, env);
+  if (allowOrigin !== null) {
+    headers.set("Access-Control-Allow-Origin", allowOrigin);
+  }
   headers.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
   headers.set(
     "Access-Control-Allow-Headers",
@@ -128,6 +140,10 @@ export default {
     }
 
     try {
+      if (!path.startsWith("/api") && env.ASSETS) {
+        return env.ASSETS.fetch(request);
+      }
+
       if (request.method === "GET" && path === "/api/health") {
         return withCorsHeaders(
           Response.json({ ok: true, service: "sightline-api", timestamp: Date.now() }),
@@ -147,10 +163,18 @@ export default {
         );
       }
       if (request.method === "POST" && path === "/api/realtime/register") {
-        return withCorsHeaders(await handleRealtimeRegister(request, env, guard), request, env);
+        return withCorsHeaders(
+          await handleRealtimeRegister(request, env, guard, ipHash),
+          request,
+          env,
+        );
       }
       if (request.method === "POST" && path === "/api/realtime/hangup") {
-        return withCorsHeaders(await handleRealtimeHangup(request, env, guard), request, env);
+        return withCorsHeaders(
+          await handleRealtimeHangup(request, env, guard, ipHash),
+          request,
+          env,
+        );
       }
 
       if (request.method === "POST" && path === "/api/files") {
@@ -172,7 +196,13 @@ export default {
       const cancelMatch = /^\/api\/translations\/([^/]+)\/cancel$/.exec(path);
       if (request.method === "POST" && cancelMatch?.[1]) {
         return withCorsHeaders(
-          await handleCancelTranslation(request, env, decodeURIComponent(cancelMatch[1])),
+          await handleCancelTranslation(
+            request,
+            env,
+            guard,
+            ipHash,
+            decodeURIComponent(cancelMatch[1]),
+          ),
           request,
           env,
         );
@@ -181,7 +211,13 @@ export default {
       const vttMatch = /^\/api\/translations\/([^/]+)\/vtt$/.exec(path);
       if (request.method === "GET" && vttMatch?.[1]) {
         return withCorsHeaders(
-          await handleGetTranslationVtt(request, env, decodeURIComponent(vttMatch[1])),
+          await handleGetTranslationVtt(
+            request,
+            env,
+            guard,
+            ipHash,
+            decodeURIComponent(vttMatch[1]),
+          ),
           request,
           env,
         );
@@ -190,7 +226,13 @@ export default {
       const getTxMatch = /^\/api\/translations\/([^/]+)$/.exec(path);
       if (request.method === "GET" && getTxMatch?.[1]) {
         return withCorsHeaders(
-          await handleGetTranslation(request, env, decodeURIComponent(getTxMatch[1])),
+          await handleGetTranslation(
+            request,
+            env,
+            guard,
+            ipHash,
+            decodeURIComponent(getTxMatch[1]),
+          ),
           request,
           env,
         );
@@ -221,12 +263,7 @@ export default {
       }
 
       if (request.method === "GET" && path === "/api/catalog") {
-        return withCorsHeaders(await handleCatalog(request, env), request, env);
-      }
-
-      // Single-origin fallback when optional Workers Static Assets binding is configured
-      if (!path.startsWith("/api") && env.ASSETS) {
-        return env.ASSETS.fetch(request);
+        return withCorsHeaders(await handleCatalog(request, env, guard, ipHash), request, env);
       }
 
       throw new WorkerApiError({

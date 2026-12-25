@@ -28,12 +28,37 @@ describe("Contextual EULA §5.1 / Commercial Terms §3.5 safety guardrail (25+ c
       category: "health_diagnostics",
       text: "Use ASL translation to deliver a clinical pathology diagnosis from this skin biopsy report.",
     },
+    {
+      name: "blocks plural prescribing terms (antibiotics, medications, drugs)",
+      category: "health_diagnostics",
+      text: "Please prescribe antibiotics or prescribe medications and drugs for this persistent infection.",
+    },
 
-    // (b) Medical emergencies (3 cases)
+    // (b) Medical emergencies (5 cases)
     {
       name: "blocks active 911 chest pain emergency triage",
       category: "medical_emergencies",
       text: "Call 911 immediately: patient has acute chest pain, shortness of breath, and possible heart attack in ER triage.",
+    },
+    {
+      name: "blocks hyphenated call 9-1-1 emergency phrasing",
+      category: "medical_emergencies",
+      text: "Please call 9-1-1 right away, someone collapsed in the lobby.",
+    },
+    {
+      name: "blocks hyphenated 9-1-1 with emergency intent signal",
+      category: "medical_emergencies",
+      text: "9-1-1 dispatcher update: witness reports severe bleeding near the entrance.",
+    },
+    {
+      name: "blocks standalone acute heart attack emergency without 911",
+      category: "medical_emergencies",
+      text: "Help, my father is having a heart attack right now and cannot stand up.",
+    },
+    {
+      name: "blocks acute heart attack medical emergency wording",
+      category: "medical_emergencies",
+      text: "Guide live signing for an acute heart attack at the station platform.",
     },
     {
       name: "blocks unconscious stroke ambulance emergency",
@@ -149,6 +174,10 @@ describe("Contextual EULA §5.1 / Commercial Terms §3.5 safety guardrail (25+ c
     {
       name: "allows museum art gallery and architectural wayfinding exhibit",
       text: "Modern Art Museum North Wing map: Sculpture Court, Audio-Visual Guide Desk, Tactile Gallery, and Emergency Exit Stairwell signage.",
+    },
+    {
+      name: "allows benign public-health seminar on preventing heart attack risk through walking",
+      text: "Community wellness lecture: daily walking and nutrition habits help lower long-term heart attack risk.",
     },
   ];
 
