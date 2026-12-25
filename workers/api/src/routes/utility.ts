@@ -202,6 +202,8 @@ export async function handleUsageSummary(
     totalUsedCr: summary.demoWindow.totalUsedCr,
   };
 
+  const signSpeakKeyConfigured = Boolean(env.SIGN_SPEAK_API_KEY?.trim());
+
   if (summary.usageCache?.fresh) {
     try {
       const cached = JSON.parse(summary.usageCache.payloadJson) as CachedUpstreamUsage;
@@ -214,6 +216,7 @@ export async function handleUsageSummary(
           creditsBudget: cached.creditsBudget,
           source: "upstream",
         },
+        signSpeakKeyConfigured,
       });
     } catch {
       // Re-fetch if cache JSON was malformed
@@ -277,6 +280,7 @@ export async function handleUsageSummary(
             ...normalized,
             source: "upstream",
           },
+          signSpeakKeyConfigured,
         });
       }
     } catch (err) {
@@ -298,5 +302,6 @@ export async function handleUsageSummary(
       creditsBudget: ACCOUNT_LIMITS.HACKATHON_GRANT_CREDITS,
       source: "estimated",
     },
+    signSpeakKeyConfigured,
   });
 }

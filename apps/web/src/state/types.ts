@@ -14,6 +14,8 @@ export type StageMode = 'explore' | 'bidirectional';
 
 export type VideoSourceMode = 'sample' | 'webcam';
 
+export type SessionOrigin = 'idle' | 'live_api' | 'local_preview';
+
 export type SessionPhase =
   | 'idle'
   | 'minting'
@@ -43,6 +45,7 @@ export interface TranscriptSegment {
   endSec?: number;
   confidence?: number;
   feedbackSent?: 'good' | 'bad';
+  feedbackOrigin?: 'live_api' | 'offline_local';
 }
 
 export interface WordDiffToken {
@@ -57,6 +60,7 @@ export interface PinAnnotation {
   gazeText?: string;
   activeText: string;
   status: 'glance' | 'refining' | 'gaze_ready' | 'gaze_accepted' | 'gaze_reverted';
+  sourceOrigin?: 'live_api' | 'local_preview';
   gazeJobId?: string;
   diffTokens?: WordDiffToken[];
   segments: TranscriptSegment[];
@@ -128,6 +132,7 @@ export interface GuardrailResult {
 export interface UsageSummary {
   mode: 'demo' | 'byok';
   available: boolean;
+  signSpeakKeyConfigured: boolean;
   liveSessionSeconds: number;
   demoWindow: {
     dailyCapCr: number;
@@ -146,11 +151,12 @@ export interface UsageSummary {
 }
 
 export interface SafeQuadrantLayout {
-  side: 'left' | 'right';
+  side: 'left' | 'right' | 'bottom';
   avatarX: number;
   avatarY: number;
   avatarW: number;
   avatarH: number;
+  dockedBelowStage: boolean;
   tetherStart: { x: number; y: number };
   tetherElbow: { x: number; y: number };
   tetherEnd: { x: number; y: number };
@@ -158,6 +164,7 @@ export interface SafeQuadrantLayout {
 
 export interface EngineSessionSnapshot {
   phase: SessionPhase;
+  sessionOrigin: SessionOrigin;
   queuePosition: number | null;
   sadState: SadState;
   slgState: SlgState;
@@ -166,6 +173,7 @@ export interface EngineSessionSnapshot {
   segments: TranscriptSegment[];
   activeKaraokeWordIndex: number;
   isSpeakingTts: boolean;
+  ttsOrigin: 'idle' | 'live_api' | 'local_preview';
   liveInputSeconds: number;
   statusMessage: string | null;
   errorMessage: string | null;
@@ -175,18 +183,37 @@ export interface EngineSessionSnapshot {
 export interface StartSessionOptions {
   avatar: AvatarSubjectId;
   slgBackground: SlgBackingMode;
+  stageBgHex?: '#272729' | '#000000';
   asrHint: string;
   videoSource: VideoSourceMode;
   sampleVideoUrl?: string;
+  sampleVideoCrop?: 'noaa' | 'center';
   webcamStream?: MediaStream | null;
   byokKey?: string | null;
   modalities: Array<'slr' | 'slg' | 'asr'>;
+}
+
+export interface AttachAvatarOptions {
+  sampleVideoUrl?: string;
+  sampleVideoCrop?: 'noaa' | 'center';
+  highContrastBacking?: boolean;
 }
 
 export interface GazeRefineResult {
   jobId: string;
   text: string;
   segments: TranscriptSegment[];
+  origin: 'live_api' | 'local_preview';
+}
+
+export interface TranslateTextResult {
+  text: string;
+  origin: 'live_api' | 'offline_fallback';
+}
+
+export interface FeedbackSendResult {
+  ok: boolean;
+  origin: 'live_api' | 'offline_local';
 }
 
 export interface SightlineEngineAdapter {
@@ -202,7 +229,12 @@ export interface SightlineEngineAdapter {
   cancelAvatarSigning: () => Promise<void>;
   setAsrMuted: (muted: boolean) => void;
   updateAsrHint: (hint: string) => void;
-  attachAvatarElements: (videoEl: HTMLVideoElement | null, canvasEl: HTMLCanvasElement | null, stageBgHex: string) => void;
+  attachAvatarElements: (
+    videoEl: HTMLVideoElement | null,
+    canvasEl: HTMLCanvasElement | null,
+    stageBgHex: string,
+    options?: AttachAvatarOptions,
+  ) => void;
   refineWithGaze: (params: {
     blob?: Blob;
     sampleVideoUrl?: string;
@@ -217,6 +249,7 @@ export interface SightlineEngineAdapter {
     text: string;
     segments?: Array<{ text: string; start: number; end: number }>;
     byokKey?: string | null;
+    onOrigin?: (origin: 'live_api' | 'local_preview') => void;
     onWordIndex: (index: number) => void;
     onEnd: () => void;
   }) => Promise<void>;
@@ -225,16 +258,17 @@ export interface SightlineEngineAdapter {
     text: string;
     targetLanguage: TargetLanguage;
     byokKey?: string | null;
-  }) => Promise<string>;
+  }) => Promise<TranslateTextResult>;
   sendFeedback: (params: {
     segmentId: string;
     source: 'slr_realtime' | 'slr_batch';
     rating: 'good' | 'bad';
     correction?: string;
     byokKey?: string | null;
-  }) => Promise<boolean>;
+  }) => Promise<FeedbackSendResult>;
   fetchUsageSummary: (byokKey?: string | null) => Promise<UsageSummary>;
   exportVoiceoverMp3: (params: {
+    exhibitSlug?: string;
     segments: Array<{ text: string; start: number; end: number }>;
     byokKey?: string | null;
   }) => Promise<Blob>;

@@ -3,6 +3,7 @@ import type {
   CaptionScale,
   ContrastMode,
   ExhibitAsset,
+  SessionOrigin,
   SessionPhase,
   TargetLanguage,
 } from '../state/types';
@@ -15,7 +16,9 @@ export interface SubNavBarProps {
   contrastMode: ContrastMode;
   targetLanguage: TargetLanguage;
   byokActive: boolean;
+  apiAvailable: boolean;
   sessionPhase: SessionPhase;
+  sessionOrigin: SessionOrigin;
   guardrailBlocked: boolean;
   onSelectExhibit: (id: string) => void;
   onUploadFile: (file: File) => void;
@@ -41,7 +44,9 @@ export function SubNavBar({
   contrastMode,
   targetLanguage,
   byokActive,
+  apiAvailable,
   sessionPhase,
+  sessionOrigin,
   guardrailBlocked,
   onSelectExhibit,
   onUploadFile,
@@ -60,6 +65,14 @@ export function SubNavBar({
     sessionPhase === 'minting' ||
     sessionPhase === 'waiting' ||
     sessionPhase === 'admitted';
+
+  const primaryCtaLabel = isLive
+    ? sessionOrigin === 'local_preview'
+      ? 'End Preview'
+      : 'End Live Session'
+    : apiAvailable || byokActive
+      ? 'Start Live Session'
+      : 'Start Preview';
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -191,7 +204,7 @@ export function SubNavBar({
             disabled={guardrailBlocked && !isLive}
             onClick={onToggleLiveSession}
           >
-            {isLive ? 'End Session' : 'Start Live Session'}
+            {primaryCtaLabel}
           </button>
 
           <button
@@ -267,7 +280,7 @@ export function SubNavBar({
               onToggleLiveSession();
             }}
           >
-            {isLive ? 'End Session' : 'Start Live Session'}
+            {primaryCtaLabel}
           </button>
         </div>
       ) : null}

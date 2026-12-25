@@ -86,7 +86,11 @@ export function ActionDock({
         start: idx * 5,
         end: idx * 5 + 4.5,
       }));
-      const blob = await getSightlineEngine().exportVoiceoverMp3({ segments: timed, byokKey });
+      const blob = await getSightlineEngine().exportVoiceoverMp3({
+        exhibitSlug: slug,
+        segments: timed,
+        byokKey,
+      });
       triggerFileDownload(blob, `sightline-${slug}-voiceover.mp3`);
       onAnnounce('Exported synchronized MP3 voiceover.');
     } catch {
@@ -157,7 +161,7 @@ export function ActionDock({
             <div className="export-popover" role="menu" aria-label="Export formats">
               <button type="button" role="menuitem" className="export-menu-item" onClick={handleExportVtt}>
                 <span className="export-item-title">Captions (.vtt)</span>
-                <span className="export-item-sub">Timed WebVTT</span>
+                <span className="export-item-sub">Offline WebVTT</span>
               </button>
               <button
                 type="button"
@@ -169,11 +173,11 @@ export function ActionDock({
                 <span className="export-item-title">
                   {exportingMp3 ? 'Synthesizing…' : 'Voiceover (.mp3)'}
                 </span>
-                <span className="export-item-sub">Timed TTS audio</span>
+                <span className="export-item-sub">Sign-Speak TTS API</span>
               </button>
               <button type="button" role="menuitem" className="export-menu-item" onClick={handleExportHtml}>
                 <span className="export-item-title">Offline Archive (.html)</span>
-                <span className="export-item-sub">Braille-ready bundle</span>
+                <span className="export-item-sub">Offline Braille HTML</span>
               </button>
             </div>
           ) : null}

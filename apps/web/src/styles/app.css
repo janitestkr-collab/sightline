@@ -537,7 +537,13 @@ a {
   border-radius: var(--radius-sm);
 }
 
-.avatar-canvas,
+.avatar-canvas {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
 .avatar-preview-video {
   width: 100%;
   height: 100%;
@@ -665,6 +671,43 @@ a {
 .stage-pin-chip-sub {
   color: var(--color-body-muted);
   font-weight: var(--weight-regular);
+}
+
+.stage-mode-chip {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  padding: var(--space-xs) var(--space-sm);
+  border-radius: var(--radius-pill);
+  background-color: var(--color-dark-control-bg);
+  border: 1px solid var(--color-dark-hairline);
+  color: var(--color-body-muted);
+  font-size: var(--text-fine-print);
+  font-weight: var(--weight-semibold);
+}
+
+.caption-origin-tag {
+  font-size: var(--text-fine-print);
+  color: var(--color-body-muted);
+}
+
+.avatar-mobile-dock {
+  width: 100%;
+  padding: var(--space-sm) var(--space-md) var(--space-md);
+  background-color: var(--stage-bg);
+  border-top: 1px solid var(--color-dark-hairline);
+  display: flex;
+  justify-content: center;
+}
+
+.avatar-stage-anchor.is-mobile-docked {
+  position: relative;
+  top: auto;
+  left: auto;
+  width: min(100%, 340px);
+  height: 184px;
+  transform: none;
+  transition: none;
 }
 
 .stage-add-pin-banner {
@@ -1190,6 +1233,7 @@ a {
   background-color: transparent;
   color: var(--color-ink);
   text-align: left;
+  white-space: nowrap;
   display: flex;
   flex-direction: column;
   justify-content: center;
@@ -1630,7 +1674,9 @@ dialog.apple-dialog::backdrop {
 
   .caption-rail-meta {
     width: 100%;
-    justify-content: space-between;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    gap: var(--space-xs);
   }
 
   .dual-pass-grid {
@@ -1661,8 +1707,12 @@ dialog.apple-dialog::backdrop {
   }
 
   .stage-viewport {
-    height: 54dvh;
-    min-height: 340px;
+    height: clamp(260px, 38dvh, 330px);
+    min-height: 250px;
+  }
+
+  .stage-mode-chip {
+    display: none;
   }
 
   .stage-floating-controls {

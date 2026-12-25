@@ -5,8 +5,10 @@ import { CheckIcon, EditIcon } from './Icons';
 export interface CaptionKaraokeRailProps {
   segments: TranscriptSegment[];
   translatedCaption: string;
+  translationOrigin: 'idle' | 'live_api' | 'offline_fallback';
   targetLanguage: TargetLanguage;
   engineState: EngineSessionSnapshot;
+  apiAvailable: boolean;
   politeAnnouncement: string;
   assertiveAnnouncement: string;
   onSubmitFeedback: (segmentId: string, rating: 'good' | 'bad', correction?: string) => Promise<boolean>;
@@ -16,8 +18,10 @@ export interface CaptionKaraokeRailProps {
 export function CaptionKaraokeRail({
   segments,
   translatedCaption,
+  translationOrigin,
   targetLanguage,
   engineState,
+  apiAvailable,
   politeAnnouncement,
   assertiveAnnouncement,
   onSubmitFeedback,
@@ -33,13 +37,24 @@ export function CaptionKaraokeRail({
   const statusLabel = (() => {
     if (engineState.phase === 'error') return 'Session Paused';
     if (engineState.phase === 'waiting' && engineState.queuePosition !== null) {
-      return `Waiting Room #${engineState.queuePosition}`;
+      return `Sign-Speak Queue #${engineState.queuePosition}`;
     }
-    if (engineState.isSpeakingTts) return 'Speaking Aloud';
-    if (engineState.sadState === 'signing') return 'Signing (SAD)';
-    if (engineState.slgState === 'signing') return 'Avatar Signing';
-    if (engineState.phase === 'active') return 'Ready';
-    return 'Spatial Caption Ready';
+    if (engineState.isSpeakingTts) {
+      return engineState.ttsOrigin === 'live_api'
+        ? 'Sign-Speak TTS Playing'
+        : 'Local Visual Sweep';
+    }
+    if (engineState.sessionOrigin === 'live_api') {
+      if (engineState.sadState === 'signing') return 'Sign-Speak Live: Signing';
+      if (engineState.slgState === 'signing') return 'Sign-Speak Live: Avatar';
+      return 'Sign-Speak Live: Ready';
+    }
+    if (engineState.sessionOrigin === 'local_preview') {
+      return engineState.compositorTier === 'webgl2'
+        ? 'Local WebGL2 Preview'
+        : 'Local Preview Mode';
+    }
+    return apiAvailable ? 'Sign-Speak API Ready' : 'Offline Exhibit Preview';
   })();
 
   const fullText = segments.map((s) => s.text).join(' ').trim();
@@ -122,7 +137,10 @@ export function CaptionKaraokeRail({
 
           {targetLanguage !== 'en' && translatedCaption ? (
             <p className="caption-translated-line" lang={targetLanguage}>
-              {translatedCaption}
+              {translatedCaption}{' '}
+              <span className="caption-origin-tag">
+                ({translationOrigin === 'live_api' ? 'Sign-Speak API' : 'Offline Glossary'})
+              </span>
             </p>
           ) : null}
         </div>
@@ -137,7 +155,11 @@ export function CaptionKaraokeRail({
             >
               <EditIcon size={15} />
               <span>
-                {feedbackTarget.feedbackSent ? 'Feedback Sent' : 'Edit / Send Feedback'}
+                {feedbackTarget.feedbackSent
+                  ? feedbackTarget.feedbackOrigin === 'live_api'
+                    ? 'Feedback Sent to API'
+                    : 'Edited Locally'
+                  : 'Edit / Send Feedback'}
               </span>
             </button>
           ) : null}

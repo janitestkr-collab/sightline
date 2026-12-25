@@ -374,6 +374,7 @@ export const UsageSummaryResponseSchema = z.object({
     creditsBudget: z.number().positive(),
     source: z.enum(["upstream", "estimated"]),
   }),
+  signSpeakKeyConfigured: z.boolean().optional(),
 });
 export type UsageSummaryResponse = z.infer<typeof UsageSummaryResponseSchema>;
 
