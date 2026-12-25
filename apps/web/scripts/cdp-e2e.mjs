@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Sightline v1.3 Real Headless CDP Browser Regression Suite
+ * Sightline v1.4 Real Headless CDP Browser Regression Suite (28 Checks)
  *
  * Uses Node 22+ native WebSocket & HTTP fetch directly against local Edge/Chrome
  * DevTools Protocol (zero external Playwright/Puppeteer dependencies).
@@ -976,6 +976,248 @@ async function runSuite(opts) {
     }
 
     // =========================================================================
+    // 3b. ALPHA MATTE TUNER EXPANDED POPOVER UNCLIPPED & UNTRUNCATED (v1.4 #25)
+    // =========================================================================
+    try {
+      const popoverOpenAlready = await cdp.eval(
+        `Boolean(document.querySelector('#avatar-controls-popover'))`,
+      );
+      if (!popoverOpenAlready) {
+        await cdp.eval(`(() => {
+          const btn = document.querySelector('button[aria-controls="avatar-controls-popover"]');
+          if (!btn) throw new Error('Avatar popover trigger not found');
+          btn.click();
+        })()`);
+        await cdp.waitFor(`Boolean(document.querySelector('#avatar-controls-popover'))`, {
+          timeoutMs: 3000,
+          label: '#avatar-controls-popover',
+        });
+      }
+
+      const panelOpenAlready = await cdp.eval(
+        `Boolean(document.querySelector('[data-testid="alpha-tuner-panel"]'))`,
+      );
+      if (!panelOpenAlready) {
+        await cdp.eval(`(() => {
+          const pop = document.querySelector('#avatar-controls-popover');
+          const toggle = pop?.querySelector('button[aria-controls="alpha-tuner-panel"]')
+            || Array.from(pop?.querySelectorAll('button') ?? []).find((b) => /Alpha Matte Tuner/i.test(b.textContent || ''));
+          if (!toggle) throw new Error('Alpha Matte Tuner toggle not found');
+          toggle.click();
+        })()`);
+        await cdp.waitFor(`Boolean(document.querySelector('[data-testid="alpha-tuner-panel"]'))`, {
+          timeoutMs: 5000,
+          label: '[data-testid="alpha-tuner-panel"]',
+        });
+      }
+      await sleep(220);
+
+      const tunerCheck = await cdp.eval(`(() => {
+        const pop = document.querySelector('#avatar-controls-popover')
+          || document.querySelector('.stage-controls-popover');
+        const panel = document.querySelector('[data-testid="alpha-tuner-panel"]');
+        if (!pop || !panel) return { ok: false, reason: 'missing popover or alpha-tuner-panel' };
+        const popRect = pop.getBoundingClientRect();
+        const dragBtn = Array.from(pop.querySelectorAll('button')).find((b) =>
+          /Drag Avatar/i.test(b.textContent || ''),
+        );
+        const darkStudioBtn = Array.from(panel.querySelectorAll('button')).find((b) =>
+          /Dark Studio/i.test(b.textContent || ''),
+        );
+        if (!dragBtn || !darkStudioBtn) {
+          return {
+            ok: false,
+            reason: 'missing button',
+            hasDrag: Boolean(dragBtn),
+            hasDarkStudio: Boolean(darkStudioBtn),
+          };
+        }
+        let clipTop = 0;
+        let clipBottom = window.innerHeight;
+        let ancestor = dragBtn.parentElement;
+        while (ancestor && ancestor !== document.body && ancestor !== document.documentElement) {
+          const cs = getComputedStyle(ancestor);
+          const ov = (cs.overflowY || cs.overflow || '').toLowerCase();
+          if (/(hidden|clip|auto|scroll)/.test(ov)) {
+            const ar = ancestor.getBoundingClientRect();
+            clipTop = Math.max(clipTop, ar.top);
+            clipBottom = Math.min(clipBottom, ar.bottom);
+          }
+          ancestor = ancestor.parentElement;
+        }
+        const dragRect = dragBtn.getBoundingClientRect();
+        const dragVisible =
+          dragRect.width > 0 &&
+          dragRect.height > 0 &&
+          dragRect.top >= clipTop - 1 &&
+          dragRect.bottom <= clipBottom + 1;
+        const darkStudioFits = darkStudioBtn.scrollWidth <= darkStudioBtn.clientWidth + 1;
+        return {
+          ok: true,
+          popoverTop: Math.round(popRect.top * 10) / 10,
+          popoverBottom: Math.round(popRect.bottom * 10) / 10,
+          clipTop: Math.round(clipTop * 10) / 10,
+          dragTop: Math.round(dragRect.top * 10) / 10,
+          dragVisible,
+          darkStudioScrollW: darkStudioBtn.scrollWidth,
+          darkStudioClientW: darkStudioBtn.clientWidth,
+          darkStudioFits,
+        };
+      })()`);
+
+      record(
+        'desktop_1440_alpha_tuner_unclipped',
+        tunerCheck.ok &&
+          tunerCheck.popoverTop >= 0 &&
+          tunerCheck.dragVisible &&
+          tunerCheck.darkStudioFits,
+        JSON.stringify(tunerCheck),
+      );
+      await captureShot('desktop-1440-alpha-tuner.png');
+
+      await cdp.pressShortcut({ key: 'Escape', code: 'Escape', keyCode: 27 });
+      await sleep(150);
+      await cdp.eval(`(() => {
+        if (document.querySelector('#avatar-controls-popover')) {
+          document.querySelector('button[aria-controls="avatar-controls-popover"]')?.click();
+        }
+      })()`);
+      await sleep(120);
+    } catch (err) {
+      record('desktop_1440_alpha_tuner_unclipped', false, err.message);
+      await cdp.pressShortcut({ key: 'Escape', code: 'Escape', keyCode: 27 }).catch(() => {});
+    }
+
+    // =========================================================================
+    // 3c. NOAA -> JWST -> DNA TETHER FLUSH TO CARD BORDER <= 4PX (v1.4 #24)
+    // =========================================================================
+    try {
+      const selectDesktopExhibit = async (labelRegexSource, waitExpr, label) => {
+        await cdp.eval(`(() => {
+          const trigger = document.querySelector('.exhibit-library-trigger');
+          if (!trigger) throw new Error('Exhibit library trigger not found');
+          if (!document.querySelector('#exhibit-library-popover')) {
+            trigger.click();
+          }
+        })()`);
+        await cdp.waitFor(`Boolean(document.querySelector('#exhibit-library-popover'))`, {
+          timeoutMs: 5000,
+          label: '#exhibit-library-popover',
+        });
+        await cdp.eval(`(() => {
+          const re = new RegExp(${JSON.stringify(labelRegexSource)}, 'i');
+          const items = Array.from(document.querySelectorAll('#exhibit-library-popover button[role="menuitemradio"]'));
+          const match = items.find((b) => re.test(b.textContent || ''));
+          if (!match) throw new Error('Exhibit menu item not found for ' + ${JSON.stringify(label)});
+          match.click();
+        })()`);
+        await cdp.waitFor(waitExpr, { timeoutMs: 5000, label });
+      };
+
+      const measureLiveCardTether = async () =>
+        cdp.eval(`(() => {
+          const svg = document.querySelector('.exhibit-svg-root');
+          const path = svg?.querySelector('.exhibit-tether');
+          const dot = svg?.querySelector('.exhibit-tether + circle');
+          const card = document.querySelector('.avatar-live-first-card');
+          if (!svg || !path || !card) {
+            return { ok: false, reason: 'missing svg, tether, or avatar-live-first-card' };
+          }
+          const cr = card.getBoundingClientRect();
+          let dotX = null;
+          let dotY = null;
+          if (dot) {
+            const dr = dot.getBoundingClientRect();
+            dotX = dr.left + dr.width / 2;
+            dotY = dr.top + dr.height / 2;
+          } else {
+            const dAttr = path.getAttribute('d') || '';
+            const nums = dAttr.match(/-?\\d+(?:\\.\\d+)?/g);
+            const ctm = typeof svg.getScreenCTM === 'function' ? svg.getScreenCTM() : null;
+            if (nums && nums.length >= 2 && ctm) {
+              const pt = new DOMPoint(Number(nums[nums.length - 2]), Number(nums[nums.length - 1])).matrixTransform(ctm);
+              dotX = pt.x;
+              dotY = pt.y;
+            }
+          }
+          if (dotX === null || dotY === null || cr.width <= 0 || cr.height <= 0) {
+            return { ok: false, reason: 'invalid geometry' };
+          }
+          const gapLeft = Math.abs(dotX - cr.left);
+          const gapRight = Math.abs(dotX - cr.right);
+          const nearestEdgeGapPx = Math.round(Math.min(gapLeft, gapRight) * 10) / 10;
+          const verticalAligned = dotY >= cr.top - 4 && dotY <= cr.bottom + 4;
+          return {
+            ok: true,
+            dotX: Math.round(dotX * 10) / 10,
+            dotY: Math.round(dotY * 10) / 10,
+            cardLeft: Math.round(cr.left * 10) / 10,
+            cardRight: Math.round(cr.right * 10) / 10,
+            nearestEdgeGapPx,
+            verticalAligned,
+          };
+        })()`);
+
+      await selectDesktopExhibit(
+        'JWST Optics',
+        `(() => {
+          const card = document.querySelector('[data-exhibit="jwst-optics"] .avatar-live-first-card');
+          return Boolean(card && card.getBoundingClientRect().width > 50);
+        })()`,
+        'JWST Optics live card',
+      );
+      await sleep(450);
+      const jwstGap = await measureLiveCardTether();
+
+      await selectDesktopExhibit(
+        'DNA Replication',
+        `(() => {
+          const card = document.querySelector('[data-exhibit="dna-replication"] .avatar-live-first-card');
+          return Boolean(card && card.getBoundingClientRect().width > 50);
+        })()`,
+        'DNA Replication live card',
+      );
+      await sleep(450);
+      const dnaGap = await measureLiveCardTether();
+      await captureShot('desktop-1440-dna-tether.png');
+
+      const tetherPass =
+        jwstGap.ok &&
+        jwstGap.nearestEdgeGapPx <= 4 &&
+        jwstGap.verticalAligned &&
+        dnaGap.ok &&
+        dnaGap.nearestEdgeGapPx <= 4 &&
+        dnaGap.verticalAligned;
+
+      record(
+        'desktop_1440_dna_jwst_tether_flush',
+        tetherPass,
+        `jwstGap=${jwstGap.nearestEdgeGapPx}px (v=${jwstGap.verticalAligned}), dnaGap=${dnaGap.nearestEdgeGapPx}px (v=${dnaGap.verticalAligned})`,
+      );
+
+      // Return to NOAA Physics Pin 2 so downstream export & glossary checks run on NOAA
+      await selectDesktopExhibit(
+        'NOAA Physics',
+        `Boolean(document.querySelector('[data-pin-group="noaa-leader"]'))`,
+        'NOAA Physics return',
+      );
+      await sleep(220);
+      const noaaPin2 = await cdp.eval(`(() => {
+        const pin = document.querySelector('[data-pin-group="noaa-leader"]');
+        if (!pin) return null;
+        if (pin.getAttribute('data-active') === 'true') return { alreadyActive: true };
+        const r = pin.getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      })()`);
+      if (noaaPin2 && !noaaPin2.alreadyActive) {
+        await cdp.clickPoint(noaaPin2.x, noaaPin2.y);
+        await sleep(180);
+      }
+    } catch (err) {
+      record('desktop_1440_dna_jwst_tether_flush', false, err.message);
+    }
+
+    // =========================================================================
     // 4. OFFLINE HTML EXPORT (scriptTagCount === 0, Pin 1 intact, 4 items/lang)
     // =========================================================================
     try {
@@ -1190,6 +1432,181 @@ async function runSuite(opts) {
     }
 
     // =========================================================================
+    // 6b. AA 32 CAPTION SCALE NO VERTICAL OVERFLOW AT 1440x900 (v1.4 #28)
+    // =========================================================================
+    try {
+      for (let i = 0; i < 4; i += 1) {
+        const is32 = await cdp.eval(`(() => {
+          const htmlScale = document.documentElement.getAttribute('data-caption-scale');
+          const shellScale = document.querySelector('.app-shell')?.getAttribute('data-caption-scale');
+          const btnText = document.querySelector('.subnav-scale-pill')?.textContent || '';
+          return htmlScale === '32' || shellScale === '32' || /Aa\\s*32/.test(btnText);
+        })()`);
+        if (is32) break;
+        await cdp.eval(`(() => {
+          const btn = document.querySelector('.subnav-scale-pill');
+          if (!btn) throw new Error('Aa scale button (.subnav-scale-pill) not found');
+          btn.click();
+        })()`);
+        await sleep(100);
+      }
+      await sleep(160);
+
+      const aa32 = await cdp.eval(`(() => {
+        const htmlScale = document.documentElement.getAttribute('data-caption-scale');
+        const shellScale = document.querySelector('.app-shell')?.getAttribute('data-caption-scale');
+        const btnText = (document.querySelector('.subnav-scale-pill')?.textContent || '').trim();
+        const scrollHeight = document.documentElement.scrollHeight;
+        const overflowX = Math.max(0, document.documentElement.scrollWidth - window.innerWidth);
+        const dockRect = document.querySelector('.action-dock')?.getBoundingClientRect();
+        return {
+          scale: shellScale === '32' || htmlScale === '32' ? '32' : (shellScale || htmlScale || btnText),
+          btnText,
+          scrollHeight,
+          overflowX,
+          dockBottom: dockRect ? Math.round(dockRect.bottom * 10) / 10 : null,
+        };
+      })()`);
+
+      record(
+        'desktop_1440_aa32_no_overflow',
+        aa32.scale === '32' && aa32.scrollHeight <= 900 && aa32.overflowX === 0,
+        JSON.stringify(aa32),
+      );
+      await captureShot('desktop-1440-aa32.png');
+
+      // Restore default Aa 22 scale cleanly
+      for (let i = 0; i < 4; i += 1) {
+        const is22 = await cdp.eval(`(() => {
+          const htmlScale = document.documentElement.getAttribute('data-caption-scale');
+          const shellScale = document.querySelector('.app-shell')?.getAttribute('data-caption-scale');
+          return htmlScale === '22' || shellScale === '22';
+        })()`);
+        if (is22) break;
+        await cdp.eval(`document.querySelector('.subnav-scale-pill')?.click()`);
+        await sleep(80);
+      }
+    } catch (err) {
+      record('desktop_1440_aa32_no_overflow', false, err.message);
+    }
+
+    // =========================================================================
+    // 6c. 4-MODE OS ACCESSIBILITY VIA CDP Emulation.setEmulatedMedia (v1.4 #27)
+    // =========================================================================
+    try {
+      const baselineContrast = await cdp.eval(`(() => {
+        return getComputedStyle(document.documentElement).getPropertyValue('--hairline').trim();
+      })()`);
+
+      await cdp.send('Emulation.setEmulatedMedia', {
+        features: [{ name: 'prefers-reduced-motion', value: 'reduce' }],
+      });
+      await sleep(100);
+      const reducedMotion = await cdp.eval(`(() => {
+        const matches = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        const halo = document.querySelector('.exhibit-pin-halo');
+        const dot = document.querySelector('.status-dot-dark');
+        const anchor = document.querySelector('.avatar-stage-anchor');
+        const haloAnim = halo ? getComputedStyle(halo).animationName : 'none';
+        const dotAnim = dot ? getComputedStyle(dot).animationName : 'none';
+        const anchorTrans = anchor ? getComputedStyle(anchor).transitionProperty : 'none';
+        return {
+          matches,
+          haloAnim,
+          dotAnim,
+          anchorTrans,
+          ok: matches && haloAnim === 'none' && dotAnim === 'none' && !/transform/i.test(anchorTrans),
+        };
+      })()`);
+
+      await cdp.send('Emulation.setEmulatedMedia', {
+        features: [{ name: 'prefers-reduced-transparency', value: 'reduce' }],
+      });
+      await sleep(100);
+      const reducedTransparency = await cdp.eval(`(() => {
+        const parseAlpha = (color) => {
+          if (!color || color === 'transparent') return 0;
+          const m = color.match(/rgba?\\([^)]*\\)/i);
+          if (!m) return 1;
+          const parts = m[0].replace(/^rgba?\\(|\\)$/gi, '').split(/[,/\\s]+/).filter(Boolean);
+          if (parts.length < 4) return 1;
+          const a = Number.parseFloat(parts[3]);
+          return Number.isFinite(a) ? a : 1;
+        };
+        const matches = window.matchMedia('(prefers-reduced-transparency: reduce)').matches;
+        const targets = ['.subnav', '.action-dock-pill', '.stage-pill-control'];
+        const results = targets.map((sel) => {
+          const el = document.querySelector(sel);
+          if (!el) return { sel, missing: true, ok: false };
+          const cs = getComputedStyle(el);
+          const bf = cs.backdropFilter || cs.webkitBackdropFilter || 'none';
+          const alpha = parseAlpha(cs.backgroundColor);
+          return { sel, bf, bg: cs.backgroundColor, alpha, ok: (bf === 'none' || bf === '') && alpha >= 0.99 };
+        });
+        return {
+          matches,
+          results,
+          ok: matches && results.every((r) => r.ok),
+        };
+      })()`);
+
+      await cdp.send('Emulation.setEmulatedMedia', {
+        features: [{ name: 'prefers-contrast', value: 'more' }],
+      });
+      await sleep(100);
+      const contrastMore = await cdp.eval(`(() => {
+        const parseAlpha = (val) => {
+          const m = String(val || '').match(/rgba\\([^,]+,[^,]+,[^,]+,\\s*([0-9.]+)\\s*\\)/i);
+          return m ? Number.parseFloat(m[1]) : null;
+        };
+        const matches = window.matchMedia('(prefers-contrast: more)').matches;
+        const hairline = getComputedStyle(document.documentElement).getPropertyValue('--hairline').trim();
+        const alpha = parseAlpha(hairline);
+        const baseline = ${JSON.stringify(baselineContrast)};
+        return {
+          matches,
+          baseline,
+          hairline,
+          alpha,
+          ok: matches && ((alpha !== null && alpha >= 0.25) || (Boolean(hairline) && hairline !== baseline)),
+        };
+      })()`);
+
+      await cdp.send('Emulation.setEmulatedMedia', {
+        features: [{ name: 'forced-colors', value: 'active' }],
+      });
+      await sleep(120);
+      const forcedColors = await cdp.eval(`(() => {
+        const matches = window.matchMedia('(forced-colors: active)').matches;
+        const svg = document.querySelector('.exhibit-svg-root');
+        const stage = document.querySelector('.stage-dark');
+        const dock = document.querySelector('.action-dock-pill');
+        const svgFca = svg ? getComputedStyle(svg).forcedColorAdjust : null;
+        const stageBorder = stage ? Number.parseFloat(getComputedStyle(stage).borderTopWidth) : 0;
+        const dockBorder = dock ? Number.parseFloat(getComputedStyle(dock).borderTopWidth) : 0;
+        return {
+          matches,
+          svgFca,
+          stageBorder,
+          dockBorder,
+          ok: matches && svgFca === 'none' && stageBorder >= 1 && dockBorder >= 1,
+        };
+      })()`);
+      await captureShot('desktop-1440-forced-colors.png');
+
+      record(
+        'desktop_1440_four_mode_a11y',
+        reducedMotion.ok && reducedTransparency.ok && contrastMore.ok && forcedColors.ok,
+        `rm=${reducedMotion.ok} (halo=${reducedMotion.haloAnim}, anchor=${reducedMotion.anchorTrans}), rt=${reducedTransparency.ok}, contrast=${contrastMore.ok} (${contrastMore.hairline}), forced=${forcedColors.ok} (svgFca=${forcedColors.svgFca})`,
+      );
+    } catch (err) {
+      record('desktop_1440_four_mode_a11y', false, err.message);
+    } finally {
+      await cdp.send('Emulation.setEmulatedMedia', { features: [] }).catch(() => {});
+      await sleep(100);
+    }
+
+    // =========================================================================
     // 7. CTRL+K COMMAND PALETTE
     // =========================================================================
     try {
@@ -1330,6 +1747,148 @@ async function runSuite(opts) {
       await sleep(180);
     } catch (err) {
       record('desktop_1440_qr_join_svg', false, err.message);
+      await cdp.pressShortcut({ key: 'Escape', code: 'Escape', keyCode: 27 }).catch(() => {});
+    }
+
+    // =========================================================================
+    // 8b. STUDY ASL GLOSS + INDEXEDDB RELOAD PERSISTENCE (v1.4 #26)
+    // =========================================================================
+    try {
+      await cdp.eval(`(() => {
+        const btns = Array.from(document.querySelectorAll('.stage-floating-controls button'));
+        const studyBtn = btns.find((b) => /Study/i.test(b.textContent || ''));
+        if (!studyBtn) throw new Error('Study button not found');
+        studyBtn.click();
+      })()`);
+      await cdp.waitFor(`Boolean(document.querySelector('dialog.study-dialog[open]'))`, {
+        timeoutMs: 8000,
+        label: 'Study dialog open for IDB persistence check',
+      });
+      await sleep(180);
+
+      // Mark at least 1 correct quiz pin (yield between clicks for React 19 render batching)
+      await cdp.eval(`(() => {
+        const quizTab = document.querySelector('#study-tab-quiz');
+        if (quizTab && quizTab.getAttribute('aria-selected') !== 'true') quizTab.click();
+      })()`);
+      await sleep(100);
+      const choiceCount = await cdp.eval(`document.querySelectorAll('.study-pin-choices button').length`);
+      let quizMarked = { clicked: null, tabText: '' };
+      for (let i = 0; i < choiceCount; i += 1) {
+        const clickedLabel = await cdp.eval(`(() => {
+          const btn = document.querySelectorAll('.study-pin-choices button')[${i}];
+          if (!btn) return null;
+          btn.click();
+          return (btn.textContent || '').trim();
+        })()`);
+        await sleep(140);
+        const attemptState = await cdp.eval(`({
+          correct: Boolean(document.querySelector('.study-feedback-box.is-correct')),
+          tabText: (document.querySelector('#study-tab-quiz')?.textContent || '').trim(),
+        })`);
+        if (attemptState.correct) {
+          quizMarked = { clicked: clickedLabel, tabText: attemptState.tabText };
+          break;
+        }
+      }
+      await sleep(120);
+
+      // Switch to Flashcards tab, verify real ASL Gloss, and mark 1 card mastered
+      await cdp.eval(`document.querySelector('#study-tab-flashcards')?.click()`);
+      await cdp.waitFor(`Boolean(document.querySelector('.study-flashcard .glossary-gloss-badge'))`, {
+        timeoutMs: 4000,
+        label: 'Study flashcard ASL gloss badge',
+      });
+      await sleep(150);
+
+      const glossInfo = await cdp.eval(`(() => {
+        const term = (document.querySelector('.study-flashcard-term')?.textContent || '').trim();
+        const gloss = (document.querySelector('.study-flashcard .glossary-gloss-badge')?.textContent || '').trim();
+        const realGlossOk =
+          gloss.length >= 6 &&
+          /[A-Z]{2,}/.test(gloss) &&
+          !/^(pin\\s*\\d+|located\\s+at|\\d+\\s*,\\s*\\d+)/i.test(gloss) &&
+          gloss.toLowerCase() !== term.toLowerCase();
+        return { term, gloss, realGlossOk };
+      })()`);
+
+      await cdp.eval(`(() => {
+        const btns = Array.from(document.querySelectorAll('.study-card-nav button'));
+        const gotIt = btns.find((b) => /Got It/i.test(b.textContent || ''));
+        if (!gotIt) throw new Error('Got It button not found');
+        gotIt.click();
+      })()`);
+
+      await cdp.waitFor(
+        `(() => {
+          const q = (document.querySelector('#study-tab-quiz')?.textContent || '').match(/\\((\\d+)\\/\\d+\\)/);
+          const c = (document.querySelector('#study-tab-flashcards')?.textContent || '').match(/\\((\\d+)\\/\\d+\\)/);
+          return Boolean(q && Number(q[1]) >= 1 && c && Number(c[1]) >= 1);
+        })()`,
+        { timeoutMs: 4000, label: 'Study quiz + flashcard progress incremented' },
+      );
+
+      // Allow async IndexedDB transaction to commit before reload
+      await sleep(500);
+      await captureShot('desktop-1440-study-flashcards.png');
+
+      await cdp.pressShortcut({ key: 'Escape', code: 'Escape', keyCode: 27 });
+      await sleep(180);
+
+      // Clear localStorage completely so progress can ONLY return from IndexedDB
+      const lsCleared = await cdp.eval(`(() => {
+        window.localStorage.clear();
+        return window.localStorage.length === 0 && window.localStorage.getItem('studyProgress.v1') === null;
+      })()`);
+
+      await cdp.navigateCold(targetUrl);
+      await sleep(220);
+
+      const lsEmptyAfterReload = await cdp.eval(`window.localStorage.getItem('studyProgress.v1') === null`);
+
+      // Re-open Study (also exercises deferred IDB hydration in v1.4)
+      await cdp.eval(`(() => {
+        const btns = Array.from(document.querySelectorAll('.stage-floating-controls button'));
+        const studyBtn = btns.find((b) => /Study/i.test(b.textContent || ''));
+        if (!studyBtn) throw new Error('Study button not found after reload');
+        studyBtn.click();
+      })()`);
+      await cdp.waitFor(`Boolean(document.querySelector('dialog.study-dialog[open]'))`, {
+        timeoutMs: 8000,
+        label: 'Study dialog reopened after reload',
+      });
+
+      const restoredWait = await cdp.waitFor(
+        `(() => {
+          const qText = (document.querySelector('#study-tab-quiz')?.textContent || '').trim();
+          const cText = (document.querySelector('#study-tab-flashcards')?.textContent || '').trim();
+          const qm = qText.match(/\\((\\d+)\\/(\\d+)\\)/);
+          const cm = cText.match(/\\((\\d+)\\/(\\d+)\\)/);
+          const quizCount = qm ? Number(qm[1]) : 0;
+          const cardCount = cm ? Number(cm[1]) : 0;
+          if (quizCount >= 1 && cardCount >= 1) {
+            return { quizCount, cardCount, qText, cText };
+          }
+          return null;
+        })()`,
+        { timeoutMs: 5000, intervalMs: 100, label: 'IndexedDB restored Study progress' },
+      );
+
+      const restored = restoredWait.value;
+      record(
+        'desktop_1440_study_idb_reload_persistence',
+        glossInfo.realGlossOk &&
+          lsCleared &&
+          lsEmptyAfterReload &&
+          restored.quizCount >= 1 &&
+          restored.cardCount >= 1,
+        `term="${glossInfo.term}", gloss="${glossInfo.gloss}", marked=${quizMarked.clicked}, lsCleared=${lsCleared}/${lsEmptyAfterReload}, restored=(${restored.qText} | ${restored.cText})`,
+      );
+
+      await cdp.pressShortcut({ key: 'Escape', code: 'Escape', keyCode: 27 });
+      await sleep(160);
+    } catch (err) {
+      record('desktop_1440_study_idb_reload_persistence', false, err.message);
       await cdp.pressShortcut({ key: 'Escape', code: 'Escape', keyCode: 27 }).catch(() => {});
     }
 
@@ -1479,6 +2038,57 @@ async function runSuite(opts) {
     await captureShot('mobile-360-main.png');
 
     // =========================================================================
+    // 12b. MOBILE 360x640 SHORT-VIEWPORT ASK ABOVE FOLD & PORTRAIT PIP (v1.4 #23)
+    // =========================================================================
+    try {
+      await cdp.setViewport(360, 640, true);
+      const mob360ShortNav = await cdp.navigateCold(targetUrl, { waitForLoad: false });
+      const mob360ShortPoster = await waitForPosterReadyWithin1s(mob360ShortNav.domReadyAt, '360x640');
+      await mob360ShortNav.loadPromise;
+      await sleep(150);
+
+      const shortCheck = await cdp.eval(`(() => {
+        const overflowPx = Math.max(0, document.documentElement.scrollWidth - window.innerWidth);
+        const askBtn = document.querySelector('.dock-ask-cta')
+          || Array.from(document.querySelectorAll('button')).find((b) => /Ask in ASL/i.test(b.textContent || ''));
+        const askRect = askBtn ? askBtn.getBoundingClientRect() : null;
+        const pip = document.querySelector('[data-testid="mobile-portrait-pip"]');
+        const pipRect = pip ? pip.getBoundingClientRect() : null;
+        return {
+          overflowPx,
+          askCta: askRect
+            ? {
+                top: Math.round(askRect.top * 10) / 10,
+                bottom: Math.round(askRect.bottom * 10) / 10,
+                height: Math.round(askRect.height * 10) / 10,
+              }
+            : null,
+          mobilePortraitPip: pipRect
+            ? {
+                width: Math.round(pipRect.width * 10) / 10,
+                height: Math.round(pipRect.height * 10) / 10,
+              }
+            : null,
+        };
+      })()`);
+
+      record(
+        'mobile_360x640_ask_above_fold',
+        shortCheck.overflowPx === 0 &&
+          Boolean(shortCheck.askCta) &&
+          shortCheck.askCta.top >= 0 &&
+          shortCheck.askCta.bottom <= 640 &&
+          shortCheck.askCta.height >= 44 &&
+          Boolean(shortCheck.mobilePortraitPip) &&
+          shortCheck.mobilePortraitPip.height >= 110,
+        `overflowPx=${shortCheck.overflowPx}, askCta=${JSON.stringify(shortCheck.askCta)}, pip=${JSON.stringify(shortCheck.mobilePortraitPip)}, posterReady=${mob360ShortPoster.ready}`,
+      );
+      await captureShot('mobile-360x640-main.png');
+    } catch (err) {
+      record('mobile_360x640_ask_above_fold', false, err.message);
+    }
+
+    // =========================================================================
     // 13. GLOBAL CONSOLE / PAGE / HTTP ERRORS & UNIQUE SCREENSHOT SHA-256
     // =========================================================================
     record(
@@ -1542,7 +2152,7 @@ async function runSuite(opts) {
     console.log(`Sightline CDP E2E Regression Suite — ${targetUrl}`);
     for (const c of checks) {
       const tag = c.passed ? 'PASS' : 'FAIL';
-      console.log(`  [${tag}] ${c.name.padEnd(40)} ${c.detail}`);
+      console.log(`  [${tag}] ${c.name.padEnd(44)} ${c.detail}`);
     }
     if (consoleErrors.length > 0 || pageErrors.length > 0 || httpErrors.length > 0) {
       console.log('\nCaptured Runtime/Network Errors:');
