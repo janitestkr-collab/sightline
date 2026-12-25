@@ -169,10 +169,13 @@ describe('Sightline v2.0 5-Exhibit STEM Library & EULA §3.5 safety parity', () 
     }
   });
 
-  it('ships complete offline translations (es, ko, fr, zh) for all 20 built-in pins', () => {
+  it('ships complete offline translations (es, ko, fr, zh) for all 22 built-in pins (incl. 6-pin NOAA flagship)', () => {
     const langs: TargetLanguage[] = ['es', 'ko', 'fr', 'zh'];
+    const noaa = BUILTIN_EXHIBITS.find((e) => e.id === 'noaa-lightning')!;
+    expect(noaa.pins).toHaveLength(6);
+    expect((noaa.threads ?? []).length).toBeGreaterThanOrEqual(4);
     const allPins = BUILTIN_EXHIBITS.flatMap((e) => e.pins);
-    expect(allPins).toHaveLength(20);
+    expect(allPins).toHaveLength(22);
     for (const pin of allPins) {
       const entry = OFFLINE_TRANSLATIONS[pin.id];
       expect(entry, `Missing OFFLINE_TRANSLATIONS for ${pin.id}`).toBeDefined();

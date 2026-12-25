@@ -315,7 +315,7 @@ export interface SightlineV2Engines {
   readonly computeAttentionSplitMetrics: (
     input: AttentionComparatorInput,
   ) => AttentionComparatorMetrics;
-  readonly generateInteractiveHtmlBundle: (payload: InteractiveBundleExportPayload) => string;
+  readonly generateInteractiveHtmlBundle?: (payload: InteractiveBundleExportPayload) => string;
   readonly generateInteractiveHtmlBundleAsync?: (
     payload: InteractiveBundleExportPayload,
   ) => Promise<string>;
@@ -334,67 +334,7 @@ export function computeLegacyPipRect(stageRect: AttentionDomRect): AttentionDomR
   };
 }
 
-export function exhibitToCloudPayload(exhibit: ExhibitAsset): CloudDeckPayloadLike {
-  const slug =
-    exhibit.id
-      .toLowerCase()
-      .replace(/[^a-z0-9-]+/g, '-')
-      .replace(/^-+|-+$/g, '') || 'sightline-deck';
-  return {
-    schemaVersion: 2,
-    slug: slug.slice(0, 48),
-    shortLabel: exhibit.shortLabel.slice(0, 32),
-    title: exhibit.title.slice(0, 120),
-    subtitle: exhibit.subtitle.slice(0, 260),
-    sourceKind: exhibit.sourceKind,
-    plateImage: exhibit.plateImage,
-    plateAlt: exhibit.plateAlt.slice(0, 320),
-    aspectWidth: Math.max(100, Math.round(exhibit.aspectWidth || 1600)),
-    aspectHeight: Math.max(100, Math.round(exhibit.aspectHeight || 900)),
-    pageCount: Math.max(1, Math.round(exhibit.pageCount ?? 1)),
-    currentPage: Math.max(1, Math.round(exhibit.currentPage ?? 1)),
-    extractedText: exhibit.extractedText?.slice(0, 4000),
-    attribution: {
-      author: exhibit.attribution.author.slice(0, 120),
-      license: exhibit.attribution.license.slice(0, 120),
-      date: exhibit.attribution.date.slice(0, 32),
-      sourceUrl: exhibit.attribution.sourceUrl,
-    },
-    glossary: exhibit.glossary.slice(0, 60),
-    pins: exhibit.pins.slice(0, 40).map((pin, idx) => ({
-      id: pin.id,
-      index: idx + 1,
-      x: pin.x,
-      y: pin.y,
-      radius: pin.radius,
-      pageNumber: pin.pageNumber ?? 1,
-      origin: pin.origin ?? (exhibit.sourceKind === 'builtin' ? 'builtin' : 'manual'),
-      confidence: pin.confidence,
-      title: pin.title.slice(0, 100),
-      summary: pin.summary.slice(0, 500),
-      signingScript: pin.signingScript.slice(0, 600),
-      metricsLabel: pin.metricsLabel?.slice(0, 80),
-      glossaryTerms: pin.glossaryTerms.slice(0, 12),
-      manualAvatarAnchor: pin.manualAvatarAnchor ?? null,
-      annotations: pin.annotations.slice(0, 4).map((ann) => ({
-        id: ann.id,
-        createdAt: ann.createdAt,
-        glanceText: ann.glanceText.slice(0, 600),
-        gazeText: ann.gazeText?.slice(0, 600),
-        activeText: ann.activeText.slice(0, 600),
-        status: ann.status,
-      })),
-    })),
-  };
-}
-
-function escapeHtml(raw: string): string {
-  return raw
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
+export { exhibitToCloudPayload } from './export-bridge';
 
 let cachedFullHtmlGenerator: ((payload: InteractiveBundleExportPayload) => string) | null = null;
 
@@ -411,47 +351,6 @@ export async function loadInteractiveHtmlBundleGenerator(): Promise<
   return cachedFullHtmlGenerator;
 }
 
-function generateLightweightFallbackHtmlBundle(payload: InteractiveBundleExportPayload): string {
-  if (cachedFullHtmlGenerator) {
-    return cachedFullHtmlGenerator(payload);
-  }
-  const safeImg =
-    payload.diagramDataUrl && /^data:image\//i.test(payload.diagramDataUrl)
-      ? `<img src="${escapeHtml(payload.diagramDataUrl)}" alt="${escapeHtml(payload.exhibitAlt ?? payload.exhibitTitle)}" />`
-      : '';
-  const pinItems = payload.pins
-    .map(
-      (pin) =>
-        `<li><h3>${escapeHtml(pin.title)}</h3><p>${escapeHtml(pin.explanation)}</p></li>`,
-    )
-    .join('');
-  const translationSections = (payload.translations ?? [])
-    .map((tr) => {
-      const items = tr.pinSummaries
-        .map(
-          (item) =>
-            `<li><strong>${escapeHtml(item.title)}:</strong> ${escapeHtml(item.text)}</li>`,
-        )
-        .join('');
-      return `<section lang="${escapeHtml(tr.languageCode)}"><h2>${escapeHtml(tr.languageLabel)}</h2><ol>${items}</ol></section>`;
-    })
-    .join('');
-
-  return [
-    '<!DOCTYPE html>',
-    `<html lang="${escapeHtml(payload.languageCode || 'en')}">`,
-    `<head><meta charset="utf-8" /><title>${escapeHtml(payload.exhibitTitle)}</title></head>`,
-    '<body>',
-    '<a href="#main">Skip to main content</a>',
-    `<main id="main"><h1>${escapeHtml(payload.exhibitTitle)}</h1>`,
-    safeImg,
-    `<ol>${pinItems}</ol>`,
-    translationSections,
-    `<p>${escapeHtml(payload.attribution ?? '')}</p>`,
-    '</main></body></html>',
-  ].join('');
-}
-
 function createNoopAutoPinResult(strategy: AutoPinSourceKind): AutoPinExtractionResult {
   return {
     pins: [],
@@ -463,8 +362,8 @@ function createNoopAutoPinResult(strategy: AutoPinSourceKind): AutoPinExtraction
   };
 }
 
-function createNoopTourController(hooks: TourControllerHooks): TourControllerLike {
-  let snapshot: TourSnapshot = {
+function createNoopTourController(_hooks: TourControllerHooks): TourControllerLike {
+  const snapshot: TourSnapshot = {
     status: 'idle',
     pauseReason: null,
     currentIndex: 0,
@@ -474,97 +373,22 @@ function createNoopTourController(hooks: TourControllerHooks): TourControllerLik
     overallProgress: 0,
     awaitingSlgDone: false,
   };
-  let steps: TourStep[] = [];
-  const progressListeners = new Set<(p: TourProgressTick) => void>();
-
-  const emit = () => {
-    hooks.onStateChange(snapshot);
-    for (const listener of progressListeners) {
-      listener({ stepProgress: snapshot.stepProgress, overallProgress: snapshot.overallProgress });
-    }
-  };
-
+  const noop = () => {};
   return {
-    setSteps(next) {
-      steps = [...next];
-      snapshot = {
-        ...snapshot,
-        totalSteps: steps.length,
-        currentIndex: Math.min(snapshot.currentIndex, Math.max(0, steps.length - 1)),
-        currentStep: steps[snapshot.currentIndex] ?? null,
-      };
-      emit();
-    },
-    play(startIndex) {
-      if (steps.length === 0) return;
-      const idx = Math.max(0, Math.min(steps.length - 1, startIndex ?? snapshot.currentIndex));
-      snapshot = {
-        ...snapshot,
-        status: 'playing',
-        pauseReason: null,
-        currentIndex: idx,
-        currentStep: steps[idx] ?? null,
-      };
-      emit();
-      if (steps[idx]) void hooks.onActivateStep(steps[idx]!, idx);
-    },
-    pause(reason = 'user') {
-      snapshot = { ...snapshot, status: 'paused', pauseReason: reason };
-      emit();
-    },
-    resume() {
-      if (snapshot.status === 'paused') {
-        snapshot = { ...snapshot, status: 'playing', pauseReason: null };
-        emit();
-      }
-    },
-    toggle() {
-      if (snapshot.status === 'playing') this.pause('user');
-      else this.play();
-    },
-    next() {
-      if (snapshot.currentIndex + 1 < steps.length) this.jumpTo(snapshot.currentIndex + 1);
-    },
-    prev() {
-      if (snapshot.currentIndex > 0) this.jumpTo(snapshot.currentIndex - 1);
-    },
-    jumpTo(index) {
-      if (steps.length === 0) return;
-      const idx = Math.max(0, Math.min(steps.length - 1, index));
-      snapshot = { ...snapshot, currentIndex: idx, currentStep: steps[idx] ?? null };
-      emit();
-      if (steps[idx]) void hooks.onActivateStep(steps[idx]!, idx);
-    },
-    stop() {
-      snapshot = {
-        ...snapshot,
-        status: 'idle',
-        pauseReason: null,
-        stepProgress: 0,
-        overallProgress: 0,
-      };
-      emit();
-    },
-    notifySlgRenderDone() {},
-    setHoverFocusPaused(paused) {
-      if (paused && snapshot.status === 'playing') {
-        snapshot = { ...snapshot, status: 'paused', pauseReason: 'hover_focus' };
-        emit();
-      } else if (!paused && snapshot.status === 'paused' && snapshot.pauseReason === 'hover_focus') {
-        snapshot = { ...snapshot, status: 'playing', pauseReason: null };
-        emit();
-      }
-    },
+    setSteps: noop,
+    play: noop,
+    pause: noop,
+    resume: noop,
+    toggle: noop,
+    next: noop,
+    prev: noop,
+    jumpTo: noop,
+    stop: noop,
+    notifySlgRenderDone: noop,
+    setHoverFocusPaused: noop,
     getSnapshot: () => snapshot,
-    subscribeProgress(listener) {
-      progressListeners.add(listener);
-      return () => {
-        progressListeners.delete(listener);
-      };
-    },
-    dispose() {
-      progressListeners.clear();
-    },
+    subscribeProgress: () => noop,
+    dispose: noop,
   };
 }
 
@@ -611,7 +435,7 @@ const defaultV2Engines: SightlineV2Engines = {
   createTourController: createNoopTourController,
   deckStore: {},
   computeAttentionSplitMetrics: computeMinimalAttentionMetrics,
-  generateInteractiveHtmlBundle: generateLightweightFallbackHtmlBundle,
+  generateInteractiveHtmlBundle: undefined,
   generateInteractiveHtmlBundleAsync: async (payload) => {
     const gen = await loadInteractiveHtmlBundleGenerator();
     return gen(payload);

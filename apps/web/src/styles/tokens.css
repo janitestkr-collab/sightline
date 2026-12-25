@@ -37,8 +37,8 @@
   --matte-ring-active: 0 0 0 1.5px rgba(116, 179, 255, 0.56);
   --matte-ring-danger: 0 0 0 1px rgba(232, 92, 85, 0.36);
 
-  --shadow-stage: 0 4px 16px -6px rgba(2, 5, 12, 0.34);
-  --shadow-card: 0 3px 12px -6px rgba(2, 5, 12, 0.28);
+  --shadow-stage: 0 0 0 0 transparent;
+  --shadow-card: 0 0 0 0 transparent;
   --shadow-float: 0 8px 24px -8px rgba(2, 5, 12, 0.42);
   --shadow-cta: 0 2px 8px -4px rgba(2, 6, 16, 0.28);
 

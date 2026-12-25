@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import '../styles/dialogs.css';
-import { computeWordDiff } from '../state/engine-bridge';
+import { computeWordDiff } from '../state/export-bridge';
 import type {
   EngineSessionSnapshot,
   ExhibitAsset,

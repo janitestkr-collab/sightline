@@ -377,7 +377,7 @@ export function DeafStudyDialog({
               <div>
                 <p className="study-celebration-title">All {questions.length} spatial pins mastered</p>
                 <p className="form-hint tabular-nums">
-                  Best streak: {Math.max(streak, studyProgress?.bestStreak ?? 0)} · Saved to studyProgress.v1
+                  Best streak: {Math.max(streak, studyProgress?.bestStreak ?? 0)} · Saved locally across reloads
                 </p>
               </div>
             </div>
@@ -543,7 +543,7 @@ export function DeafStudyDialog({
               />
               <div>
                 <p className="study-celebration-title">All {flashcards.length} ASL terms mastered</p>
-                <p className="form-hint">Saved to studyProgress.v1 across page reloads.</p>
+                <p className="form-hint">Saved locally across reloads.</p>
               </div>
             </div>
           ) : null}

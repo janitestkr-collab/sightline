@@ -40,11 +40,22 @@
       href="/samples/noaa-poster.webp"
       as="image"
       type="image/webp"
+      media="(min-width: 641px)"
       fetchpriority="high"
     />
+    <link
+      rel="preload"
+      href="/samples/noaa-poster-portrait.webp"
+      as="image"
+      type="image/webp"
+      media="(max-width: 640px)"
+      fetchpriority="high"
+    />
+    <style>/* Hallmark v2.0.0 | theme: Architectural Matte Dark Studio | genre: modern-minimal | posture: restrained | surface: absolute */
+:root{--b0:#090b10;--b1:#0c1018;--bi:#f0f4fa;--bh:rgba(232,240,255,.08)}html,body{margin:0;overflow-x:clip;background:var(--b0);color:var(--bi);font:400 16px/1.46 Inter,system-ui,sans-serif}.sl-b{min-height:100dvh;background:var(--b0);color:var(--bi)}.sl-n{height:52px;border-bottom:1px solid var(--bh);display:flex;align-items:center;padding:0 clamp(16px,2.2vw,28px)}.sl-t{max-width:1360px;width:100%;margin:0 auto;font-size:20px;font-weight:600}.sl-s{width:calc(100% - clamp(32px,4.4vw,56px));max-width:1304px;height:clamp(480px,61.5dvh,560px);margin:4px auto 0;border-radius:24px;background:var(--b1);color:var(--bi);box-shadow:0 0 0 1px var(--bh)}@media(max-width:640px){.sl-n{height:48px;padding:0 12px}.sl-s{width:calc(100% - 24px);height:auto;aspect-ratio:16/9;min-height:184px;max-height:212px;border-radius:20px}}</style>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root"><div class="sl-b" aria-hidden="true"><div class="sl-n"><div class="sl-t">Sightline</div></div><div class="sl-s"></div></div></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

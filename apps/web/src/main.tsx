@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import './styles/tokens.css';
 import './styles/app.css';
 import { App } from './App';
+import { AppErrorBoundary } from './components/AppErrorBoundary';
 import { computeAttentionSplitMetrics } from './engine/attention-metrics';
 import { createTourController } from './engine/tour-controller';
 import {
@@ -212,7 +213,9 @@ const rootEl = document.getElementById('root');
 if (rootEl) {
   createRoot(rootEl).render(
     <StrictMode>
-      <App />
+      <AppErrorBoundary>
+        <App />
+      </AppErrorBoundary>
     </StrictMode>,
   );
 }

@@ -221,6 +221,7 @@ export interface ExhibitAsset {
   currentPage?: number;
   sampleVideo?: string;
   samplePoster?: string;
+  samplePosterPortrait?: string;
   sampleLabel?: string;
   cloudDeckId?: string;
   threads?: PinThreadMessage[];

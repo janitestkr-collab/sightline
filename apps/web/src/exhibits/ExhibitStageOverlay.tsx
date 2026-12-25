@@ -13,6 +13,7 @@ export interface ExhibitStageOverlayProps {
   compareLegacyPip?: boolean;
   avatarShoulderClient?: { x: number; y: number } | null;
   legacyTargetClient?: { x: number; y: number } | null;
+  mobilePipCenterClient?: { x: number; y: number } | null;
   onSelectPin: (pinId: string) => void;
   onMovePin: (pinId: string, x: number, y: number, commit: boolean) => void;
   onCreatePinAt: (x: number, y: number) => void;
@@ -23,20 +24,23 @@ export interface ExhibitStageOverlayProps {
 const VIEW_W = 1600;
 const VIEW_H = 900;
 
+const DEFAULT_MOBILE_PIP_TARGET_X = 300;
+
 function computeMobileTetherPath(
   activePin: SpatialPin,
   pins: SpatialPin[],
+  targetX: number,
 ): { path: string; endX: number; endY: number } {
   const pinPx = Math.round(activePin.x * VIEW_W);
   const pinPy = Math.round(activePin.y * VIEW_H);
-  const centerX = Math.round(VIEW_W / 2);
+  const endX = Math.max(48, Math.min(VIEW_W - 48, Math.round(targetX)));
   const endY = VIEW_H - 4;
 
-  // Evaluate clear vertical corridors across the full 0..1600 stage avoiding other pins
+  // Evaluate clear vertical corridors across 0..1600 avoiding other pins while routing cleanly toward left portrait PiP
   const otherPins = pins.filter((p) => p.id !== activePin.id);
-  const candidates = [1180, 1020, 1340, 860, 420];
+  const candidates = [endX, 180, 360, 560, 860, 1120];
 
-  let bestCorridor = 940;
+  let bestCorridor = endX;
   let bestScore = -Infinity;
 
   for (const cx of candidates) {
@@ -48,8 +52,8 @@ function computeMobileTetherPath(
         minPinDist = Math.min(minPinDist, Math.abs(cx - px));
       }
     }
-    const distanceFromPin = Math.abs(cx - pinPx);
-    const score = minPinDist * 2 - distanceFromPin * 0.25;
+    const distancePenalty = Math.abs(cx - pinPx) * 0.18 + Math.abs(cx - endX) * 0.22;
+    const score = minPinDist * 2 - distancePenalty;
     if (score > bestScore) {
       bestScore = score;
       bestCorridor = cx;
@@ -61,17 +65,17 @@ function computeMobileTetherPath(
     return py > pinPy - 40 ? Math.max(acc, py) : acc;
   }, pinPy);
 
-  const turnY = Math.min(868, Math.max(pinPy + 72, Math.round(maxLowerPinY) + 96));
+  const turnY = Math.min(868, Math.max(pinPy + 72, Math.round(maxLowerPinY) + 92));
 
   const path = [
     `M ${pinPx} ${pinPy}`,
     `L ${bestCorridor} ${pinPy}`,
     `L ${bestCorridor} ${turnY}`,
-    `L ${centerX} ${turnY}`,
-    `L ${centerX} ${endY}`,
+    `L ${endX} ${turnY}`,
+    `L ${endX} ${endY}`,
   ].join(' ');
 
-  return { path, endX: centerX, endY };
+  return { path, endX, endY };
 }
 
 export function ExhibitStageOverlay({
@@ -85,6 +89,7 @@ export function ExhibitStageOverlay({
   compareLegacyPip = false,
   avatarShoulderClient = null,
   legacyTargetClient = null,
+  mobilePipCenterClient = null,
   onSelectPin,
   onMovePin,
   onCreatePinAt,
@@ -106,6 +111,7 @@ export function ExhibitStageOverlay({
   const [projectedLegacyTarget, setProjectedLegacyTarget] = useState<{ x: number; y: number } | null>(
     null,
   );
+  const [projectedMobilePipX, setProjectedMobilePipX] = useState<number | null>(null);
 
   // Exact pointer-to-normalized conversion using SVG CTM inverse across meet/mobile viewBoxes
   const clientToNormalized = useCallback((clientX: number, clientY: number) => {
@@ -127,26 +133,37 @@ export function ExhibitStageOverlay({
     };
   }, []);
 
-  // Project exact desktop avatar near-shoulder & legacy PiP comparison DOM coordinates into SVG viewBox space
+  // Project exact desktop avatar near-shoulder, legacy PiP, & mobile portrait PiP DOM coordinates into SVG viewBox space
   useLayoutEffect(() => {
-    if (compactMobile) {
-      setProjectedShoulder(null);
-      setProjectedLegacyTarget(null);
-      return;
-    }
     const svg = svgRef.current;
     if (!svg || typeof svg.getScreenCTM !== 'function' || typeof DOMPoint === 'undefined') {
       setProjectedShoulder(null);
       setProjectedLegacyTarget(null);
+      setProjectedMobilePipX(null);
       return;
     }
     const ctm = svg.getScreenCTM();
     if (!ctm) {
       setProjectedShoulder(null);
       setProjectedLegacyTarget(null);
+      setProjectedMobilePipX(null);
       return;
     }
     const inv = ctm.inverse();
+    if (compactMobile) {
+      setProjectedShoulder(null);
+      setProjectedLegacyTarget(null);
+      if (mobilePipCenterClient) {
+        const pt = new DOMPoint(mobilePipCenterClient.x, mobilePipCenterClient.y).matrixTransform(inv);
+        if (Number.isFinite(pt.x)) {
+          setProjectedMobilePipX(Math.round(pt.x));
+        }
+      } else {
+        setProjectedMobilePipX(null);
+      }
+      return;
+    }
+    setProjectedMobilePipX(null);
     if (avatarShoulderClient) {
       const pt = new DOMPoint(avatarShoulderClient.x, avatarShoulderClient.y).matrixTransform(inv);
       if (Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
@@ -168,6 +185,7 @@ export function ExhibitStageOverlay({
     compareLegacyPip,
     avatarShoulderClient,
     legacyTargetClient,
+    mobilePipCenterClient,
     activePin.id,
     quadrant.avatarX,
     quadrant.avatarY,
@@ -225,7 +243,11 @@ export function ExhibitStageOverlay({
   let tetherEndY: number;
 
   if (compactMobile) {
-    const mobileTether = computeMobileTetherPath(activePin, renderedPins);
+    const mobileTether = computeMobileTetherPath(
+      activePin,
+      renderedPins,
+      projectedMobilePipX ?? DEFAULT_MOBILE_PIP_TARGET_X,
+    );
     tetherPath = mobileTether.path;
     tetherEndX = mobileTether.endX;
     tetherEndY = mobileTether.endY;
@@ -390,9 +412,14 @@ export function ExhibitStageOverlay({
         pointerEvents="none"
       />
 
-      {/* Single 1px #74b3ff Sightline Tether connecting active pin to avatar near shoulder */}
-      <path className="exhibit-tether" d={tetherPath} />
+      {/* Single 1px #74b3ff Sightline Tether connecting active pin to avatar near shoulder / mobile portrait PiP */}
+      <path
+        className="exhibit-tether exhibit-tether-line"
+        data-testid="exhibit-tether-line"
+        d={tetherPath}
+      />
       <circle
+        data-testid="exhibit-tether-dot"
         cx={tetherEndX}
         cy={tetherEndY}
         r={compactMobile ? 6 : 4}

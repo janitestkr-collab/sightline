@@ -43,15 +43,16 @@ export function computePreviewSourceCrop(
 
   if (cropMode === 'noaa') {
     const isPortraitDst = dstH > dstW;
-    const sw = Math.min(safeVw, Math.max(1, Math.round(safeVw * (isPortraitDst ? 0.34 : 0.42))));
+    // Mandate #3: Wide 0.44 portrait crop keeps signing elbows & extended hands 100% uncropped
+    const sw = Math.min(safeVw, Math.max(1, Math.round(safeVw * (isPortraitDst ? 0.44 : 0.42))));
     const sx = Math.max(
       0,
-      Math.min(safeVw - sw, Math.round(safeVw * (isPortraitDst ? 0.185 : 0.145))),
+      Math.min(safeVw - sw, Math.round(safeVw * (isPortraitDst ? 0.135 : 0.145))),
     );
-    const sy = Math.max(0, Math.round(safeVh * (isPortraitDst ? 0.19 : 0.24)));
+    const sy = Math.max(0, Math.round(safeVh * (isPortraitDst ? 0.15 : 0.24)));
     const sh = Math.max(
       1,
-      Math.min(safeVh - sy, Math.round(safeVh * (isPortraitDst ? 0.72 : 0.635))),
+      Math.min(safeVh - sy, Math.round(safeVh * (isPortraitDst ? 0.80 : 0.635))),
     );
 
     const drawScale = Math.min(dstW / sw, dstH / sh);

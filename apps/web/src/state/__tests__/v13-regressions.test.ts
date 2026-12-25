@@ -40,7 +40,7 @@ afterEach(() => {
 });
 
 describe('Sightline v1.3 UI, Performance, Scale & Matte Mastercraft Regressions', () => {
-  it('Mandate #2: non-English offline HTML exports render strictly 4 items per language without duplicate Active Spatial Caption', async () => {
+  it('Mandate #2: non-English offline HTML exports render strictly per-pin items per language without duplicate Active Spatial Caption', async () => {
     const noaa = BUILTIN_EXHIBITS[0]!;
     const html = await buildStandaloneHtmlBundleAsync({
       exhibit: noaa,
@@ -56,7 +56,7 @@ describe('Sightline v1.3 UI, Performance, Scale & Matte Mastercraft Regressions'
       const match = html.match(sectionRe);
       expect(match, `Missing ${lang} translation section`).toBeTruthy();
       const liMatches = match![0].match(/<li\b/gi) ?? [];
-      expect(liMatches).toHaveLength(4);
+      expect(liMatches).toHaveLength(noaa.pins.length);
     }
   });
 
@@ -127,7 +127,7 @@ describe('Sightline v1.3 UI, Performance, Scale & Matte Mastercraft Regressions'
       }),
     );
 
-    expect(studyHtml).toContain('Pin Check Quiz (1/4)');
+    expect(studyHtml).toContain(`Pin Check Quiz (1/${noaa.pins.length})`);
     expect(studyHtml).toContain('ASL Flashcards (1/');
     expect(studyHtml).toContain('<progress');
     expect(studyHtml).not.toContain('style=');
