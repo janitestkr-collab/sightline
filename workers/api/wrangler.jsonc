@@ -1,6 +1,6 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "sightline-api",
+  "name": "sightline",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-01",
   "compatibility_flags": ["nodejs_compat"],
@@ -37,7 +37,7 @@
   ],
   "vars": {
     "SIGN_SPEAK_API_BASE": "https://api.sign-speak.com/v1",
-    "ALLOWED_ORIGINS": "*",
+    "ALLOWED_ORIGINS": "https://sightline.quiet-ledger-27a12e8884b5.workers.dev",
     "JUDGING_START_DAY_UTC": "2027-01-01",
     "JUDGING_END_DAY_UTC": "2027-01-05"
   }
