@@ -41,8 +41,15 @@ export interface WhipDataChannelLike {
   close(): void;
 }
 
+export interface WhipRtpSenderLike {
+  readonly track: { readonly kind: string } | null;
+  replaceTrack(withTrack: MediaStreamTrack | null): Promise<void>;
+}
+
 export interface WhipTransceiverLike {
   readonly mid: string | null;
+  direction?: RTCRtpTransceiverDirection;
+  readonly sender?: WhipRtpSenderLike;
   readonly receiver: { readonly track: { readonly kind: string } | null };
 }
 
@@ -56,6 +63,7 @@ export interface WhipPeerConnectionLike {
     init?: RTCRtpTransceiverInit
   ): WhipTransceiverLike;
   getTransceivers(): readonly WhipTransceiverLike[];
+  getSenders?(): readonly WhipRtpSenderLike[];
   createOffer(): Promise<RTCSessionDescriptionInit>;
   setLocalDescription(description: RTCSessionDescriptionInit): Promise<void>;
   setRemoteDescription(description: RTCSessionDescriptionInit): Promise<void>;
@@ -242,7 +250,6 @@ export class WhipClient {
   private readonly callsUrl: string;
   private readonly retryDelayMs: number;
   private readonly fetchFn: FetchLike;
-  private readonly sendBeaconFn: SendBeaconLike | null;
   private readonly peerConnectionFactory: (config: RTCConfiguration) => WhipPeerConnectionLike;
   private readonly windowTarget: WindowLifecycleTargetLike | null;
   private readonly byokKeyProvider?: ByokKeyProvider;
@@ -253,6 +260,9 @@ export class WhipClient {
 
   private pc: WhipPeerConnectionLike | null = null;
   private dataChannel: WhipDataChannelLike | null = null;
+  private audioSender: WhipRtpSenderLike | null = null;
+  private videoSender: WhipRtpSenderLike | null = null;
+  private videoTransceiver: WhipTransceiverLike | null = null;
   private clientSecret: string | null = null;
   private sessionLeaseId: string | null = null;
   private callUrl: string | null = null;
@@ -286,27 +296,23 @@ export class WhipClient {
       }).catch(() => {});
     }
 
-    if (sessionLeaseId && callId) {
+    if (sessionLeaseId) {
       const payload: RealtimeHangupRequest = {
         sessionLeaseId,
-        callId,
+        ...(callId ? { callId } : {}),
         reportedInputSeconds: this.reportedInputSeconds,
         reportedSlgSeconds: this.reportedSlgSeconds,
       };
       const hangupUrl = `${this.apiBaseUrl}/api/realtime/hangup`;
-      const serialized = JSON.stringify(payload);
-      const sent = this.sendBeaconFn ? this.sendBeaconFn(hangupUrl, serialized) : false;
-      if (!sent) {
-        void this.fetchFn(hangupUrl, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            ...buildOptionalByokHeaders(this.byokKeyProvider),
-          },
-          body: serialized,
-          keepalive: true,
-        }).catch(() => {});
-      }
+      void this.fetchFn(hangupUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...buildOptionalByokHeaders(this.byokKeyProvider),
+        },
+        body: JSON.stringify(payload),
+        keepalive: true,
+      }).catch(() => {});
     }
 
     this.closePeerResources();
@@ -318,11 +324,6 @@ export class WhipClient {
     this.callsUrl = options.callsUrl ?? SIGN_SPEAK_REALTIME_CALLS_URL;
     this.retryDelayMs = options.retryDelayMs ?? DEFAULT_WHIP_RETRY_DELAY_MS;
     this.fetchFn = options.fetchFn ?? ((input, init) => fetch(input, init));
-    this.sendBeaconFn =
-      options.sendBeaconFn ??
-      (typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function"
-        ? (url, data) => navigator.sendBeacon(url, data)
-        : null);
     this.peerConnectionFactory =
       options.peerConnectionFactory ??
       ((config) => new RTCPeerConnection(config) as unknown as WhipPeerConnectionLike);
@@ -352,6 +353,13 @@ export class WhipClient {
     this.reportedInputSeconds = 0;
     this.reportedSlgSeconds = 0;
     this.idleTimeoutMs = (session.idleTimeoutSec || DEFAULT_IDLE_TIMEOUT_SEC) * 1000;
+    this.audioSender = null;
+    this.videoSender = null;
+    this.videoTransceiver = null;
+
+    // Attach pagehide guard immediately after storing sessionLeaseId so closing the tab
+    // mid-WHIP-offer still releases the lease even when callId is null.
+    this.attachPageHideGuard();
 
     const pc = this.peerConnectionFactory({
       iceServers: [...session.iceServers],
@@ -371,9 +379,20 @@ export class WhipClient {
     // 2. Strict INVARIANT: Audio media section MUST strictly precede Video in SDP
     if (media.micTrack) {
       const streams = createMediaStreamSafe(media.micTrack);
-      pc.addTrack(media.micTrack, ...streams);
+      const addedSender = pc.addTrack(media.micTrack, ...streams);
+      if (
+        addedSender &&
+        typeof addedSender === "object" &&
+        "replaceTrack" in addedSender &&
+        typeof (addedSender as WhipRtpSenderLike).replaceTrack === "function"
+      ) {
+        this.audioSender = addedSender as WhipRtpSenderLike;
+      }
     } else {
-      pc.addTransceiver("audio", { direction: "sendonly" });
+      const audioTx = pc.addTransceiver("audio", { direction: "sendonly" });
+      if (audioTx?.sender) {
+        this.audioSender = audioTx.sender;
+      }
     }
 
     // 3. Video transceiver second (sendrecv when SLG active so incoming slg.3 track arrives on ontrack)
@@ -381,12 +400,20 @@ export class WhipClient {
     const slgEnabled = modalities.includes("slg");
     if (media.videoTrack) {
       const streams = createMediaStreamSafe(media.videoTrack);
-      pc.addTransceiver(media.videoTrack, {
+      const videoTx = pc.addTransceiver(media.videoTrack, {
         direction: slgEnabled ? "sendrecv" : "sendonly",
         streams,
       });
+      this.videoTransceiver = videoTx ?? null;
+      if (videoTx?.sender) {
+        this.videoSender = videoTx.sender;
+      }
     } else if (slgEnabled) {
-      pc.addTransceiver("video", { direction: "recvonly" });
+      const videoTx = pc.addTransceiver("video", { direction: "recvonly" });
+      this.videoTransceiver = videoTx ?? null;
+      if (videoTx?.sender) {
+        this.videoSender = videoTx.sender;
+      }
     }
 
     pc.ontrack = (event) => {
@@ -568,6 +595,43 @@ export class WhipClient {
     }
   }
 
+  private findOutgoingSender(kind: "audio" | "video"): WhipRtpSenderLike | null {
+    const cached = kind === "audio" ? this.audioSender : this.videoSender;
+    if (cached) return cached;
+    if (!this.pc) return null;
+
+    if (typeof this.pc.getSenders === "function") {
+      const sender = this.pc.getSenders().find((s) => s.track?.kind === kind);
+      if (sender) return sender;
+    }
+
+    const tx = this.pc
+      .getTransceivers()
+      .find((t) => (t.sender?.track?.kind ?? t.receiver?.track?.kind) === kind && Boolean(t.sender));
+    return tx?.sender ?? null;
+  }
+
+  public async replaceOutgoingVideoTrack(track: MediaStreamTrack | null): Promise<boolean> {
+    if (this.closed || !this.pc) return false;
+    const sender = this.findOutgoingSender("video");
+    if (!sender) return false;
+    if (track && this.videoTransceiver && this.videoTransceiver.direction === "recvonly") {
+      this.videoTransceiver.direction = "sendrecv";
+    }
+    await sender.replaceTrack(track);
+    this.noteActivity();
+    return true;
+  }
+
+  public async replaceOutgoingAudioTrack(track: MediaStreamTrack | null): Promise<boolean> {
+    if (this.closed || !this.pc) return false;
+    const sender = this.findOutgoingSender("audio");
+    if (!sender) return false;
+    await sender.replaceTrack(track);
+    this.noteActivity();
+    return true;
+  }
+
   public sendEvent(payload: RealtimeClientEventPayload): RealtimeClientEvent {
     if (this.closed || !this.dataChannel || this.dataChannel.readyState !== "open") {
       throw new WhipError("Data channel sign-speak-events is not open.", {
@@ -635,6 +699,10 @@ export class WhipClient {
   }
 
   private closePeerResources(): void {
+    this.detachPageHideGuard();
+    this.audioSender = null;
+    this.videoSender = null;
+    this.videoTransceiver = null;
     try {
       this.dataChannel?.close();
     } catch {
@@ -676,10 +744,10 @@ export class WhipClient {
       );
     }
 
-    if (sessionLeaseId && callId) {
+    if (sessionLeaseId) {
       const payload: RealtimeHangupRequest = {
         sessionLeaseId,
-        callId,
+        ...(callId ? { callId } : {}),
         reportedInputSeconds: this.reportedInputSeconds,
         reportedSlgSeconds: this.reportedSlgSeconds,
       };

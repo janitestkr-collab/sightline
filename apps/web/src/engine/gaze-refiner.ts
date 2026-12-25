@@ -324,12 +324,28 @@ export class GazeRefiner {
     }
 
     const uploadedFile = (await fileRes.json()) as FileUploadResponse;
-    if (!isByok && uploadedFile.durationSec > MAX_DEMO_DURATION_SEC) {
-      throw new GazeRefinerError(
-        `Demo-key clip duration (${uploadedFile.durationSec.toFixed(1)}s) exceeds 60s limit.`,
-        413,
-        "demo_duration_exceeded"
-      );
+    const verifiedDuration =
+      typeof uploadedFile.durationSec === "number" &&
+      Number.isFinite(uploadedFile.durationSec) &&
+      uploadedFile.durationSec > 0
+        ? uploadedFile.durationSec
+        : null;
+
+    if (!isByok) {
+      if (verifiedDuration === null) {
+        throw new GazeRefinerError(
+          "Demo-key clip duration could not be verified; upload a valid clip under 60s or provide a BYOK key.",
+          413,
+          "demo_duration_unverified"
+        );
+      }
+      if (verifiedDuration > MAX_DEMO_DURATION_SEC) {
+        throw new GazeRefinerError(
+          `Demo-key clip duration (${verifiedDuration.toFixed(1)}s) exceeds 60s limit.`,
+          413,
+          "demo_duration_exceeded"
+        );
+      }
     }
 
     const createPayload: TranslationCreateRequest = {
@@ -337,6 +353,7 @@ export class GazeRefiner {
       hint: request.glossaryHint?.slice(0, 450),
       responseFormat: request.responseFormat ?? "json",
       idempotencyKey: request.idempotencyKey ?? createIdempotencyKey(),
+      ...(verifiedDuration !== null ? { durationSec: verifiedDuration } : {}),
     };
 
     const createRes = await this.fetchFn(`${this.apiBaseUrl}/api/translations`, {

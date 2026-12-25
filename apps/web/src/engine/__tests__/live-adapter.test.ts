@@ -1,0 +1,475 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  SyntheticDoubleHeightPreviewSource,
+  computeBottomAnchoredPortraitAlpha,
+  computeDarkCurtainMatteAlpha,
+  computePreviewSourceCrop,
+  createSightlineLiveAdapter,
+  deriveClipFilename,
+} from '../live-adapter';
+import type { SampleStreamController, SampleStreamControllerOptions } from '../sample-stream';
+import type { RealtimeClientEventPayload, RealtimeSessionResponse } from '../types';
+import type { WhipClient, WhipClientOptions } from '../whip-client';
+
+function createMintedResponse(overrides: Partial<RealtimeSessionResponse> = {}): RealtimeSessionResponse {
+  return {
+    clientSecret: 's8k_cs_live_secret_123456',
+    expiresAt: 1796161130,
+    iceServers: [{ urls: 'stun:stun.cloudflare.com:3478' }],
+    maxDurationSec: 120,
+    idleTimeoutSec: 60,
+    sessionLeaseId: 'lease_live_99',
+    lockedConfig: {
+      modalities: ['slr', 'slg', 'asr'],
+      slr: {
+        model: 'iris.5.glance',
+        fps: 30,
+        continuous: true,
+        eagerness: 'balanced',
+        interim: { model: 'iris.5.glimpse', rate_hz: 3 },
+        sign_activity_detection: { enabled: true, autotrigger: true },
+      },
+      slg: {
+        model: 'slg.3.md',
+        avatar: 'v2-subject-1',
+        quality: 'fast',
+        fps: 20,
+        discourse_management: true,
+        background: 'transparent',
+      },
+      asr: {
+        model: 'asr.1',
+        hint: 'NOAA, NWS',
+      },
+    },
+    budget: { ipCreditsUsed: 0.2, ipCreditsCap: 10, mode: 'demo' },
+    betaMode: { continuous: true, sad: true },
+    ...overrides,
+  };
+}
+
+function createMockHarness(minted: RealtimeSessionResponse = createMintedResponse()) {
+  const sentEvents: RealtimeClientEventPayload[] = [];
+  let whipOpts: WhipClientOptions | null = null;
+  let sampleOpts: SampleStreamControllerOptions | null = null;
+
+  const replaceOutgoingVideoTrack = vi.fn(async () => true);
+  const replaceOutgoingAudioTrack = vi.fn(async () => true);
+  const whipHangup = vi.fn(async () => {});
+  const whipConnect = vi.fn(async () => ({
+    callId: 'call_live_1',
+    callUrl: 'https://api.sign-speak.com/v1/realtime/calls/call_live_1',
+    sessionLeaseId: minted.sessionLeaseId,
+    serverKillAt: Date.now() + 125_000,
+    dataChannel: {
+      label: 'sign-speak-events',
+      readyState: 'open',
+      onmessage: null,
+      onopen: null,
+      onclose: null,
+      onerror: null,
+      send: vi.fn(),
+      close: vi.fn(),
+    },
+  }));
+
+  const samplePlay = vi.fn(async () => {});
+  const samplePause = vi.fn();
+  const sampleDispose = vi.fn(async () => {});
+  const sampleVideoTrack = { kind: 'video', id: 'sample_v', readyState: 'live' } as unknown as MediaStreamTrack;
+  const sampleAudioTrack = { kind: 'audio', id: 'sample_silent_a', readyState: 'live' } as unknown as MediaStreamTrack;
+  const sampleStream = {
+    getVideoTracks: () => [sampleVideoTrack],
+    getAudioTracks: () => [],
+  } as unknown as MediaStream;
+
+  const recorderStop = vi.fn(async () => new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'video/webm;codecs=vp8' }));
+  const recorderCancel = vi.fn();
+  const createClipRecorder = vi.fn(() => ({
+    stop: recorderStop,
+    cancel: recorderCancel,
+  }));
+
+  const fetchCalls: Array<{ url: string; init: RequestInit }> = [];
+  const fetchFn = vi.fn(async (input: string | URL | Request, init: RequestInit = {}) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    fetchCalls.push({ url, init });
+
+    if (url.endsWith('/api/usage-summary')) {
+      return new Response(
+        JSON.stringify({
+          signSpeakKeyConfigured: true,
+          demoWindow: { dailyCapCr: 64, dailyUsedCr: 0, ipCapCr: 10, ipUsedCr: 0, activeSessions: 0, maxSessions: 2 },
+          accountRolling30d: { inputSecondsUsed: 0, inputSecondsCap: 36000, creditsUsed: 0, creditsBudget: 400 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+
+    if (url.endsWith('/api/realtime/session')) {
+      return new Response(JSON.stringify(minted), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    if (url.endsWith('/api/files')) {
+      return new Response(
+        JSON.stringify({ fileId: 'file_live_clip', status: 'ready', durationSec: 12.4, mimeType: 'video/webm' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+
+    if (url.endsWith('/api/translations') && init.method === 'POST') {
+      return new Response(
+        JSON.stringify({
+          id: 'slrtx_live_1',
+          status: 'completed',
+          model: 'iris.5.gaze',
+          text: 'Can you see lightning from 10 miles away?',
+          segments: [{ id: 'seg_live_gaze_1', start: 0.9, end: 7.3, text: 'Can you see lightning from 10 miles away?' }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+
+    return new Response('{}', { status: 404 });
+  });
+
+  const adapter = createSightlineLiveAdapter({
+    apiBaseUrl: 'https://api.sightline.test',
+    fetchFn: fetchFn as unknown as typeof fetch,
+    disconnectGraceMs: 250,
+    createWhipClient: (opts) => {
+      whipOpts = opts;
+      return {
+        connect: whipConnect,
+        hangup: whipHangup,
+        updateUsageTelemetry: vi.fn(),
+        replaceOutgoingVideoTrack,
+        replaceOutgoingAudioTrack,
+        sendEvent: vi.fn((payload: RealtimeClientEventPayload) => {
+          sentEvents.push(payload);
+          return { ...payload, event_id: `evt_${sentEvents.length}` };
+        }),
+      } as unknown as WhipClient;
+    },
+    createSampleStreamController: (opts) => {
+      sampleOpts = opts;
+      return {
+        prepare: vi.fn(async (sampleUrl: string) => ({
+          sampleUrl,
+          width: 640,
+          height: 480,
+          fps: 30,
+          videoTrack: sampleVideoTrack,
+          audioTrack: sampleAudioTrack,
+          stream: sampleStream,
+          videoElement: {} as unknown,
+        })),
+        play: samplePlay,
+        pause: samplePause,
+        dispose: sampleDispose,
+      } as unknown as SampleStreamController;
+    },
+    createClipRecorder,
+  });
+
+  return {
+    adapter,
+    sentEvents,
+    fetchCalls,
+    samplePlay,
+    samplePause,
+    recorderStop,
+    createClipRecorder,
+    replaceOutgoingVideoTrack,
+    replaceOutgoingAudioTrack,
+    whipHangup,
+    emitServerEvent(event: Record<string, unknown>) {
+      whipOpts?.onMessage?.(JSON.stringify(event));
+    },
+    emitConnectionState(state: string) {
+      whipOpts?.onConnectionStateChange?.(state);
+    },
+    emitSampleEnded() {
+      sampleOpts?.onEnded?.();
+    },
+  };
+}
+
+describe('live-adapter P0-1, P0-2, P1-2, P1-9, P2-5 WebRTC choreography', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('defers SampleStreamController.play() until session.admitted, emits asr.mute + initial slg.render + slr.start, and wires onEnded -> slr.stop', async () => {
+    const h = createMockHarness();
+    const patches: Array<Record<string, unknown>> = [];
+
+    await h.adapter.startRealtimeSession(
+      {
+        avatar: 'v2-subject-1',
+        slgBackground: 'transparent',
+        asrHint: 'NOAA, NWS',
+        videoSource: 'sample',
+        sampleVideoUrl: '/samples/noaa-lightning-asl-18s.mp4',
+        modalities: ['slr', 'slg', 'asr'],
+        initialScript: 'Negative charge steps downward toward the ground.',
+      } as Parameters<typeof h.adapter.startRealtimeSession>[0],
+      { onState: (p) => patches.push(p as Record<string, unknown>) },
+    );
+
+    // Strictly deferred BEFORE session.admitted
+    expect(h.samplePlay).not.toHaveBeenCalled();
+    expect(h.sentEvents).toEqual([]);
+
+    // Waiting room does NOT trigger sample playback or SLR/SLG commands
+    h.emitServerEvent({ type: 'session.waiting', queue_position: 2 });
+    expect(h.samplePlay).not.toHaveBeenCalled();
+    expect(h.sentEvents).toEqual([]);
+
+    // Upon session.admitted: asr.mute (no mic), initial slg.render, slr.start, and sample play
+    h.emitServerEvent({ type: 'session.admitted', session: { id: 'call_live_1' } });
+    expect(h.samplePlay).toHaveBeenCalledTimes(1);
+    expect(h.sentEvents).toEqual([
+      { type: 'asr.mute' },
+      { type: 'slg.render', text: 'Negative charge steps downward toward the ground.' },
+      { type: 'slr.start' },
+    ]);
+
+    // When 18s sample ends -> slr.stop emitted cleanly
+    h.emitSampleEnded();
+    expect(h.sentEvents[h.sentEvents.length - 1]).toEqual({ type: 'slr.stop' });
+
+    // Manual signing overrides work on returned adapter object
+    await h.adapter.startManualSigning();
+    await h.adapter.stopManualSigning();
+    expect(h.sentEvents.slice(-2)).toEqual([{ type: 'slr.start' }, { type: 'slr.stop' }]);
+
+    await h.adapter.stopRealtimeSession();
+  });
+
+  it('emits slr.start on admission in webcam mode when betaMode.sad is false, wires replaceVideoTrack + attachAudioTrack, and pipes asr.transcript.done to slg.render', async () => {
+    const mintedNoSad = createMintedResponse({ betaMode: { continuous: true, sad: false } });
+    const h = createMockHarness(mintedNoSad);
+
+    const camTrack = { kind: 'video', id: 'cam_1', readyState: 'live' } as unknown as MediaStreamTrack;
+    const camStream = {
+      getVideoTracks: () => [camTrack],
+      getAudioTracks: () => [],
+    } as unknown as MediaStream;
+
+    await h.adapter.startRealtimeSession(
+      {
+        avatar: 'v2-subject-1',
+        slgBackground: 'transparent',
+        asrHint: 'NOAA',
+        videoSource: 'webcam',
+        webcamStream: camStream,
+        modalities: ['slr', 'slg', 'asr'],
+      },
+      { onState: vi.fn() },
+    );
+
+    h.emitServerEvent({ type: 'session.admitted', session: { id: 'call_live_1' } });
+    expect(h.sentEvents).toEqual([{ type: 'asr.mute' }, { type: 'slr.start' }]);
+
+    // Attach real user mic -> replaceOutgoingAudioTrack + asr.unmute
+    const micTrack = { kind: 'audio', id: 'mic_1', readyState: 'live' } as unknown as MediaStreamTrack;
+    await h.adapter.attachAudioTrack(micTrack);
+    expect(h.replaceOutgoingAudioTrack).toHaveBeenCalledWith(micTrack);
+    expect(h.sentEvents[h.sentEvents.length - 1]).toEqual({ type: 'asr.unmute' });
+
+    // Live asr.transcript.done automatically pipes spoken reply into SLG.3 transparent avatar
+    h.emitServerEvent({
+      type: 'asr.transcript.done',
+      item_id: 'asr_item_1',
+      text: 'Move indoors immediately when you see lightning.',
+      segments: [{ id: 'seg_asr_1', start: 0, end: 2.5, text: 'Move indoors immediately when you see lightning.' }],
+    });
+    expect(h.sentEvents[h.sentEvents.length - 1]).toEqual({
+      type: 'slg.render',
+      text: 'Move indoors immediately when you see lightning.',
+    });
+
+    // Replace outgoing video track mid-session
+    const camTrack2 = { kind: 'video', id: 'cam_2', readyState: 'live' } as unknown as MediaStreamTrack;
+    await h.adapter.replaceVideoTrack(camTrack2);
+    expect(h.replaceOutgoingVideoTrack).toHaveBeenCalledWith(camTrack2);
+
+    // Detach mic -> replaceOutgoingAudioTrack(null) + asr.mute
+    await h.adapter.attachAudioTrack(null);
+    expect(h.replaceOutgoingAudioTrack).toHaveBeenLastCalledWith(null);
+    expect(h.sentEvents[h.sentEvents.length - 1]).toEqual({ type: 'asr.mute' });
+
+    await h.adapter.stopRealtimeSession();
+  });
+
+  it('harvests live clipRecorder blob with .webm filename before sample fallback during refineWithGaze', async () => {
+    const h = createMockHarness();
+    const camTrack = { kind: 'video', id: 'cam_1', readyState: 'live' } as unknown as MediaStreamTrack;
+    const camStream = {
+      getVideoTracks: () => [camTrack],
+      getAudioTracks: () => [],
+    } as unknown as MediaStream;
+
+    await h.adapter.startRealtimeSession(
+      {
+        avatar: 'v2-subject-1',
+        slgBackground: 'transparent',
+        asrHint: 'NOAA',
+        videoSource: 'webcam',
+        webcamStream: camStream,
+        modalities: ['slr', 'slg', 'asr'],
+      },
+      { onState: vi.fn() },
+    );
+
+    const refined = await h.adapter.refineWithGaze({
+      sampleVideoUrl: '/samples/noaa-lightning-asl-18s.mp4',
+      hint: 'NOAA',
+      fallbackDraft: 'Can you see lightning?',
+    });
+
+    expect(h.recorderStop).toHaveBeenCalledTimes(1);
+    expect(refined.origin).toBe('live_api');
+    // Must NOT have fetched the sample MP4 because live webcam recorder yielded a real clip
+    expect(h.fetchCalls.some((c) => c.url.includes('/samples/noaa-lightning-asl-18s.mp4'))).toBe(false);
+
+    // Verify FormData filename used .webm matching video/webm recorder blob
+    const fileUpload = h.fetchCalls.find((c) => c.url.endsWith('/api/files'));
+    expect(fileUpload).toBeDefined();
+    const uploadedFile = (fileUpload?.init.body as FormData).get('file') as File;
+    expect(uploadedFile.name).toBe('sightline-clip.webm');
+
+    // Also verify deriveClipFilename handles both webm and mp4
+    expect(deriveClipFilename(new Blob([], { type: 'video/webm;codecs=vp8' }))).toBe('sightline-clip.webm');
+    expect(deriveClipFilename(new Blob([], { type: 'video/mp4' }))).toBe('sightline-clip.mp4');
+    expect(deriveClipFilename(new Blob([], { type: '' }), '/samples/noaa-lightning-asl-18s.mp4')).toBe('sightline-clip.mp4');
+
+    await h.adapter.stopRealtimeSession();
+  });
+
+  it('wires onConnectionStateChange for disconnected grace recovery and failed WebRTC error transitions', async () => {
+    const h = createMockHarness();
+    const patches: Array<Record<string, unknown>> = [];
+
+    await h.adapter.startRealtimeSession(
+      {
+        avatar: 'v2-subject-1',
+        slgBackground: 'transparent',
+        asrHint: 'NOAA',
+        videoSource: 'sample',
+        sampleVideoUrl: '/samples/noaa-lightning-asl-18s.mp4',
+        modalities: ['slr', 'slg'],
+      },
+      { onState: (p) => patches.push(p as Record<string, unknown>) },
+    );
+
+    // Transient disconnect followed by connected recovery clears error timer
+    h.emitConnectionState('disconnected');
+    expect(patches[patches.length - 1]?.statusMessage).toMatch(/recovery/i);
+    h.emitConnectionState('connected');
+    await vi.advanceTimersByTimeAsync(500);
+    expect(patches.some((p) => p.phase === 'error')).toBe(false);
+
+    // Sustained disconnect past grace timeout transitions cleanly to error state
+    h.emitConnectionState('disconnected');
+    await vi.advanceTimersByTimeAsync(300);
+    expect(patches[patches.length - 1]?.phase).toBe('error');
+    expect(patches[patches.length - 1]?.errorMessage).toMatch(/dropped/i);
+  });
+});
+
+describe('F3 clean preview crop, bottom-anchored dark-curtain key, and prefers-reduced-motion pause', () => {
+  it('crops NOAA strictly clear of right-side burned-in broadcast text/graphics with bottom-anchored aspect preservation', () => {
+    const crop = computePreviewSourceCrop(640, 480, 480, 360, 'noaa');
+    expect(crop.sx).toBeGreaterThanOrEqual(0);
+    expect(crop.sw).toBeLessThanOrEqual(Math.round(640 * 0.42));
+    // NOAA right-side yellow diamond & burned-in text begin at >= 0.60*vw (384px)
+    expect(crop.sx + crop.sw).toBeLessThan(640 * 0.59);
+    // Bottom-anchored cleanly on stage floor
+    expect(crop.dy + crop.dh).toBe(360);
+  });
+
+  it('keys dark navy curtain pixels to transparent while preserving warm skin, gray sweater, and flush bottom anchor', () => {
+    // Dark pleated navy curtain -> transparent
+    expect(computeDarkCurtainMatteAlpha(18, 19, 34, 240, 180, 75, 405)).toBe(0);
+    // Outside cropped signer column -> transparent
+    expect(computeDarkCurtainMatteAlpha(200, 180, 160, 20, 180, 75, 405)).toBe(0);
+    // Signer warm skin tone -> opaque
+    expect(computeDarkCurtainMatteAlpha(156, 108, 86, 240, 180, 75, 405)).toBe(1);
+    // Signer gray sweater right at bottom stage floor -> fully anchored (1.0, never floating oval fade!)
+    expect(computeDarkCurtainMatteAlpha(148, 148, 146, 240, 359, 75, 405)).toBe(1);
+
+    // Center portrait matte also stays flush at bottom center (y = height - 1)
+    expect(computeBottomAnchoredPortraitAlpha(240, 359, 480, 360)).toBe(1);
+    // Top-left outer corner outside rounded corner -> 0
+    expect(computeBottomAnchoredPortraitAlpha(0, 0, 480, 360)).toBe(0);
+  });
+
+  it('pauses SyntheticDoubleHeightPreviewSource rAF loop when prefers-reduced-motion: reduce is active', () => {
+    const origDocument = globalThis.document;
+    const origWindow = globalThis.window;
+    const origRaf = globalThis.requestAnimationFrame;
+
+    const rafSpy = vi.fn(() => 1);
+    const fakeCtx = {
+      clearRect: vi.fn(),
+      fillRect: vi.fn(),
+      drawImage: vi.fn(),
+      createImageData: vi.fn((w: number, h: number) => ({
+        width: w,
+        height: h,
+        data: new Uint8ClampedArray(w * h * 4),
+      })),
+      putImageData: vi.fn(),
+    };
+
+    const listeners = new Map<string, Array<(ev: unknown) => void>>();
+    const mockMql = {
+      matches: true,
+      media: '(prefers-reduced-motion: reduce)',
+      addEventListener: vi.fn((type: string, cb: (ev: unknown) => void) => {
+        listeners.set(type, [...(listeners.get(type) ?? []), cb]);
+      }),
+      removeEventListener: vi.fn(),
+    };
+
+    (globalThis as unknown as { document: unknown }).document = {
+      visibilityState: 'visible',
+      createElement: () => ({
+        width: 0,
+        height: 0,
+        getContext: () => fakeCtx,
+      }),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    (globalThis as unknown as { window: unknown }).window = {
+      matchMedia: vi.fn(() => mockMql),
+    };
+    (globalThis as unknown as { requestAnimationFrame: unknown }).requestAnimationFrame = rafSpy;
+
+    try {
+      const preview = new SyntheticDoubleHeightPreviewSource();
+      const onFrame = vi.fn();
+      preview.start(onFrame);
+
+      // Frame 0 renders statically so stage is never blank, while rAF loop stays paused
+      expect(onFrame).toHaveBeenCalledTimes(1);
+      expect(rafSpy).not.toHaveBeenCalled();
+
+      preview.dispose();
+    } finally {
+      (globalThis as unknown as { document: unknown }).document = origDocument;
+      (globalThis as unknown as { window: unknown }).window = origWindow;
+      (globalThis as unknown as { requestAnimationFrame: unknown }).requestAnimationFrame = origRaf;
+    }
+  });
+});

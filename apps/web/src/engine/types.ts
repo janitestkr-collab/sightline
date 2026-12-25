@@ -107,6 +107,10 @@ export interface RealtimeSessionResponse {
   readonly sessionLeaseId: string;
   readonly lockedConfig: LockedRealtimeConfig;
   readonly budget: BudgetSnapshot;
+  readonly betaMode?: {
+    readonly continuous: boolean;
+    readonly sad: boolean;
+  };
 }
 
 export interface RealtimeRegisterRequest {
@@ -121,7 +125,7 @@ export interface RealtimeRegisterResponse {
 
 export interface RealtimeHangupRequest {
   readonly sessionLeaseId: string;
-  readonly callId: string;
+  readonly callId?: string;
   readonly reportedInputSeconds: number;
   readonly reportedSlgSeconds: number;
 }
@@ -133,8 +137,8 @@ export interface RealtimeHangupResponse {
 export interface FileUploadResponse {
   readonly fileId: string;
   readonly status: "ready";
-  readonly durationSec: number;
-  readonly mimeType: string;
+  readonly durationSec: number | null;
+  readonly mimeType: string | null;
 }
 
 export type TranslationStatus =
@@ -156,6 +160,7 @@ export interface TranslationCreateRequest {
   readonly hint?: string;
   readonly responseFormat?: "json" | "vtt";
   readonly idempotencyKey: string;
+  readonly durationSec?: number;
 }
 
 export interface TranslationJobResponse {
@@ -469,6 +474,7 @@ export interface AlphaShaderParams {
   readonly alphaHigh: number;
   readonly stageBg: StageSurfaceHex;
   readonly despillStrength: number;
+  readonly solidBacking?: boolean;
 }
 
 export interface CompositorMetrics {
@@ -553,7 +559,7 @@ export interface KaraokeTimeline {
   readonly durationSec: number;
 }
 
-export type ArtifactKind = "png" | "jpg" | "svg" | "pdf";
+export type ArtifactKind = "png" | "jpg" | "webp" | "svg" | "pdf";
 
 export interface LoadedArtifact {
   readonly kind: ArtifactKind;

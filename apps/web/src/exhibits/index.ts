@@ -29,18 +29,20 @@ export const BUILTIN_EXHIBITS: ExhibitAsset[] = [
       '30-30 Rule',
       'Visual Weather Alert',
     ],
-    sampleDraftText: 'NEGATIVE CHARGE STEP DOWN GROUND WATCH FLASH ALERT',
-    sampleRefinedText: 'Negative charge steps downward toward the ground as visual weather alerts guide everyone indoors.',
+    sampleDraftText:
+      'Can you see lightning from 10 miles away? Lightning can strike far from the storm, so head inside an enclosed building.',
+    sampleRefinedText:
+      'Can you see lightning from 10 miles away? Lightning can strike up to 10 miles from a thunderstorm, so move inside an enclosed building.',
     sampleSegments: [
       {
         id: 'seg_noaa_01',
-        text: 'Negative charge steps downward toward the ground as visual weather alerts guide everyone indoors.',
+        text: 'Can you see lightning from 10 miles away? Lightning can strike up to 10 miles from a thunderstorm, so move inside an enclosed building.',
         state: 'final',
         source: 'slr_realtime',
-        feedbackEligible: true,
-        startSec: 0.4,
-        endSec: 5.2,
-        confidence: 0.89,
+        feedbackEligible: false,
+        startSec: 0.933,
+        endSec: 7.3,
+        confidence: 0.95,
       },
     ],
     pins: [
@@ -125,15 +127,17 @@ export const BUILTIN_EXHIBITS: ExhibitAsset[] = [
       'Leah Katz-Hernandez',
       'Resolute Desk',
     ],
-    sampleDraftText: 'WELCOME WEST WING TOUR RECEPTION DESK OVAL OFFICE NEAR',
-    sampleRefinedText: 'Welcome to the West Wing tour, beginning at the reception desk just steps from the Oval Office.',
+    sampleDraftText:
+      'Welcome to the West Wing tour, starting at the reception desk right near the Oval Office.',
+    sampleRefinedText:
+      'Welcome to the West Wing tour, beginning at the reception desk just steps from the Oval Office.',
     sampleSegments: [
       {
         id: 'seg_westwing_01',
         text: 'Welcome to the West Wing tour, beginning at the reception desk just steps from the Oval Office.',
         state: 'final',
         source: 'slr_realtime',
-        feedbackEligible: true,
+        feedbackEligible: false,
         startSec: 0.3,
         endSec: 5.1,
         confidence: 0.91,
@@ -222,15 +226,17 @@ export const BUILTIN_EXHIBITS: ExhibitAsset[] = [
       'Tom Harkin',
       'U.S. Senate',
     ],
-    sampleDraftText: 'TODAY PROUD DAY SIGN BROTHER FRANK ADA PASS SENATE',
-    sampleRefinedText: 'Today is a proud day to sign directly to my brother Frank as the Americans with Disabilities Act passes the Senate.',
+    sampleDraftText:
+      'Today is a proud day to sign directly to my brother Frank as the ADA bill passes the Senate.',
+    sampleRefinedText:
+      'Today is a proud day to sign directly to my brother Frank as the Americans with Disabilities Act passes the Senate.',
     sampleSegments: [
       {
         id: 'seg_ada_01',
         text: 'Today is a proud day to sign directly to my brother Frank as the Americans with Disabilities Act passes the Senate.',
         state: 'final',
         source: 'slr_realtime',
-        feedbackEligible: true,
+        feedbackEligible: false,
         startSec: 0.4,
         endSec: 5.8,
         confidence: 0.90,

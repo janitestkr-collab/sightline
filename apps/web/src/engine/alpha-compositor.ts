@@ -39,6 +39,7 @@ uniform float u_alphaLow;
 uniform float u_alphaHigh;
 uniform vec3 u_stageBg;
 uniform float u_despillStrength;
+uniform float u_solidBacking;
 
 out vec4 fragColor;
 
@@ -55,7 +56,12 @@ void main() {
   float edgeFactor = (1.0 - alpha) * smoothstep(0.02, 0.55, alpha);
   vec3 cleanRgb = mix(rgb, mix(rgb, u_stageBg, 0.35), edgeFactor * u_despillStrength);
 
-  fragColor = vec4(cleanRgb * alpha, alpha);
+  if (u_solidBacking > 0.5) {
+    vec3 solidRgb = mix(u_stageBg, cleanRgb, alpha);
+    fragColor = vec4(solidRgb, 1.0);
+  } else {
+    fragColor = vec4(cleanRgb * alpha, alpha);
+  }
 }
 `;
 
@@ -201,18 +207,31 @@ export function compositeDoubleHeightPixel(
 
   const rawAlpha = matte[0] * 0.299 + matte[1] * 0.587 + matte[2] * 0.114;
   const alpha = smoothstep(alphaLow, alphaHigh, rawAlpha);
+  const stageRgb = hexToNormalizedRgb(stageBg);
+  const solidBacking = Boolean(params.solidBacking);
 
   if (alpha <= 0) {
+    if (solidBacking) {
+      return [stageRgb[0], stageRgb[1], stageRgb[2], 1];
+    }
     return [0, 0, 0, 0];
   }
 
-  const stageRgb = hexToNormalizedRgb(stageBg);
   const edgeFactor = (1 - alpha) * smoothstep(0.02, 0.55, alpha);
   const blend = edgeFactor * despillStrength;
 
   const cleanR = rgb[0] + ((rgb[0] + (stageRgb[0] - rgb[0]) * 0.35) - rgb[0]) * blend;
   const cleanG = rgb[1] + ((rgb[1] + (stageRgb[1] - rgb[1]) * 0.35) - rgb[1]) * blend;
   const cleanB = rgb[2] + ((rgb[2] + (stageRgb[2] - rgb[2]) * 0.35) - rgb[2]) * blend;
+
+  if (solidBacking) {
+    return [
+      stageRgb[0] * (1 - alpha) + cleanR * alpha,
+      stageRgb[1] * (1 - alpha) + cleanG * alpha,
+      stageRgb[2] * (1 - alpha) + cleanB * alpha,
+      1,
+    ];
+  }
 
   return [cleanR * alpha, cleanG * alpha, cleanB * alpha, alpha];
 }
@@ -348,6 +367,7 @@ interface GlResources {
   readonly uAlphaHigh: WebGLUniformLocation | null;
   readonly uStageBg: WebGLUniformLocation | null;
   readonly uDespillStrength: WebGLUniformLocation | null;
+  readonly uSolidBacking: WebGLUniformLocation | null;
 }
 
 function compileShader(
@@ -446,6 +466,7 @@ function initWebGl2(canvas: CompositorCanvasLike): GlResources | null {
     uAlphaHigh: gl.getUniformLocation(program, "u_alphaHigh"),
     uStageBg: gl.getUniformLocation(program, "u_stageBg"),
     uDespillStrength: gl.getUniformLocation(program, "u_despillStrength"),
+    uSolidBacking: gl.getUniformLocation(program, "u_solidBacking"),
   };
 }
 
@@ -489,8 +510,16 @@ export class AlphaCompositor {
       (event as { preventDefault: () => void }).preventDefault();
     }
     this.releaseGlResources();
+    const ctx2d = this.canvas.getContext("2d", { alpha: true });
+    if (ctx2d) {
+      this.ctx2d = ctx2d;
+    }
     if (this.tier !== "solid") {
-      this.transitionToCanvas2d("webgl_context_lost");
+      if (this.ctx2d) {
+        this.setTier("canvas2d", "webgl_context_lost");
+      } else {
+        this.setTier("solid", "webgl_context_lost");
+      }
     }
   };
 
@@ -519,10 +548,27 @@ export class AlphaCompositor {
 
     this.canvas.addEventListener("webglcontextlost", this.handleContextLost);
 
+    this.initializeRenderContext();
     if (this.highContrastBacking) {
       this.setTier("solid", "high_contrast_backing");
+    } else if (this.glRes) {
+      this.tier = "webgl2";
+    } else if (this.ctx2d) {
+      this.setTier("canvas2d", "webgl2_unavailable");
     } else {
-      this.initializePreferredTier();
+      this.setTier("solid", "webgl2_unavailable");
+    }
+  }
+
+  private initializeRenderContext(): void {
+    const glRes = initWebGl2(this.canvas);
+    if (glRes) {
+      this.glRes = glRes;
+      return;
+    }
+    const ctx2d = this.canvas.getContext("2d", { alpha: true });
+    if (ctx2d) {
+      this.ctx2d = ctx2d;
     }
   }
 
@@ -657,16 +703,20 @@ export class AlphaCompositor {
 
     this.updateFpsTelemetry(nowMs);
 
-    if (this.tier === "solid") {
-      return false;
-    }
+    const solidBacking = this.tier === "solid" || this.highContrastBacking;
 
-    if (this.tier === "webgl2" && this.glRes) {
+    // Render top RGB half composited on solid stageBg (#272729 / #000000) when solid backing
+    // is active or degraded, so the raw bottom grayscale matte is NEVER exposed.
+    if (this.glRes) {
       const { gl, program, texture, vao } = this.glRes;
       const stageRgb = hexToNormalizedRgb(this.params.stageBg);
 
       gl.viewport(0, 0, width, halfH);
-      gl.clearColor(0, 0, 0, 0);
+      if (solidBacking) {
+        gl.clearColor(stageRgb[0], stageRgb[1], stageRgb[2], 1);
+      } else {
+        gl.clearColor(0, 0, 0, 0);
+      }
       gl.clear(gl.COLOR_BUFFER_BIT);
       gl.useProgram(program);
 
@@ -687,6 +737,7 @@ export class AlphaCompositor {
       gl.uniform1f(this.glRes.uAlphaHigh, this.params.alphaHigh);
       gl.uniform3f(this.glRes.uStageBg, stageRgb[0], stageRgb[1], stageRgb[2]);
       gl.uniform1f(this.glRes.uDespillStrength, this.params.despillStrength);
+      gl.uniform1f(this.glRes.uSolidBacking, solidBacking ? 1 : 0);
 
       gl.bindVertexArray(vao);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
@@ -696,7 +747,7 @@ export class AlphaCompositor {
       return true;
     }
 
-    if (this.tier === "canvas2d" && this.ctx2d) {
+    if (this.ctx2d) {
       if (
         this.lastCanvas2dRenderMs !== null &&
         nowMs - this.lastCanvas2dRenderMs < CANVAS2D_FRAME_INTERVAL_MS
@@ -715,7 +766,7 @@ export class AlphaCompositor {
         raw.data,
         width,
         stackedHeight,
-        this.params
+        { ...this.params, solidBacking }
       );
       const outImg = this.ctx2d.createImageData(width, halfH);
       outImg.data.set(composited);

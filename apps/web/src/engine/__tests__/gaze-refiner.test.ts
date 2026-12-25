@@ -47,8 +47,9 @@ describe("gaze-refiner Myers word-diff", () => {
 });
 
 describe("GazeRefiner upload, poll, diff, and cancelable iris.5.gaze flow", () => {
-  it("uploads with purpose-before-file, polls until completed, and returns word diff", async () => {
+  it("uploads with purpose-before-file, forwards durationSec to /api/translations, polls until completed, and returns word diff", async () => {
     const seenFormOrder: string[] = [];
+    let capturedCreatePayload: Record<string, unknown> | null = null;
     let pollCount = 0;
 
     const fetchFn = vi.fn(async (input: string | URL | Request, init: RequestInit = {}) => {
@@ -72,6 +73,7 @@ describe("GazeRefiner upload, poll, diff, and cancelable iris.5.gaze flow", () =
       }
 
       if (url === "/api/translations" && init.method === "POST") {
+        capturedCreatePayload = JSON.parse(String(init.body)) as Record<string, unknown>;
         return new Response(
           JSON.stringify({ id: "slrtx_42", status: "queued", model: "iris.5.gaze" }),
           { status: 202, headers: { "Content-Type": "application/json" } }
@@ -125,10 +127,42 @@ describe("GazeRefiner upload, poll, diff, and cancelable iris.5.gaze flow", () =
     });
 
     expect(seenFormOrder).toEqual(["purpose", "file"]);
+    expect(capturedCreatePayload).toMatchObject({
+      fileId: "file_99",
+      durationSec: 18.2,
+      responseFormat: "json",
+    });
     expect(result.job.id).toBe("slrtx_42");
     expect(result.job.status).toBe("completed");
     expect(result.diff.changed).toBe(true);
     expect(pollCount).toBe(2);
+  });
+
+  it("rejects null or >60s durationSec in demo mode before calling /api/translations", async () => {
+    let translationCalled = false;
+    const fetchFn = vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "/api/files") {
+        return new Response(
+          JSON.stringify({
+            fileId: "file_null_dur",
+            status: "ready",
+            durationSec: null,
+            mimeType: "video/webm",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      translationCalled = true;
+      return new Response("{}", { status: 202 });
+    });
+
+    const refiner = new GazeRefiner({ fetchFn });
+    const blob = new Blob([new Uint8Array([1, 2, 3])], { type: "video/webm" });
+    await expect(
+      refiner.refine({ mediaBlob: blob, glanceDraft: "Test draft" })
+    ).rejects.toMatchObject({ status: 413, code: "demo_duration_unverified" });
+    expect(translationCalled).toBe(false);
   });
 
   it("cancels in-flight jobs cleanly and tolerates 409 not_cancelable", async () => {

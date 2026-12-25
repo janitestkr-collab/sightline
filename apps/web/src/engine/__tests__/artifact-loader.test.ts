@@ -2,7 +2,9 @@ import { describe, it, expect, vi } from "vitest";
 import {
   MAX_ARTIFACT_EDGE_PX,
   computeClampedDimensions,
+  detectArtifactKind,
   extractArtifactGlossary,
+  loadArtifactFile,
   loadPdfArtifact,
   sanitizeSvgMarkup,
   type PdfJsModuleLike,
@@ -115,5 +117,50 @@ describe("artifact-loader SVG sanitizer & glossary extractor", () => {
     expect(artifact.dataUrl).toBe("data:image/png;base64,iVBORw0KGgo=");
     expect(artifact.glossaryTerms).toContain("ADA");
     expect(renderMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("supports image/webp (.webp) detection and raster loading in both DOM and non-DOM runtimes", async () => {
+    expect(detectArtifactKind("diagram.webp", "image/webp")).toBe("webp");
+    expect(detectArtifactKind("slide.WEBP", "")).toBe("webp");
+
+    const bytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00]);
+    const webpFile = new File([bytes], "storm-diagram.webp", { type: "image/webp" });
+
+    // Non-DOM path (Node/Vitest without createImageBitmap) preserves webp base64 data URI
+    const loadedFallback = await loadArtifactFile(webpFile);
+    expect(loadedFallback.kind).toBe("webp");
+    expect(loadedFallback.mimeType).toBe("image/webp");
+    expect(loadedFallback.dataUrl).toMatch(/^data:image\/webp;base64,/);
+
+    // DOM path (with createImageBitmap) clamps to <=2048px and rasterizes to PNG
+    const origCreateImageBitmap = (globalThis as { createImageBitmap?: unknown }).createImageBitmap;
+    const closeMock = vi.fn();
+    (globalThis as { createImageBitmap?: unknown }).createImageBitmap = vi.fn(async () => ({
+      width: 3000,
+      height: 1500,
+      close: closeMock,
+    }));
+    const drawImage = vi.fn();
+    const fakeCanvas = {
+      width: 0,
+      height: 0,
+      getContext: vi.fn(() => ({ drawImage })),
+      toDataURL: vi.fn(() => "data:image/png;base64,iVBORw0KGgo="),
+    };
+
+    try {
+      const loadedDom = await loadArtifactFile(webpFile, {
+        createCanvas: () => fakeCanvas,
+      });
+      expect(loadedDom.kind).toBe("webp");
+      expect(loadedDom.mimeType).toBe("image/png");
+      expect(loadedDom.width).toBe(MAX_ARTIFACT_EDGE_PX);
+      expect(loadedDom.height).toBe(1024);
+      expect(loadedDom.dataUrl).toBe("data:image/png;base64,iVBORw0KGgo=");
+      expect(drawImage).toHaveBeenCalledTimes(1);
+      expect(closeMock).toHaveBeenCalledTimes(1);
+    } finally {
+      (globalThis as { createImageBitmap?: unknown }).createImageBitmap = origCreateImageBitmap;
+    }
   });
 });

@@ -15,6 +15,8 @@ export type SessionAction =
   | { readonly kind: "local.close_start" }
   | { readonly kind: "local.reset" }
   | { readonly kind: "local.slg_queue"; readonly text: string; readonly cancelInFlight: boolean }
+  | { readonly kind: "local.slg_cancel_start" }
+  | { readonly kind: "local.slg_clear_pending_keep_cancel" }
   | { readonly kind: "local.slg_clear_pending" }
   | { readonly kind: "server"; readonly event: RealtimeServerEvent };
 
@@ -172,6 +174,19 @@ export function reduceSessionState(
         ...state,
         pendingSlgText: action.text,
         slgCancelInFlight: action.cancelInFlight,
+      };
+
+    case "local.slg_cancel_start":
+      return {
+        ...state,
+        pendingSlgText: null,
+        slgCancelInFlight: true,
+      };
+
+    case "local.slg_clear_pending_keep_cancel":
+      return {
+        ...state,
+        pendingSlgText: null,
       };
 
     case "local.slg_clear_pending":
@@ -353,6 +368,8 @@ function reduceServerEvent(
           state.activeSlgItemId === event.item_id ? null : state.activeSlgItemId,
         activeSlgText:
           state.activeSlgItemId === event.item_id ? null : state.activeSlgText,
+        slgCancelInFlight:
+          event.status === "canceled" ? false : state.slgCancelInFlight,
       };
 
     case "slg.canceled":
@@ -541,7 +558,15 @@ export class SessionFsmController {
     if (!canSendSlg(this.state)) {
       return { emitted: false, reason: "not_admitted" };
     }
-    this.dispatch({ kind: "local.slg_clear_pending" });
+    if (this.state.slgCancelInFlight) {
+      this.dispatch({ kind: "local.slg_clear_pending_keep_cancel" });
+      return { emitted: true };
+    }
+    if (this.state.slgState === "signing") {
+      this.dispatch({ kind: "local.slg_cancel_start" });
+    } else {
+      this.dispatch({ kind: "local.slg_clear_pending" });
+    }
     this.emitClientEvent({ type: "slg.cancel" });
     return { emitted: true };
   }

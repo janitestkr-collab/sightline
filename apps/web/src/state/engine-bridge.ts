@@ -14,6 +14,7 @@ import {
 import { diffWords } from '@sightline/shared/word-diff';
 import {
   loadArtifactFile,
+  loadPdfArtifact,
   type PdfJsModuleLike,
 } from '../engine/artifact-loader';
 import {
@@ -23,6 +24,7 @@ import {
 } from '../engine/bundle-exporter';
 import { createSightlineLiveAdapter } from '../engine/live-adapter';
 import { solveSafeQuadrant as solveEngineSafeQuadrant } from '../engine/safe-quadrant';
+import { BUILTIN_EXHIBITS, OFFLINE_TRANSLATIONS } from '../exhibits';
 import type {
   AvatarAnchor,
   ExhibitAsset,
@@ -210,32 +212,140 @@ const LANGUAGE_LABELS: Record<string, string> = {
   zh: 'Chinese',
 };
 
+const inlineExhibitImageCache = new Map<string, string>();
+let builtinPlatesPrimed = false;
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    binary += String.fromCharCode(...slice);
+  }
+  if (typeof btoa === 'function') {
+    return btoa(binary);
+  }
+  return '';
+}
+
+function inferImageMimeType(url: string, contentTypeHeader?: string | null): string {
+  const header = (contentTypeHeader ?? '').split(';')[0]?.trim().toLowerCase();
+  if (header && /^image\/(?:png|jpeg|webp|svg\+xml)$/i.test(header)) {
+    return header;
+  }
+  const lower = url.toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.svg')) return 'image/svg+xml';
+  return 'image/jpeg';
+}
+
+export function clearInlineExhibitImageCache(): void {
+  inlineExhibitImageCache.clear();
+  builtinPlatesPrimed = false;
+}
+
 /**
- * Standalone WCAG AAA Braille-Ready Single-File HTML Bundle Generator
- * delegated directly to W3-B apps/web/src/engine/bundle-exporter.ts.
+ * Fetches same-origin exhibit plates (e.g. /exhibits/noaa-lightning.jpg) and encodes them
+ * as base64 data URIs so standalone offline HTML exports embed the visual diagram.
  */
-export function buildStandaloneHtmlBundle(params: {
+export async function resolveInlineImageDataUrl(
+  imageUrl: string,
+  fetchFn?: typeof fetch,
+): Promise<string | undefined> {
+  if (!imageUrl) return undefined;
+  if (/^data:image\//i.test(imageUrl)) {
+    return imageUrl;
+  }
+  const cached = inlineExhibitImageCache.get(imageUrl);
+  if (cached) {
+    return cached;
+  }
+
+  const doFetch = fetchFn ?? (typeof fetch === 'function' ? fetch : undefined);
+  if (!doFetch) return undefined;
+
+  try {
+    const resp = await doFetch(imageUrl);
+    if (!resp.ok) return undefined;
+    const buffer = await resp.arrayBuffer();
+    if (buffer.byteLength === 0) return undefined;
+    const mime = inferImageMimeType(imageUrl, resp.headers.get('content-type'));
+    const dataUrl = `data:${mime};base64,${arrayBufferToBase64(buffer)}`;
+    inlineExhibitImageCache.set(imageUrl, dataUrl);
+    return dataUrl;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function primeBuiltinExhibitImages(fetchFn?: typeof fetch): Promise<void> {
+  await Promise.all(
+    BUILTIN_EXHIBITS.map((exhibit) => resolveInlineImageDataUrl(exhibit.plateImage, fetchFn)),
+  );
+}
+
+export interface StandaloneHtmlBundleParams {
   exhibit: ExhibitAsset;
   segments: TranscriptSegment[];
   translatedCaptions: Record<string, string>;
   activeLanguage: TargetLanguage;
-}): string {
-  const { exhibit, segments, translatedCaptions, activeLanguage } = params;
-  const translations = Object.entries(translatedCaptions)
-    .filter(([, text]) => Boolean(text))
-    .map(([code, text]) => ({
-      languageCode: code,
-      languageLabel: LANGUAGE_LABELS[code] ?? code.toUpperCase(),
-      pinSummaries: [
-        {
+  diagramDataUrlOverride?: string;
+}
+
+/**
+ * Standalone WCAG AAA Braille-Ready Single-File HTML Bundle Generator
+ * delegated directly to W3-B apps/web/src/engine/bundle-exporter.ts.
+ */
+export function buildStandaloneHtmlBundle(params: StandaloneHtmlBundleParams): string {
+  const { exhibit, segments, translatedCaptions, activeLanguage, diagramDataUrlOverride } = params;
+
+  const languageCodes = new Set<string>(
+    Object.entries(translatedCaptions)
+      .filter(([, text]) => Boolean(text))
+      .map(([code]) => code),
+  );
+  if (activeLanguage !== 'en') {
+    languageCodes.add(activeLanguage);
+  }
+
+  const translations = Array.from(languageCodes)
+    .map((code) => {
+      const targetCode = code as TargetLanguage;
+      const pinSummaries: Array<{ pinId: string; title: string; text: string }> = [];
+      for (const pin of exhibit.pins) {
+        const offlineTranslated = OFFLINE_TRANSLATIONS[pin.id]?.[targetCode];
+        if (offlineTranslated) {
+          pinSummaries.push({
+            pinId: pin.id,
+            title: pin.title,
+            text: offlineTranslated,
+          });
+        }
+      }
+      const activeText = translatedCaptions[code];
+      if (activeText && !pinSummaries.some((s) => s.text === activeText)) {
+        pinSummaries.unshift({
           pinId: 'active-caption',
           title: 'Active Spatial Caption',
-          text,
-        },
-      ],
-    }));
+          text: activeText,
+        });
+      }
+      return {
+        languageCode: code,
+        languageLabel: LANGUAGE_LABELS[code] ?? code.toUpperCase(),
+        pinSummaries,
+      };
+    })
+    .filter((edition) => edition.pinSummaries.length > 0);
 
-  const isInlineDataImage = /^data:image\//i.test(exhibit.plateImage);
+  const resolvedPlateDataUrl =
+    diagramDataUrlOverride && /^data:image\//i.test(diagramDataUrlOverride)
+      ? diagramDataUrlOverride
+      : /^data:image\//i.test(exhibit.plateImage)
+        ? exhibit.plateImage
+        : inlineExhibitImageCache.get(exhibit.plateImage);
 
   return generateStandaloneHtmlBundle({
     exhibitTitle: exhibit.title,
@@ -244,7 +354,7 @@ export function buildStandaloneHtmlBundle(params: {
     languageCode: activeLanguage,
     exportedAtIso: new Date().toISOString(),
     attribution: `${exhibit.attribution.author} (${exhibit.attribution.license}, ${exhibit.attribution.date})`,
-    diagramDataUrl: isInlineDataImage ? exhibit.plateImage : undefined,
+    diagramDataUrl: resolvedPlateDataUrl,
     glossaryTerms: exhibit.glossary,
     translations,
     pins: exhibit.pins.map((pin) => {
@@ -297,16 +407,39 @@ export function buildStandaloneHtmlBundle(params: {
   });
 }
 
+/**
+ * Async standalone HTML bundle builder that fetches & base64-inlines built-in
+ * /exhibits/*.jpg diagram plates on demand before generating the offline archive.
+ */
+export async function buildStandaloneHtmlBundleAsync(
+  params: StandaloneHtmlBundleParams,
+  fetchFn?: typeof fetch,
+): Promise<string> {
+  const inlineDataUrl =
+    params.diagramDataUrlOverride ??
+    (await resolveInlineImageDataUrl(params.exhibit.plateImage, fetchFn));
+  return buildStandaloneHtmlBundle({
+    ...params,
+    diagramDataUrlOverride: inlineDataUrl,
+  });
+}
+
 export function triggerFileDownload(blob: Blob, filename: string): void {
   triggerBrowserDownload(blob, filename, blob.type || 'application/octet-stream');
 }
 
 /**
- * Client-Side Artifact Loader (PNG / JPG / SVG allowlist sanitizer / PDF lazy pdfjs-dist rasterizer)
+ * Client-Side Artifact Loader (PNG / JPG / WEBP / SVG allowlist sanitizer / PDF lazy pdfjs-dist rasterizer)
  * delegated directly to W3-B apps/web/src/engine/artifact-loader.ts.
  */
 async function loadLazyPdfJsAdapter(): Promise<PdfJsModuleLike> {
-  const pdfjs = await import('pdfjs-dist');
+  const [pdfjs, workerUrlMod] = await Promise.all([
+    import('pdfjs-dist'),
+    import('pdfjs-dist/build/pdf.worker.min.mjs?url'),
+  ]);
+  if (typeof workerUrlMod.default === 'string' && workerUrlMod.default.length > 0) {
+    pdfjs.GlobalWorkerOptions.workerSrc = workerUrlMod.default;
+  }
   return {
     getDocument: ({ data }) => ({
       promise: pdfjs
@@ -349,17 +482,70 @@ async function loadLazyPdfJsAdapter(): Promise<PdfJsModuleLike> {
   };
 }
 
-export async function loadCustomArtifactFile(file: File): Promise<{
+export interface LoadedCustomArtifactResult {
   dataUrl: string;
   aspectWidth: number;
   aspectHeight: number;
   extractedText: string;
   shortLabel: string;
   title: string;
-}> {
+  pageCount: number;
+  currentPage: number;
+  pdfBuffer?: ArrayBuffer;
+}
+
+export async function loadCustomPdfPage(
+  buffer: ArrayBuffer,
+  pageNum: number,
+  options?: {
+    filename?: string;
+    pdfJs?: PdfJsModuleLike;
+    createCanvas?: () => {
+      width: number;
+      height: number;
+      getContext(contextId: '2d'): unknown;
+      toDataURL(type?: string, quality?: number): string;
+    };
+  },
+): Promise<LoadedCustomArtifactResult & { pdfBuffer: ArrayBuffer }> {
+  // Clone before passing into pdfjs-dist so Web Worker ArrayBuffer transfer never detaches caller buffer
+  const preservedBuffer = buffer.slice(0);
+  const workingCopy = buffer.slice(0);
+  const pdfJs = options?.pdfJs ?? (await loadLazyPdfJsAdapter());
+  const loaded = await loadPdfArtifact(new Uint8Array(workingCopy), {
+    filename: options?.filename ?? 'Uploaded PDF',
+    pageNumber: Math.max(1, Math.floor(pageNum)),
+    pdfJs,
+    createCanvas: options?.createCanvas,
+  });
+
+  const cleanTitle = loaded.title.replace(/[_-]+/g, ' ').trim() || 'Uploaded PDF';
+  const shortLabel = cleanTitle.length > 18 ? `${cleanTitle.slice(0, 17)}…` : cleanTitle;
+
+  return {
+    dataUrl: loaded.dataUrl,
+    aspectWidth: loaded.width || 1600,
+    aspectHeight: loaded.height || 900,
+    extractedText: loaded.extractedText || cleanTitle,
+    shortLabel,
+    title: cleanTitle,
+    pageCount: loaded.pageCount,
+    currentPage: loaded.selectedPage,
+    pdfBuffer: preservedBuffer,
+  };
+}
+
+export async function loadCustomArtifactFile(
+  file: File,
+  pageNumber = 1,
+): Promise<LoadedCustomArtifactResult> {
   const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
-  const pdfJs = isPdf ? await loadLazyPdfJsAdapter() : undefined;
-  const loaded = await loadArtifactFile(file, { pdfJs });
+  if (isPdf) {
+    const buffer = await file.arrayBuffer();
+    return loadCustomPdfPage(buffer, pageNumber, { filename: file.name });
+  }
+
+  const loaded = await loadArtifactFile(file);
 
   const cleanTitle = loaded.title.replace(/[_-]+/g, ' ').trim() || 'Uploaded Artifact';
   const shortLabel = cleanTitle.length > 18 ? `${cleanTitle.slice(0, 17)}…` : cleanTitle;
@@ -371,6 +557,8 @@ export async function loadCustomArtifactFile(file: File): Promise<{
     extractedText: loaded.extractedText || cleanTitle,
     shortLabel,
     title: cleanTitle,
+    pageCount: loaded.pageCount,
+    currentPage: loaded.selectedPage,
   };
 }
 
@@ -381,13 +569,31 @@ export async function loadCustomArtifactFile(file: File): Promise<{
  */
 let externalAdapter: SightlineEngineAdapter | null = null;
 
+function maybePrimeBuiltinPlatesInBrowser(): void {
+  if (builtinPlatesPrimed) return;
+  const isTestEnv =
+    typeof import.meta !== 'undefined' &&
+    Boolean((import.meta as { env?: { VITEST?: string; MODE?: string } }).env?.MODE === 'test');
+  if (
+    !isTestEnv &&
+    typeof window !== 'undefined' &&
+    typeof fetch === 'function' &&
+    /^https?:$/i.test(window.location?.protocol ?? '')
+  ) {
+    builtinPlatesPrimed = true;
+    void primeBuiltinExhibitImages().catch(() => {});
+  }
+}
+
 export function registerSightlineEngine(adapter: SightlineEngineAdapter): void {
   externalAdapter = adapter;
+  maybePrimeBuiltinPlatesInBrowser();
 }
 
 export function getSightlineEngine(): SightlineEngineAdapter {
   if (!externalAdapter) {
     externalAdapter = createSightlineLiveAdapter();
   }
+  maybePrimeBuiltinPlatesInBrowser();
   return externalAdapter;
 }

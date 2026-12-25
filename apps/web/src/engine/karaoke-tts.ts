@@ -11,7 +11,8 @@ import {
 export const MAX_SPEECH_INPUT_CHARS = 4096;
 export const MAX_SPEECH_SEGMENTS = 500;
 export const MAX_SPEECH_SEGMENTS_TOTAL_CHARS = 20_000;
-export const SPEECH_503_BACKOFF_MS: readonly number[] = [600, 1500];
+// Retries on HTTP 503 are owned exclusively by the Cloudflare Worker to prevent 3x3=9x amplification.
+export const SPEECH_503_BACKOFF_MS: readonly number[] = [];
 
 export type SpeechFetchLike = (
   input: string | URL | Request,
@@ -42,12 +43,6 @@ export class KaraokeTtsError extends Error {
     this.status = status;
     this.code = code;
   }
-}
-
-function defaultSleep(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms);
-  });
 }
 
 function buildOptionalByokHeaders(provider?: ByokKeyProvider): Record<string, string> {
@@ -211,7 +206,6 @@ export async function requestSpeechMp3(
 
   const apiBaseUrl = (options.apiBaseUrl ?? "").replace(/\/$/, "");
   const fetchFn = options.fetchFn ?? ((input, init) => fetch(input, init));
-  const sleepFn = options.sleepFn ?? defaultSleep;
   const byokHeaders = buildOptionalByokHeaders(options.byokKeyProvider);
 
   const payload =
@@ -227,53 +221,41 @@ export async function requestSpeechMp3(
           language: request.language ?? "en",
         };
 
-  let attempt = 0;
-  while (attempt <= SPEECH_503_BACKOFF_MS.length) {
-    const res = await fetchFn(`${apiBaseUrl}/api/speech`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...byokHeaders,
-      },
-      body: JSON.stringify(payload),
-      signal: options.signal,
-    });
+  const res = await fetchFn(`${apiBaseUrl}/api/speech`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...byokHeaders,
+    },
+    body: JSON.stringify(payload),
+    signal: options.signal,
+  });
 
-    if (res.ok) {
-      const audioBytes = await res.arrayBuffer();
-      const rawCredits = res.headers.get("X-Estimated-Credits");
-      const parsedCredits = rawCredits !== null ? Number.parseFloat(rawCredits) : NaN;
-      return {
-        audioBytes,
-        mimeType: "audio/mpeg",
-        estimatedCredits: Number.isFinite(parsedCredits) ? parsedCredits : null,
-      };
-    }
-
-    if (res.status === 503 && attempt < SPEECH_503_BACKOFF_MS.length) {
-      const delay = SPEECH_503_BACKOFF_MS[attempt] ?? 600;
-      attempt += 1;
-      await sleepFn(delay);
-      continue;
-    }
-
-    let code = `http_${res.status}`;
-    let message = `Speech request failed with HTTP ${res.status}.`;
-    try {
-      const errJson = (await res.json()) as {
-        code?: string;
-        message?: string;
-        error?: { code?: string; message?: string };
-      };
-      code = errJson.error?.code ?? errJson.code ?? code;
-      message = errJson.error?.message ?? errJson.message ?? message;
-    } catch {
-      // Non-JSON error response
-    }
-    throw new KaraokeTtsError(message, res.status, code);
+  if (res.ok) {
+    const audioBytes = await res.arrayBuffer();
+    const rawCredits = res.headers.get("X-Estimated-Credits");
+    const parsedCredits = rawCredits !== null ? Number.parseFloat(rawCredits) : NaN;
+    return {
+      audioBytes,
+      mimeType: "audio/mpeg",
+      estimatedCredits: Number.isFinite(parsedCredits) ? parsedCredits : null,
+    };
   }
 
-  throw new KaraokeTtsError("Speech generation overloaded after retries.", 503, "overloaded");
+  let code = `http_${res.status}`;
+  let message = `Speech request failed with HTTP ${res.status}.`;
+  try {
+    const errJson = (await res.json()) as {
+      code?: string;
+      message?: string;
+      error?: { code?: string; message?: string };
+    };
+    code = errJson.error?.code ?? errJson.code ?? code;
+    message = errJson.error?.message ?? errJson.message ?? message;
+  } catch {
+    // Non-JSON error response
+  }
+  throw new KaraokeTtsError(message, res.status, code);
 }
 
 export interface KaraokePlayerCallbacks {

@@ -424,11 +424,14 @@ export function detectArtifactKind(filename: string, mimeType: string): Artifact
   const lowerName = filename.toLowerCase();
   if (lowerMime === "application/pdf" || lowerName.endsWith(".pdf")) return "pdf";
   if (lowerMime === "image/svg+xml" || lowerName.endsWith(".svg")) return "svg";
+  if (lowerMime === "image/webp" || lowerName.endsWith(".webp")) return "webp";
   if (lowerMime === "image/jpeg" || lowerName.endsWith(".jpg") || lowerName.endsWith(".jpeg")) {
     return "jpg";
   }
   if (lowerMime === "image/png" || lowerName.endsWith(".png")) return "png";
-  throw new Error(`Unsupported artifact type "${mimeType || filename}". Allowed: PNG, JPG, SVG, PDF.`);
+  throw new Error(
+    `Unsupported artifact type "${mimeType || filename}". Allowed: PNG, JPG, WEBP, SVG, PDF.`
+  );
 }
 
 function getGlobalPdfJs(): PdfJsModuleLike | null {
@@ -599,8 +602,10 @@ export async function loadArtifactFile(
     };
   }
 
-  // PNG / JPG raster path capped at <=2048px max edge
-  const mimeType = kind === "jpg" ? "image/jpeg" : "image/png";
+  // PNG / JPG / WEBP raster path capped at <=2048px max edge
+  const exportMimeType = kind === "jpg" ? "image/jpeg" : "image/png";
+  const rawMimeType =
+    kind === "jpg" ? "image/jpeg" : kind === "webp" ? "image/webp" : "image/png";
   if (typeof createImageBitmap === "function") {
     const bitmap = await createImageBitmap(file);
     try {
@@ -613,12 +618,12 @@ export async function loadArtifactFile(
         throw new Error("Unable to acquire 2D canvas context for raster upload.");
       }
       ctx.drawImage(bitmap, 0, 0, clamped.width, clamped.height);
-      const dataUrl = canvas.toDataURL(mimeType, kind === "jpg" ? 0.92 : undefined);
+      const dataUrl = canvas.toDataURL(exportMimeType, kind === "jpg" ? 0.92 : undefined);
       const glossary = extractArtifactGlossary(title, []);
       return {
         kind,
         title,
-        mimeType,
+        mimeType: exportMimeType,
         width: clamped.width,
         height: clamped.height,
         dataUrl,
@@ -644,10 +649,10 @@ export async function loadArtifactFile(
   return {
     kind,
     title,
-    mimeType,
+    mimeType: rawMimeType,
     width: 1200,
     height: 900,
-    dataUrl: `data:${mimeType};base64,${base64}`,
+    dataUrl: `data:${rawMimeType};base64,${base64}`,
     pageCount: 1,
     selectedPage: 1,
     extractedText: "",
