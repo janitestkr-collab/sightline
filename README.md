@@ -17,7 +17,7 @@ Sightline eliminates Visual Attention Split for Deaf and hard-of-hearing learner
 | **Sign-Speak Modalities Unified** | **6 / 6 live**: WebRTC `slg.3.md` double-height RGB+Alpha transparent avatar + `slg.cancel`, `iris.5.glance` + `iris.5.glimpse` continuous (`slr-continuous` + `SAD`), batch `iris.5.gaze` Dual-Pass word diff, live `asr.1` + domain `asr.hint`, karaoke `tts.1`, `$0 /v1/text/translations`, `$0 /v1/feedback` (`seg_*`) |
 | **Live WebGL2 Transparent Compositing** | Native `628×1024` double-height `slg.3` stream split in GPU fragment shader (`628×512` RGBA, `seamPad = 1.5 texels`, smoothstep despill) with Canvas2D and solid-backing fallbacks |
 | **WCAG AAA Deaf-First Accessibility** | `14.91:1`–`21.00:1` contrast, `Aa` `17–32px` dynamic caption scale, `21:1` Theater Mode, `>= 44×44px` touch targets at `360px`–`1440px`, native `<dialog>` focus traps, `prefers-reduced-motion` |
-| **Automated Test Coverage** | **`143 / 143` passing tests** across 18 suites (`53` shared contracts/guardrail + `29` Cloudflare `workerd` SQLite `BudgetGuardDO`/API + `61` WebGL2/WHIP/FSM/PDF/Export engine) |
+| **Automated Test Coverage** | **`155 / 155` passing tests** across 18 suites (`53` shared contracts/guardrail + `36` Cloudflare `workerd` SQLite `BudgetGuardDO`/API + `66` WebGL2/WHIP/FSM/PDF/Export engine) |
 
 ![Sightline live transparent slg.3 signer anchored beside NOAA Atmospheric Lightning Physics](docs/evidence/explore-noaa-live-1440.png)
 
@@ -26,9 +26,9 @@ Sightline eliminates Visual Attention Split for Deaf and hard-of-hearing learner
 ## Try It in 60 Seconds (3 Clicks, Webcam Optional)
 
 1. **Tap `Start Live Session` → Click Pin 2 (`Stepped Leader`) or Pin 3 (`Ground Current Radius`)**
-   The surrounding diagram dims to 35% spotlight, a `1px #2997ff` sightline connects to the opposite Safe Quadrant, and Sign-Speak's live transparent `slg.3` signer signs directly inside the dark museum stage with `21:1` captions. Clicking another pin triggers instant `slg.cancel` barge-in. Switch to **West Wing Plan** or **ADA 1990**, or click **+ Upload** to drop your own `PNG`, `JPG`, `WEBP`, `SVG`, or multi-page `PDF`.
+   The surrounding diagram dims to 35% spotlight, a `1px #78b4f4` sightline connects to the opposite Safe Quadrant, and Sign-Speak's live transparent `slg.3` signer signs directly inside the Architectural Matte dark studio stage with `21:1` captions. Clicking another pin triggers instant `slg.cancel` barge-in. Switch to **West Wing Plan** or **ADA 1990**, or click **+ Upload** to drop your own `PNG`, `JPG`, `WEBP`, `SVG`, or multi-page `PDF`.
 2. **Click `Ask in ASL`**
-   Test bidirectional signing immediately with **zero webcam required** using bundled Public Domain 18-second `640×480` ASL clips streamed over `canvas.captureStream(30)` (or consent to your live `640×480` camera). Watch live `iris.5.glance` + `glimpse` continuous captions, click **Refine with Gaze** for word-level `iris.5.gaze` diffing, play `#2997ff` synchronized karaoke voice confirmation, and click **Pin Annotation** to attach your Deaf-authored note directly onto the exhibit.
+   Test bidirectional signing immediately with **zero webcam required** using bundled Public Domain 18-second `640×480` ASL clips streamed over `canvas.captureStream(30)` (or consent to your live `640×480` camera). Watch live `iris.5.glance` + `glimpse` continuous captions, click **Refine with Gaze** for word-level `iris.5.gaze` diffing, play `#78b4f4` synchronized karaoke voice confirmation, and click **Pin Annotation** to attach your Deaf-authored note directly onto the exhibit.
 3. **Click `Hearing Reply` or `Export Bundle`**
    Speak with live `asr.1` microphone input (auto-seeded with the exhibit's domain glossary `asr.hint`) or type a reply so the spatial avatar signs back live. Switch caption languages (`EN / ES / KO / FR / ZH`) at `$0` via `/v1/text/translations`, or download `.vtt` captions, timed `.mp3` voiceover, or a self-contained single-file WCAG AAA Braille `.html` archive with embedded exhibit imagery.
 
@@ -84,7 +84,7 @@ npm run dev:web   # Vite dev server on :5173 proxying /api -> :8787
 
 ```bash
 npm run typecheck   # Strict tsc across @sightline/shared, @sightline/api, @sightline/web
-npm run test        # 143 tests (53 shared + 29 workerd API + 61 web/engine)
+npm run test        # 155 tests (53 shared + 36 workerd API + 66 web/engine)
 npm run build       # Production Vite bundle with lazy PDF.js worker
 ```
 
