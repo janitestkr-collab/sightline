@@ -2,27 +2,38 @@
 
 **Transparent spatial ASL directly inside diagrams, slides, and exhibits.**
 
-Sightline eliminates Visual Attention Split for Deaf and hard-of-hearing learners, museum visitors, and collaborative teams exploring dense visual material. Instead of isolating American Sign Language in an opaque corner Picture-in-Picture box disconnected from what it explains, Sightline composites Sign-Speak's live transparent `slg.3` WebRTC avatar directly beside interactive spatial pins over curated museum plates or any uploaded `PNG`, `JPG`, `WEBP`, `SVG`, or multi-page `PDF`—paired with bidirectional `IRIS 5` continuous signing, `iris.5.gaze` Dual-Pass word diffing, Guided Spatial Tours, Legacy PiP saccade measurement, Deaf Study Studio, Cloud Decks with Pin Q&A, Classroom Kiosk Mode, QR Mobile Join, `Cmd+K` Command Palette, and zero-JavaScript offline Braille-ready HTML bundles.
+Sightline eliminates Visual Attention Split for Deaf and hard-of-hearing learners, museum visitors, and collaborative teams exploring dense visual material. Instead of isolating American Sign Language inside an opaque corner Picture-in-Picture box disconnected from what it explains, Sightline composites Sign-Speak's live transparent `slg.3` WebRTC avatar directly beside interactive spatial pins over curated museum plates or any uploaded `PNG`, `JPG`, `WEBP`, `SVG`, or multi-page `PDF`—paired with bidirectional `IRIS 5` continuous signing, `iris.5.gaze` Dual-Pass word diffing, a calm 2-step connecting and post-session receipt lifecycle, mobile `3:4` portrait signer PiP, Guided Spatial Tours, Legacy PiP saccade measurement, IndexedDB-persisted Deaf Study Studio, dedicated `DeckStoreDO` cloud decks with Pin Q&A, Classroom Kiosk Mode, ISO QR Mobile Join, `Cmd+K` Command Palette, and zero-JavaScript offline Braille-ready HTML bundles.
 
 - **Live Web App:** https://sightline.quiet-ledger-27a12e8884b5.workers.dev
 - **License:** MIT (100% open source)
 
 ---
 
-## Sightline v1.3 Capabilities
+## Visual Showcase
+
+![Sightline v1.4 desktop spatial ASL workspace with transparent signer, spotlight mask, and sightline tether](docs/evidence/desktop-main.png)
+
+| Classroom & Museum Kiosk Mode (`?mode=kiosk`) | Mobile `3:4` Portrait Signer PiP (`360px`–`390px`) |
+| :---: | :---: |
+| ![Sightline v1.4 Kiosk Mode expanding spatial stage above 72 percent viewport height](docs/evidence/kiosk-mode.png) | ![Sightline v1.4 mobile 3:4 portrait signer PiP with above-fold Ask in ASL dock](docs/evidence/mobile-portrait-pip.png) |
+
+---
+
+## Sightline v1.4 Capabilities
 
 | Capability | Implementation |
 | --- | --- |
 | **6 / 6 Sign-Speak IRIS 5 Modalities** | WebRTC `slg.3.md` double-height RGB+Alpha transparent avatar + `slg.cancel` barge-in, `iris.5.glance` + `iris.5.glimpse` continuous (`slr-continuous` + `SAD` + manual Push-to-Sign), batch `iris.5.gaze` Dual-Pass word diff, live `asr.1` + domain `asr.hint`, karaoke `tts.1`, unmetered `$0 /v1/text/translations` (`EN / ES / KO / FR / ZH`), unmetered `$0 /v1/feedback` (`seg_*`) |
-| **WebGL2 Alpha Compositor & Fine-Tuner** | Native `628x1024` double-height `slg.3` GPU fragment shader (`628x512` RGBA, `seamPad`, smoothstep despill) with interactive `alphaLow`, `alphaHigh`, `despillStrength` fine-tuner and 1-click presets (`Dark Studio`, `Bright PDF`, `21:1 Solid`), plus Canvas2D and solid-backing fallbacks |
-| **Multi-Page PDF / SVG / Raster Auto-Pinning** | Single-pass PDF.js rendering with visual PDF thumbnail strip, automatic PDF/SVG text-region & integer Sobel raster hotspot detection, and bulk `AutoPinReviewDialog` approval before applying pins |
-| **Guided Spatial ASL Tour** | Zero-rerender DOM progress rail (`scaleX` ref channel), chapter navigation across pins and PDF pages, hover/focus auto-pause, and barge-in sync |
-| **Legacy PiP Saccade Comparator (`-55%`)** | Live DOM geometry comparator toggling Spatial Safe-Quadrant anchoring vs. legacy bottom-right PiP with real-time gaze travel reduction readouts (up to `-55%` less saccade travel on NOAA Pin 2) |
-| **Isolated DO SQLite Cloud Decks & Pin Q&A** | Shareable `/?deck=<id>` cloud decks on Cloudflare SQLite Durable Objects with cryptographic 256-bit `edt_` `editToken` (SHA-256 + timing-safe compare), isolated 3-bucket per-IP RPM limits, atomic orphan thread pruning, custom deck rename/delete, per-pin Deaf/Hearing Q&A threads, and `.json` deck backup/import |
-| **Deaf Study Studio** | Interactive Spatial Pin Check Quiz + ASL Glossary Flashcards with real ASL Gloss cues, `0.5x`–`1.25x` replay speed, Mirror/Repeat controls, and IndexedDB-persisted mastery (`sightline-study-v1` with `localStorage` fallback) |
-| **Classroom & Museum Kiosk Mode (`?mode=kiosk`)** | Full-focus presenter mode hiding authoring chrome, expanding `.stage-dark` to `>=72%` viewport height, and locking deck mutations behind an `Exit Kiosk (Esc)` bar |
-| **1-Click QR Mobile Join & `Cmd+K` Palette** | Zero-dependency client-side ISO/IEC 18004 SVG QR code modal for scanning `/?deck=<id>` onto `360px`–`390px` phones, plus an accessible `Cmd+K` / `Ctrl+K` Command Palette (`role="combobox"`) spanning exhibits, pins, glossary terms, tools, and exports |
-| **Zero-JS Offline HTML Export & WCAG AAA** | Self-contained pure HTML5 + CSS `:checked` interactive player (`0` `<script>` tags) with embedded exhibit plates, per-pin spotlights, multilingual Braille-ready editions (`EN / ES / KO / FR / ZH`), `.vtt` captions, and `.mp3` voiceover; `>=44px` pin hit targets at `360px`–`1440px`, `Aa` `17–32px` scale, `21:1` Theater Mode, and 4-mode OS accessibility (`prefers-reduced-motion`, `prefers-reduced-transparency`, `prefers-contrast: more`, `forced-colors: active`) |
+| **2-Step Connecting & Session Receipt Lifecycle** | Calm 2-step WebRTC connecting sheet (*Lease & WebGL2 Shader Ready* -> *Sign-Speak WebRTC Connected*, with instant cancel teardown) followed by a structured `2x2` `tabular-nums` **Session Receipt** modal on session end (Duration, Signed Segments, Gaze Refinements, Budget Used) with 1-tap bundle export or session restart, plus inline confirmation guards for destructive deck/pin actions |
+| **Bespoke `@2x` Matte WebP Asset Layer** | Custom `240x240` borderless alpha-transparent WebP emblems (`<= 12 KB` each, explicit dimensions, `CLS = 0`) across live-first JWST/DNA exhibit stages, biometric consent and camera-ready panes, Study mastery states, and session lifecycle headers—paired with pure opaque 5-tier Architectural Matte Obsidian-Slate elevation and self-hosted `Inter` WOFF2 fonts (zero external font requests) |
+| **Mobile `3:4` Portrait Signer PiP** | Dedicated vertical `3:4` compact portrait signer container on `<= 640px` screens beside stacked stage controls, maximizing Deaf ASL handshape and facial non-manual readability while keeping the primary `Ask in ASL` CTA cleanly above the fold on both `360x800` and compact `360x640` viewports with `0px` horizontal overflow |
+| **WebGL2 Alpha Compositor & Fine-Tuner** | Native `628x1024` double-height `slg.3` GPU fragment shader (`628x512` RGBA, `seamPad`, smoothstep despill) with an unclipped `Alpha Matte Tuner` (`alphaLow`, `alphaHigh`, `despillStrength`, and `Dark Studio`, `Bright PDF`, `21:1 Solid` presets), plus Canvas2D and solid-backing fallbacks |
+| **Dedicated `DeckStoreDO` & `BudgetGuardDO` Split** | Dedicated Cloudflare SQLite Durable Object (`DeckStoreDO`) isolating shareable `/?deck=<id>` cloud decks, cryptographic 256-bit `edt_` `editToken` ownership (SHA-256 + constant-time verify), 3-bucket per-IP RPM limits, and atomic orphan Q&A thread pruning—cleanly separated from `BudgetGuardDO` billing/lease and `T+125s` kill-switch enforcement |
+| **Multi-Page PDF / SVG / Raster Auto-Pinning** | Single-pass PDF.js rendering with visual PDF thumbnail strip, automatic PDF/SVG text-region and integer Sobel raster hotspot detection, and bulk `AutoPinReviewDialog` approval before applying pins |
+| **Guided Spatial ASL Tour & Saccade Comparator** | Zero-rerender DOM progress rail (`scaleX` ref channel) with chapter navigation and barge-in sync, plus a live DOM **Legacy PiP Saccade Comparator** measuring pixel gaze travel savings (up to `-55%` on NOAA Pin 2) |
+| **Deaf Study Studio (IndexedDB Persistence)** | Interactive Spatial Pin Check Quiz + ASL Glossary Flashcards with real ASL Gloss cues, `0.5x`–`1.25x` replay speed, Mirror/Repeat controls, and deferred IndexedDB persistence (`studyProgress.v1`) that survives `localStorage` clears and page reloads |
+| **Kiosk Mode, ISO QR Join & `Cmd+K` Palette** | Full-focus `?mode=kiosk` presenter mode (`>= 72%` stage share, `Exit Kiosk (Esc)`), zero-dependency ISO/IEC 18004 ECC-M SVG QR placard modal with full 4-module quiet zone, and accessible `Cmd+K` / `Ctrl+K` Command Palette (`role="combobox"`) |
+| **Zero-JS Offline HTML Export & 4-Mode WCAG AAA** | Pure HTML5 + CSS `:checked` interactive player (`0` `<script>` tags, embedded exhibit plates, per-pin spotlights, 4-item multilingual Braille editions `EN / ES / KO / FR / ZH`), `.vtt` / `.mp3` / `.json` exports, `Aa` `17–32px` zero-overflow scaling, `21:1` Theater Mode, and full 4-mode OS accessibility (`prefers-reduced-motion`, `prefers-reduced-transparency`, `prefers-contrast: more`, `forced-colors: active`) |
 
 ---
 
@@ -42,10 +53,10 @@ Upload any custom `PNG`, `JPG`, `WEBP`, `SVG`, or multi-page `PDF` (via **Upload
 
 ## Try It in 60 Seconds (Webcam Optional)
 
-1. **Explore Spatial Anchoring & Saccade Reduction**
-   Open the live app, tap **Play ASL** (or **Start Live Session**), and click **Pin 2 (`Stepped Leader`)**. The surrounding exhibit dims to a spotlight, a `1px` sightline connects directly to the Safe-Quadrant transparent signer, and clicking **Avatar → Compare Legacy PiP** measures exact pixel saccade savings against a bottom-right corner PiP. Open **Avatar** to tune real-time WebGL2 `slg.3` alpha matting (`alphaLow` / `alphaHigh` / `despillStrength`).
-2. **Switch Exhibits, Tour, Study, or Jump via `Cmd+K` / `Ctrl+K`**
-   Press **`Cmd+K`** (macOS) or **`Ctrl+K`** (Windows/Linux) to switch across all 5 curated exhibits, jump to any pin or glossary ASL term, open **Deaf Study Studio** (Pin Check Quiz + ASL Glossary Flashcards with persisted progress), launch **Kiosk Mode** (`?mode=kiosk`), or open **QR Mobile Join**.
+1. **Explore Spatial Anchoring, Live Lifecycle & Alpha Tuning**
+   Open the live app, tap **Play ASL** (or **Start Live Session** to step through the 2-step connecting transition), and click **Pin 2 (`Stepped Leader`)**. The exhibit dims to a 35% spotlight, a `1px` sightline connects flush to the Safe-Quadrant transparent signer, and **Avatar -> Compare Legacy PiP** measures exact pixel saccade reduction against a bottom-right corner PiP. Expand **Avatar -> Alpha Matte Tuner** to fine-tune live WebGL2 `slg.3` edges (`alphaLow`, `alphaHigh`, `despillStrength`), and end a live session to view your structured **Session Receipt** summary.
+2. **Switch Exhibits, Tour, Study, Kiosk, or Jump via `Cmd+K` / `Ctrl+K`**
+   Press **`Cmd+K`** (macOS) or **`Ctrl+K`** (Windows/Linux) to switch across all 5 curated exhibits (with flush deterministic sightline tethers on **JWST Optics** and **DNA Replication**), jump to any pin or glossary ASL term, open **Deaf Study Studio** (Pin Check Quiz + ASL Glossary Flashcards backed by IndexedDB), launch **Kiosk Mode** (`?mode=kiosk`), or print a **Mobile QR Join** placard.
 3. **Ask in ASL, Collaborate in Pin Q&A, and Export Offline**
    Click **Ask in ASL** to test bidirectional signing with **zero webcam required** using bundled Public Domain 18-second `640x480` ASL clips streamed via `canvas.captureStream(30)` (or consent to your live camera). Compare `iris.5.glance` live drafts against `iris.5.gaze` word diffs, verify spoken audio with synchronized karaoke playback, post threaded Q&A directly on pins in **Pin Studio**, share a cryptographic cloud link (`/?deck=<id>`), or export a zero-script offline `.html` player, `.json` deck backup, `.vtt` captions, or timed `.mp3` voiceover.
 
@@ -54,33 +65,37 @@ Upload any custom `PNG`, `JPG`, `WEBP`, `SVG`, or multi-page `PDF` (via **Upload
 ## Architecture & Sign-Speak IRIS 5 Integration
 
 ```text
-Browser (React 19 + TypeScript + WebGL2 + Dynamic Engine Split + Lazy PDF.js Worker)
+Browser (React 19 + TypeScript + WebGL2 + Dynamic Engine/CSS Split + Lazy PDF.js Worker)
  ├── Spatial Stage & Safe-Quadrant Engine
- │    ├── SVG CTM Spotlight + 1px Sightline Tether + Legacy PiP Saccade Comparator
+ │    ├── SVG CTM Spotlight + Deterministic 1px Sightline Tether + Legacy PiP Saccade Comparator
  │    ├── WebGL2 Double-Height RGB+Alpha slg.3 Shader + Alpha Fine-Tuner -> Canvas2D -> Solid Fallback
+ │    ├── Mobile 3:4 Portrait Signer PiP (<=640px) + Bespoke @2x Matte WebP Asset Layer
  │    ├── Multi-Page PDF/SVG/Sobel Auto-Pinner + Guided Tour (0-rerender progress rail)
- │    └── Deaf Study Studio (IDB persistence) + Kiosk Mode + ISO 18004 SVG QR Join + Cmd+K Palette
+ │    └── 2-Step Connecting + Session Receipt Modal + Deaf Study Studio (IDB) + Kiosk + ISO QR + Cmd+K
  ├── Direct WebRTC WHIP + RFC 8840 Trickle ICE (audio-before-video SDP)
  │    └── DataChannel "sign-speak-events": slr.transcript.*, slg.render/cancel, asr.*, usage.update
- └── Single-Origin Cloudflare Worker + SQLite Durable Objects (/api/* + Static Assets)
-      ├── POST /api/realtime/session      -> Mint s8k_cs_ (iris.5.glance + glimpse + slg.3.md + beta)
-      ├── POST /api/realtime/register     -> Arm T+125s DO alarm server-side DELETE kill-switch
-      ├── POST /api/realtime/hangup       -> IP-verified ownership + wall-clock spend bounds
-      ├── POST /api/decks                 -> Persist cloud deck (256-bit SHA-256 editToken + orphan prune)
-      ├── GET  /api/decks/:id             -> Fetch shared deck + Pin Q&A threads (isolated read RPM)
-      ├── POST /api/decks/:id/threads     -> Append Deaf/Hearing Pin Q&A message (isolated thread RPM)
-      ├── POST /api/files                 -> Purpose-before-file multipart upload
-      ├── POST /api/translations          -> Batch iris.5.gaze Dual-Pass refinement + cancel + VTT
-      ├── POST /api/speech                -> Timed/text tts.1 MP3 with retry backoff
-      ├── POST /api/text-translate        -> Unmetered $0 multilingual caption translation
-      ├── POST /api/feedback              -> Unmetered $0 SLR seg_* rating & correction
-      └── GET  /api/usage-summary         -> Cached rolling 30d quota & concurrency guard
+ └── Single-Origin Cloudflare Worker + Dual SQLite Durable Objects (/api/* + Static Assets)
+      ├── BudgetGuardDO (Billing, Leases & Kill-Switch)
+      │    ├── POST /api/realtime/session      -> Mint s8k_cs_ (iris.5.glance + glimpse + slg.3.md + beta)
+      │    ├── POST /api/realtime/register     -> Arm T+125s DO alarm server-side DELETE kill-switch
+      │    ├── POST /api/realtime/hangup       -> IP-verified ownership + wall-clock spend bounds
+      │    └── GET  /api/usage-summary         -> Cached rolling 30d quota & concurrency guard
+      ├── DeckStoreDO (Isolated Cloud Decks & Pin Q&A Persistence)
+      │    ├── POST /api/decks                 -> Persist cloud deck (256-bit SHA-256 editToken + orphan prune)
+      │    ├── GET  /api/decks/:id             -> Fetch shared deck + Pin Q&A threads (isolated read RPM)
+      │    └── POST /api/decks/:id/threads     -> Append Deaf/Hearing Pin Q&A message (isolated thread RPM)
+      └── Stateless Sign-Speak Media & Utility Routes
+           ├── POST /api/files                 -> Purpose-before-file multipart upload
+           ├── POST /api/translations          -> Batch iris.5.gaze Dual-Pass refinement + cancel + VTT
+           ├── POST /api/speech                -> Timed/text tts.1 MP3 with retry backoff
+           ├── POST /api/text-translate        -> Unmetered $0 multilingual caption translation
+           └── POST /api/feedback              -> Unmetered $0 SLR seg_* rating & correction
 ```
 
 ### Key Engineering Decisions
 
-- **Quota & Concurrency Protection:** Sign-Speak accounts enforce a 2-session concurrency limit and a rolling 30-day input cap alongside credit grants. Our Cloudflare SQLite Durable Object enforces atomic per-IP and global leases, server-side wall-clock spend bounds, a `T+125s` automatic `DELETE /v1/realtime/calls/{id}` zombie kill-switch, and optional session-only BYOK (`X-User-Sign-Speak-Key`, never written to `localStorage` or logs).
-- **Cryptographic Cloud Deck Ownership:** Publishing a shared deck mints a 256-bit `edt_` `editToken` hashed with SHA-256 and verified in constant time on updates, preventing same-NAT overwrites while allowing safe forks. Deck writes, thread writes, and deck reads use isolated per-IP rate-limit buckets, and pin deletions atomically prune orphaned Q&A threads inside a single SQLite transaction.
+- **Separated `BudgetGuardDO` & `DeckStoreDO` Durable Objects:** Real-time Sign-Speak lease accounting, wall-clock spend caps, `T+125s` automatic `DELETE /v1/realtime/calls/{id}` zombie kill-switches, and session-only BYOK (`X-User-Sign-Speak-Key`, never stored in `localStorage` or logs) run exclusively in `BudgetGuardDO`. Shareable `/?deck=<id>` decks and Pin Q&A threads run in a dedicated `DeckStoreDO` SQLite Durable Object with cryptographic 256-bit `edt_` `editToken` verification (SHA-256 + timing-safe compare), isolated 3-bucket per-IP RPM limits, and atomic single-transaction orphan thread pruning.
+- **Lean Cold Boot & Strict CSP:** Critical Explore JS (`index.js < 220 kB` raw) and critical CSS (`< 48 kB`) dynamically split heavy drawers, dialogs, PDF.js worker, and deferred Study IndexedDB hydration out of the cold boot path, paired with self-hosted `Inter` WOFF2 fonts, `.webp`-only exhibit plates, bespoke `@2x` matte WebP emblems, and a tight Content-Security-Policy with zero third-party font origins.
 - **Pre-Capture Consent & Domain Safety (`packages/shared/src/safety-guardrail.ts`):** Live camera input and uploaded video require explicit biometric consent referencing Sign-Speak's Customer EULA, Commercial API Terms, and Privacy Policy. Shared client + Worker guardrails block Sign-Speak Commercial Terms §3.5 restricted domains.
 - **Zero-Webcam Public Domain Parity:** Three U.S. Federal Public Domain 18-second `640x480` H.264 ASL excerpts (NOAA NWS, The White House / Leah Katz-Hernandez, and Sen. Tom Harkin's 1990 U.S. Senate ADA floor speech via C-SPAN) are served same-origin under `apps/web/public/samples/` with provenance in `apps/web/public/samples/ATTRIBUTION.json`.
 
@@ -93,7 +108,7 @@ npm ci
 # Create workers/api/.dev.vars with:
 #   SIGN_SPEAK_API_KEY=<your-sign-speak-key>
 #   IP_HASH_SALT=<random-local-salt>
-npm run dev:api   # Cloudflare Worker + SQLite Durable Objects on :8787
+npm run dev:api   # Cloudflare Worker + BudgetGuardDO & DeckStoreDO on :8787
 npm run dev:web   # Vite dev server on :5173 proxying /api -> :8787
 ```
 
@@ -105,15 +120,19 @@ All checks run locally with zero paid API calls and zero Playwright/Puppeteer de
 
 ```bash
 npm run typecheck      # Strict tsc across @sightline/shared, @sightline/api, @sightline/web
-npm run test           # Workspace Vitest suites (shared contracts, workerd DO/API, web/engine)
-npm run build          # Production Vite bundle with dynamic engine split & lazy PDF.js worker
+npm run test           # Workspace Vitest suites (shared contracts, workerd BudgetGuardDO/DeckStoreDO/API, web/engine)
+npm run build          # Production Vite bundle with dynamic engine/CSS split & lazy PDF.js worker
 npm run test:craft     # Architectural Matte Craft & Hygiene CI gate across apps/web/src, packages/shared/src, workers/api/src
-npm run test:e2e:cdp   # Node 22+ headless Edge/Chrome CDP regression suite (1440x900, 390x844, 360x800)
+npm run test:e2e:cdp   # 28-check Node 22+ headless Edge/Chrome CDP regression suite (1440x900, 390x844, 360x800, 360x640)
 ```
 
-### Headless CDP Browser Regression Options
+### 28-Check Headless CDP Browser Regression Suite
 
-`test:e2e:cdp` launches a local Edge or Chrome binary in an isolated temporary profile (deleted automatically in `finally`), verifies `1440x900`, `390x844`, and `360x800` invariants (0 console/page/HTTP errors, `0px` horizontal overflow, `posterReady="true"` within 1s including cold `360x800`, desktop `.stage-dark >= 60%`, `>=44px` pin hit targets, `360x800` `Ask in ASL` above fold, `Play ASL` transparent canvas corners `alpha === 0`, `Compare Legacy PiP` zero callout collision, Offline HTML Export `0` `<script>` tags + Pin 1 integrity + strictly `4` items per `es/ko/fr/zh`, Glossary popover keeping `ActionDock` above `900px`, single-modal exclusivity, `?mode=kiosk` stage `>=72%`, `Ctrl+K` Command Palette, QR Join SVG modal, `/?deck=deck_nonexistent12` 404 banner, and unique SHA-256 across all captured screenshots):
+`test:e2e:cdp` launches a local Edge or Chrome binary in an isolated temporary profile (deleted automatically in `finally`) and verifies **28 live browser assertions** across `1440x900`, `390x844`, `360x800`, and `360x640`:
+
+- **Layout, Poster & Touch Invariants:** `0px` horizontal overflow across all four viewports, `posterReady="true"` within `1s` on cold boot, desktop `.stage-dark >= 60%`, `>= 44x44px` pin hit targets (`1440px`, `390px`, `360px`), `Ask in ASL` above fold on both `360x800` and short-viewport `360x640` with `[data-testid="mobile-portrait-pip"]` height `>= 110px`, and `Aa 32` desktop vertical fit (`scrollHeight <= 900px`).
+- **Spatial Compositing & Interactive Controls:** `Play ASL` transparent canvas corners (`alpha === 0`), `Compare Legacy PiP` zero callout collision, `NOAA -> JWST -> DNA` deterministic tether-to-card horizontal gap `<= 4px`, expanded `Alpha Matte Tuner` unclipped (`top >= 0`, `Drag Avatar` visible, `"Dark Studio"` untruncated), Glossary popover keeping `ActionDock` above `900px`, single-modal exclusivity, `Ctrl+K` Command Palette, ISO QR Join SVG modal, `?mode=kiosk` (`>= 72%` stage height), and `/?deck=deck_nonexistent12` 404 alert banner.
+- **Persistence, Accessibility & Runtime Hygiene:** Study ASL Gloss verification + true IndexedDB reload persistence with `localStorage` wiped, zero-script Offline HTML Export (`0` `<script>` tags, Pin 1 intact, strictly `4` items per `es/ko/fr/zh`), 4-mode OS accessibility emulation (`prefers-reduced-motion`, `prefers-reduced-transparency`, `prefers-contrast: more`, `forced-colors: active`), zero console/page/HTTP errors, and unique SHA-256 hashes across all 18 captured PNG screenshots.
 
 ```bash
 # Auto-spawn local vite preview against apps/web/dist
