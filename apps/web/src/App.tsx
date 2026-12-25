@@ -24,9 +24,18 @@ export function App() {
         Skip to spatial ASL stage
       </a>
 
+      {/* Centralized screen-reader announcements kept mounted across explore & bidirectional modes (PRUNE-1) */}
+      <div className="visually-hidden" aria-live="polite" aria-atomic="true">
+        {store.politeAnnouncement}
+      </div>
+      <div className="visually-hidden" aria-live="assertive" aria-atomic="true">
+        {store.assertiveAnnouncement || store.engineState.errorMessage || ''}
+      </div>
+
       <SubNavBar
         exhibits={store.exhibits}
         activeExhibitId={store.activeExhibit.id}
+        stageMode={store.stageMode}
         captionScale={store.captionScale}
         contrastMode={store.contrastMode}
         targetLanguage={store.targetLanguage}
@@ -56,6 +65,7 @@ export function App() {
         <SpatialStage
           exhibit={store.activeExhibit}
           activePin={store.activePin}
+          segments={store.activeSegments}
           stageMode={store.stageMode}
           videoSource={store.videoSource}
           webcamStream={store.webcamStream}
@@ -66,6 +76,7 @@ export function App() {
           contrastMode={store.contrastMode}
           dragAnchorEnabled={store.dragAnchorEnabled}
           addPinMode={store.addPinMode}
+          manualSigningActive={store.manualSigningActive}
           activeCaptionText={store.activeCaptionText}
           onSelectPin={store.selectPin}
           onMovePin={(pinId, x, y, commit) => store.updatePin(pinId, { x, y }, commit)}
@@ -81,31 +92,36 @@ export function App() {
             void store.endLiveSession();
           }}
           onOpenPinDrawer={() => store.setPinDrawerOpen(true)}
+          onSelectPdfPage={(page) => void store.selectPdfPage(page)}
           onDropArtifactFile={(file) => void store.importCustomArtifact(file)}
           onRequestWebcam={() => void store.requestWebcamSource()}
           onSwitchToSample={store.chooseZeroBiometricSample}
+          onStartManualSigning={() => void store.startManualSigning()}
+          onStopManualSigning={() => void store.stopManualSigning()}
           onTriggerGaze={() => void store.triggerGazeRefinement()}
           onCancelGaze={store.cancelGazeRefinement}
           onAcceptGaze={store.acceptGazeAnnotation}
           onRevertGaze={store.revertGazeAnnotation}
           onPinAnnotation={store.pinCurrentAnnotation}
+          onSubmitFeedback={store.submitSegmentFeedback}
           onPlayKaraoke={() => void store.playKaraokeTts()}
           onStopKaraoke={store.stopKaraokeTts}
           onExitBidirectional={() => store.setStageMode('explore')}
         />
 
-        <CaptionKaraokeRail
-          segments={store.activeSegments}
-          translatedCaption={store.translatedCaption}
-          translationOrigin={store.translationOrigin}
-          targetLanguage={store.targetLanguage}
-          engineState={store.engineState}
-          apiAvailable={store.usageSummary.available && store.usageSummary.signSpeakKeyConfigured}
-          politeAnnouncement={store.politeAnnouncement}
-          assertiveAnnouncement={store.assertiveAnnouncement}
-          onSubmitFeedback={store.submitSegmentFeedback}
-          onOpenByok={() => store.setByokOpen(true)}
-        />
+        {/* PRUNE-1: Omit duplicate CaptionKaraokeRail in bidirectional mode */}
+        {store.stageMode !== 'bidirectional' ? (
+          <CaptionKaraokeRail
+            segments={store.activeSegments}
+            translatedCaption={store.translatedCaption}
+            translationOrigin={store.translationOrigin}
+            targetLanguage={store.targetLanguage}
+            engineState={store.engineState}
+            apiAvailable={store.usageSummary.available && store.usageSummary.signSpeakKeyConfigured}
+            onSubmitFeedback={store.submitSegmentFeedback}
+            onOpenByok={() => store.setByokOpen(true)}
+          />
+        ) : null}
 
         <ActionDock
           exhibit={store.activeExhibit}
@@ -115,6 +131,7 @@ export function App() {
           stageMode={store.stageMode}
           replyTrayOpen={store.replyTrayOpen}
           hearingReplyDraft={store.hearingReplyDraft}
+          micActive={store.micActive}
           byokKey={store.byokKey}
           guardrailBlocked={store.guardrail.blocked}
           onAskInAsl={() => {
@@ -124,8 +141,8 @@ export function App() {
               void store.openAskInAsl('sample');
             }
           }}
-          onRunSampleAsl={() => void store.openAskInAsl('sample')}
           onToggleReplyTray={() => store.setReplyTrayOpen((v) => !v)}
+          onToggleMic={() => void store.toggleHearingMic()}
           onChangeReplyDraft={store.setHearingReplyDraft}
           onSubmitHearingReply={(text) => void store.submitHearingReply(text)}
           onAnnounce={store.announcePolite}
@@ -144,18 +161,16 @@ export function App() {
         onClose={() => store.setPinDrawerOpen(false)}
         onSelectPin={store.selectPin}
         onStartAddPin={() => store.setAddPinMode(true)}
-        onUpdatePin={(pinId, patch) => store.updatePin(pinId, patch, true)}
+        onUpdatePin={store.updatePin}
         onDeletePin={store.deletePin}
-        onResetAnchor={() => store.setPinManualAnchor(null)}
+        onResetAnchor={() => store.setPinManualAnchor(null, true)}
         onAddGlossaryTerm={store.addGlossaryTerm}
         onRemoveGlossaryTerm={store.removeGlossaryTerm}
         onUndo={store.undo}
         onRedo={store.redo}
         onResetExhibit={store.resetActiveExhibit}
-        onTriggerGaze={() => void store.triggerGazeRefinement()}
-        onCancelGaze={store.cancelGazeRefinement}
-        onAcceptGaze={store.acceptGazeAnnotation}
-        onRevertGaze={store.revertGazeAnnotation}
+        onSelectPdfPage={(page) => void store.selectPdfPage(page)}
+        onOpenBidirectional={() => void store.openAskInAsl('sample')}
       />
 
       <ConsentSheet

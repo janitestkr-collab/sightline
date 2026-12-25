@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { OFFLINE_TRANSLATIONS } from '../exhibits';
 import {
   buildStandaloneHtmlBundle,
   buildWebVtt,
@@ -21,14 +22,68 @@ export interface ActionDockProps {
   stageMode: StageMode;
   replyTrayOpen: boolean;
   hearingReplyDraft: string;
+  micActive: boolean;
   byokKey: string | null;
   guardrailBlocked: boolean;
   onAskInAsl: () => void;
-  onRunSampleAsl: () => void;
   onToggleReplyTray: () => void;
+  onToggleMic: () => void;
   onChangeReplyDraft: (value: string) => void;
   onSubmitHearingReply: (text: string) => void;
   onAnnounce: (msg: string) => void;
+}
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ''));
+    reader.onerror = () => reject(new Error('Failed to encode diagram asset.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function resolveInlineExhibitImage(plateImage: string): Promise<string> {
+  if (/^data:image\//i.test(plateImage)) return plateImage;
+  try {
+    const resp = await fetch(plateImage);
+    if (!resp.ok) return plateImage;
+    const blob = await resp.blob();
+    return await blobToDataUrl(blob);
+  } catch {
+    return plateImage;
+  }
+}
+
+function buildWordCountTimedSegments(
+  exhibit: ExhibitAsset,
+  segments: TranscriptSegment[],
+): Array<{ text: string; start: number; end: number }> {
+  const liveTimed = segments.filter(
+    (s) =>
+      s.source === 'slr_batch' &&
+      typeof s.startSec === 'number' &&
+      typeof s.endSec === 'number' &&
+      s.endSec > s.startSec &&
+      s.text.trim().length > 0,
+  );
+  if (liveTimed.length > 0) {
+    return liveTimed.map((s) => ({
+      text: s.text.trim(),
+      start: Math.round(s.startSec! * 10) / 10,
+      end: Math.round(s.endSec! * 10) / 10,
+    }));
+  }
+
+  let cursor = 0;
+  return exhibit.pins.map((pin) => {
+    const clean = pin.signingScript.trim();
+    const wordCount = clean.split(/\s+/).filter(Boolean).length;
+    const duration = Math.max(1.8, Math.round((wordCount / 2.4) * 10) / 10);
+    const start = Math.round(cursor * 10) / 10;
+    const end = Math.round((cursor + duration) * 10) / 10;
+    cursor = end + 0.6;
+    return { text: clean, start, end };
+  });
 }
 
 export function ActionDock({
@@ -39,53 +94,110 @@ export function ActionDock({
   stageMode,
   replyTrayOpen,
   hearingReplyDraft,
+  micActive,
   byokKey,
   guardrailBlocked,
   onAskInAsl,
-  onRunSampleAsl,
   onToggleReplyTray,
+  onToggleMic,
   onChangeReplyDraft,
   onSubmitHearingReply,
   onAnnounce,
 }: ActionDockProps) {
+  const exportWrapRef = useRef<HTMLDivElement | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
   const [exportingMp3, setExportingMp3] = useState(false);
+  const [exportingHtml, setExportingHtml] = useState(false);
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 833px)').matches
+      : false,
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(max-width: 833px)');
+    const onChange = (e: MediaQueryListEvent) => setIsMobileViewport(e.matches);
+    setIsMobileViewport(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  useEffect(() => {
+    if (!exportOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setExportOpen(false);
+    };
+    const onPointerDown = (e: PointerEvent) => {
+      if (exportWrapRef.current && !exportWrapRef.current.contains(e.target as Node)) {
+        setExportOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('pointerdown', onPointerDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('pointerdown', onPointerDown);
+    };
+  }, [exportOpen]);
 
   const slug = exhibit.id.replace(/[^a-z0-9-]+/gi, '-').toLowerCase();
 
   const handleExportVtt = () => {
     const vtt = buildWebVtt(segments, exhibit.pins);
-    triggerFileDownload(new Blob([vtt], { type: 'text/vtt;charset=utf-8' }), `sightline-${slug}.vtt`);
+    triggerFileDownload(
+      new Blob([vtt], { type: 'text/vtt;charset=utf-8' }),
+      `sightline-${slug}.vtt`,
+    );
     setExportOpen(false);
     onAnnounce('Exported WebVTT caption track.');
   };
 
-  const handleExportHtml = () => {
-    const html = buildStandaloneHtmlBundle({
-      exhibit,
-      segments,
-      translatedCaptions:
-        targetLanguage !== 'en' && translatedCaption
-          ? { [targetLanguage]: translatedCaption }
-          : {},
-      activeLanguage: targetLanguage,
-    });
-    triggerFileDownload(
-      new Blob([html], { type: 'text/html;charset=utf-8' }),
-      `sightline-${slug}-bundle.html`,
-    );
-    setExportOpen(false);
-    onAnnounce('Exported standalone Braille-ready HTML bundle.');
+  const handleExportHtml = async () => {
+    setExportingHtml(true);
+    try {
+      const inlinePlate = await resolveInlineExhibitImage(exhibit.plateImage);
+      const exhibitWithEmbeddedPlate: ExhibitAsset = {
+        ...exhibit,
+        plateImage: inlinePlate,
+      };
+      const translatedCaptions: Record<string, string> = {};
+      if (targetLanguage !== 'en') {
+        const pinTranslations = exhibit.pins
+          .map((pin) => OFFLINE_TRANSLATIONS[pin.id]?.[targetLanguage])
+          .filter(Boolean)
+          .join(' ');
+        const combined = translatedCaption || pinTranslations;
+        if (combined) translatedCaptions[targetLanguage] = combined;
+      }
+
+      const html = buildStandaloneHtmlBundle({
+        exhibit: exhibitWithEmbeddedPlate,
+        segments,
+        translatedCaptions,
+        activeLanguage: targetLanguage,
+      });
+      triggerFileDownload(
+        new Blob([html], { type: 'text/html;charset=utf-8' }),
+        `sightline-${slug}-bundle.html`,
+      );
+      onAnnounce('Exported standalone Braille-ready HTML bundle with embedded diagram.');
+    } finally {
+      setExportingHtml(false);
+      setExportOpen(false);
+    }
   };
 
   const handleExportMp3 = async () => {
+    if (guardrailBlocked) {
+      onAnnounce('Voiceover MP3 export is blocked while a Sign-Speak Terms §3.5 restriction is active.');
+      setExportOpen(false);
+      return;
+    }
+
     setExportingMp3(true);
     try {
-      const timed = exhibit.pins.map((p, idx) => ({
-        text: p.signingScript,
-        start: idx * 5,
-        end: idx * 5 + 4.5,
-      }));
+      const timed = buildWordCountTimedSegments(exhibit, segments);
       const blob = await getSightlineEngine().exportVoiceoverMp3({
         exhibitSlug: slug,
         segments: timed,
@@ -93,42 +205,41 @@ export function ActionDock({
       });
       triggerFileDownload(blob, `sightline-${slug}-voiceover.mp3`);
       onAnnounce('Exported synchronized MP3 voiceover.');
-    } catch {
-      onAnnounce('Voiceover MP3 requires an active Sign-Speak Worker endpoint. WebVTT and HTML exports work offline.');
+    } catch (err) {
+      const msg = err instanceof Error && err.message ? err.message : '';
+      onAnnounce(
+        msg
+          ? `Voiceover MP3 failed: ${msg}`
+          : 'Voiceover MP3 requires an active Sign-Speak Worker endpoint. WebVTT and HTML exports work offline.',
+      );
     } finally {
       setExportingMp3(false);
       setExportOpen(false);
     }
   };
 
+  // On mobile (<=833px) in Explore mode, Ask in ASL is the SOLE #0066cc Action Blue primary pill CTA
+  const askIsPrimaryCta = isMobileViewport && stageMode === 'explore';
+
   return (
     <section className="action-dock" aria-label="Primary communication actions">
       <div className="action-dock-inner">
-        {/* Group 1: Ask in ASL (with Signing-Hand Icon) + Zero-Biometric Sample */}
+        {/* PRUNE-4: 3 balanced actions only (duplicate Sample 18s removed) */}
         <div className="dock-group">
           <button
             type="button"
-            className="dock-action-btn"
+            className={askIsPrimaryCta ? 'btn-primary-pill dock-primary-cta' : 'dock-action-btn'}
             aria-pressed={stageMode === 'bidirectional'}
             disabled={guardrailBlocked}
             onClick={onAskInAsl}
           >
-            <SigningHandIcon size={20} />
+            <SigningHandIcon size={19} />
             <span>Ask in ASL</span>
-          </button>
-          <button
-            type="button"
-            className="btn-pearl"
-            disabled={guardrailBlocked}
-            onClick={onRunSampleAsl}
-          >
-            Sample 18s
           </button>
         </div>
 
         <span className="dock-divider" aria-hidden="true" />
 
-        {/* Group 2: Hearing Reply */}
         <div className="dock-group">
           <button
             type="button"
@@ -137,15 +248,14 @@ export function ActionDock({
             disabled={guardrailBlocked}
             onClick={onToggleReplyTray}
           >
-            <MicrophoneIcon size={19} />
-            <span>Hearing Reply</span>
+            <MicrophoneIcon size={18} />
+            <span>{isMobileViewport ? 'Reply' : 'Hearing Reply'}</span>
           </button>
         </div>
 
         <span className="dock-divider" aria-hidden="true" />
 
-        {/* Group 3: Export (.vtt / .mp3 / .html) */}
-        <div className="dock-group export-menu-wrap">
+        <div className="dock-group export-menu-wrap" ref={exportWrapRef}>
           <button
             type="button"
             className="dock-action-btn"
@@ -153,38 +263,46 @@ export function ActionDock({
             aria-haspopup="menu"
             onClick={() => setExportOpen((prev) => !prev)}
           >
-            <ExportIcon size={19} />
-            <span>Export Bundle</span>
+            <ExportIcon size={18} />
+            <span>{isMobileViewport ? 'Export' : 'Export Bundle'}</span>
           </button>
 
           {exportOpen ? (
             <div className="export-popover" role="menu" aria-label="Export formats">
               <button type="button" role="menuitem" className="export-menu-item" onClick={handleExportVtt}>
                 <span className="export-item-title">Captions (.vtt)</span>
-                <span className="export-item-sub">Offline WebVTT</span>
+                <span className="export-item-sub">WebVTT</span>
               </button>
               <button
                 type="button"
                 role="menuitem"
                 className="export-menu-item"
-                disabled={exportingMp3}
+                disabled={exportingMp3 || guardrailBlocked}
                 onClick={() => void handleExportMp3()}
               >
                 <span className="export-item-title">
                   {exportingMp3 ? 'Synthesizing…' : 'Voiceover (.mp3)'}
                 </span>
-                <span className="export-item-sub">Sign-Speak TTS API</span>
+                <span className="export-item-sub">TTS</span>
               </button>
-              <button type="button" role="menuitem" className="export-menu-item" onClick={handleExportHtml}>
-                <span className="export-item-title">Offline Archive (.html)</span>
-                <span className="export-item-sub">Offline Braille HTML</span>
+              <button
+                type="button"
+                role="menuitem"
+                className="export-menu-item"
+                disabled={exportingHtml}
+                onClick={() => void handleExportHtml()}
+              >
+                <span className="export-item-title">
+                  {exportingHtml ? 'Packaging…' : 'Archive (.html)'}
+                </span>
+                <span className="export-item-sub">Braille</span>
               </button>
             </div>
           ) : null}
         </div>
       </div>
 
-      {/* Inline Hearing Reply Tray — signs directly through SLG.3 avatar + karaoke TTS */}
+      {/* Inline Hearing Reply Tray — supports live asr.1 Mic toggle AND typed avatar signing */}
       {replyTrayOpen ? (
         <div className="reply-tray">
           <form
@@ -194,6 +312,17 @@ export function ActionDock({
               onSubmitHearingReply(hearingReplyDraft);
             }}
           >
+            <button
+              type="button"
+              className="btn-pearl"
+              aria-pressed={micActive}
+              disabled={guardrailBlocked}
+              onClick={onToggleMic}
+            >
+              <MicrophoneIcon size={16} />
+              <span>{micActive ? 'Mute Mic' : 'Mic (asr.1)'}</span>
+            </button>
+
             <label htmlFor="hearing-reply-input" className="visually-hidden">
               Type a hearing reply for the spatial ASL avatar
             </label>
@@ -201,12 +330,16 @@ export function ActionDock({
               id="hearing-reply-input"
               type="text"
               className="reply-input"
-              placeholder="Type a reply for the spatial ASL avatar to sign…"
+              placeholder={
+                micActive
+                  ? 'Listening via Sign-Speak asr.1, or type a reply…'
+                  : 'Type a reply for the spatial ASL avatar to sign…'
+              }
               value={hearingReplyDraft}
               onChange={(e) => onChangeReplyDraft(e.target.value)}
               required
             />
-            <button type="submit" className="btn-dark-utility">
+            <button type="submit" className="utility-commit" disabled={guardrailBlocked}>
               Sign on Avatar
             </button>
           </form>

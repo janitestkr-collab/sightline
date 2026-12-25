@@ -1,7 +1,6 @@
-import { useEffect, useState } from 'react';
-import { computeWordDiff } from '../state/engine-bridge';
+import { useEffect, useRef, useState } from 'react';
 import type { ExhibitAsset, SpatialPin } from '../state/types';
-import { CheckIcon, CloseIcon, RedoIcon, ResetIcon, UndoIcon } from './Icons';
+import { CloseIcon, RedoIcon, ResetIcon, UndoIcon } from './Icons';
 
 export interface PinEditorDrawerProps {
   open: boolean;
@@ -13,7 +12,11 @@ export interface PinEditorDrawerProps {
   onClose: () => void;
   onSelectPin: (pinId: string) => void;
   onStartAddPin: () => void;
-  onUpdatePin: (pinId: string, patch: Partial<SpatialPin>) => void;
+  onUpdatePin: (
+    pinId: string,
+    patch: Partial<SpatialPin>,
+    recordHistory?: boolean | 'debounced',
+  ) => void;
   onDeletePin: (pinId: string) => void;
   onResetAnchor: () => void;
   onAddGlossaryTerm: (term: string) => void;
@@ -21,10 +24,8 @@ export interface PinEditorDrawerProps {
   onUndo: () => void;
   onRedo: () => void;
   onResetExhibit: () => void;
-  onTriggerGaze: () => void;
-  onCancelGaze: (jobId?: string) => void;
-  onAcceptGaze: (annotationId: string) => void;
-  onRevertGaze: (annotationId: string) => void;
+  onSelectPdfPage?: (pageNumber: number) => void;
+  onOpenBidirectional: () => void;
 }
 
 export function PinEditorDrawer({
@@ -45,43 +46,75 @@ export function PinEditorDrawer({
   onUndo,
   onRedo,
   onResetExhibit,
-  onTriggerGaze,
-  onCancelGaze,
-  onAcceptGaze,
-  onRevertGaze,
+  onSelectPdfPage,
+  onOpenBidirectional,
 }: PinEditorDrawerProps) {
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
   const [newTerm, setNewTerm] = useState('');
 
+  // Native <dialog>.showModal() with top-layer focus trap, scroll containment, and automatic focus restore
   useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+
+    if (open && !dialog.open) {
+      dialog.showModal();
+    } else if (!open && dialog.open) {
+      dialog.close();
+    }
+  }, [open]);
+
+  // Safari light-dismiss fallback (Modern Web Guidance) + sync close event to React state
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+
+    const handleClose = () => onClose();
+    dialog.addEventListener('close', handleClose);
+
+    const handleBackdropClick = (event: MouseEvent) => {
+      if ('closedBy' in HTMLDialogElement.prototype) return;
+      if (event.target !== dialog) return;
+      const rect = dialog.getBoundingClientRect();
+      const inside =
+        rect.top <= event.clientY &&
+        event.clientY <= rect.top + rect.height &&
+        rect.left <= event.clientX &&
+        event.clientX <= rect.left + rect.width;
+      if (!inside) dialog.close();
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
+    dialog.addEventListener('click', handleBackdropClick);
 
-  if (!open) return null;
+    return () => {
+      dialog.removeEventListener('close', handleClose);
+      dialog.removeEventListener('click', handleBackdropClick);
+    };
+  }, [onClose]);
 
-  const latestAnnotation = activePin.annotations[0];
-  const glanceText = latestAnnotation?.glanceText ?? exhibit.sampleDraftText ?? activePin.signingScript;
-  const gazeText = latestAnnotation?.gazeText ?? exhibit.sampleRefinedText ?? activePin.signingScript;
-  const diffTokens = latestAnnotation?.diffTokens ?? computeWordDiff(glanceText, gazeText);
+  const pageCount = exhibit.pageCount ?? 1;
+  const currentPage = exhibit.currentPage ?? 1;
 
   return (
-    <div
-      className="drawer-backdrop"
-      role="presentation"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
+    <dialog
+      ref={dialogRef}
+      className="pin-drawer-dialog"
+      aria-labelledby="pin-drawer-title"
+      {...({ closedby: 'any' } as Record<string, string>)}
     >
-      <aside className="pin-drawer" role="dialog" aria-modal="true" aria-labelledby="pin-drawer-title">
+      <div className="pin-drawer">
         <div className="pin-drawer-header">
-          <h2 id="pin-drawer-title" className="pin-drawer-title">
-            Pin Studio
-          </h2>
-          <button type="button" className="btn-pearl" aria-label="Close Pin Studio" onClick={onClose}>
+          <div>
+            <h2 id="pin-drawer-title" className="pin-drawer-title">
+              Pin Studio
+            </h2>
+            <p className="form-hint">{exhibit.title}</p>
+          </div>
+          <button
+            type="button"
+            className="btn-pearl"
+            aria-label="Close Pin Studio"
+            onClick={() => dialogRef.current?.close()}
+          >
             <CloseIcon size={18} />
           </button>
         </div>
@@ -120,7 +153,37 @@ export function PinEditorDrawer({
             </div>
           </div>
 
-          {/* Spatial Pin List + Place New Pin */}
+          {/* Multi-Page PDF Stepper (shown when uploaded PDF has >1 page) */}
+          {pageCount > 1 && onSelectPdfPage ? (
+            <div className="drawer-section">
+              <div className="pin-context-header">
+                <h3 className="drawer-section-heading">PDF Page</h3>
+                <span className="form-hint tabular-nums">
+                  Page {currentPage} of {pageCount}
+                </span>
+              </div>
+              <div className="history-bar">
+                <button
+                  type="button"
+                  className="btn-pearl"
+                  disabled={currentPage <= 1}
+                  onClick={() => onSelectPdfPage(currentPage - 1)}
+                >
+                  Previous Page
+                </button>
+                <button
+                  type="button"
+                  className="btn-pearl"
+                  disabled={currentPage >= pageCount}
+                  onClick={() => onSelectPdfPage(currentPage + 1)}
+                >
+                  Next Page
+                </button>
+              </div>
+            </div>
+          ) : null}
+
+          {/* Spatial Pin List + Place New Pin (PRUNE-6: clean list without stacked Remove buttons) */}
           <div className="drawer-section">
             <div className="pin-context-header">
               <h3 className="drawer-section-heading">
@@ -128,10 +191,10 @@ export function PinEditorDrawer({
               </h3>
               <button
                 type="button"
-                className="btn-dark-utility"
+                className="utility-commit"
                 onClick={() => {
                   onStartAddPin();
-                  onClose();
+                  dialogRef.current?.close();
                 }}
               >
                 Place New Pin
@@ -156,25 +219,27 @@ export function PinEditorDrawer({
                         {Math.round(pin.x * 100)}%, {Math.round(pin.y * 100)}%
                       </span>
                     </button>
-                    {exhibit.pins.length > 1 ? (
-                      <button
-                        type="button"
-                        className="btn-pearl"
-                        aria-label={`Delete pin ${pin.index}: ${pin.title}`}
-                        onClick={() => onDeletePin(pin.id)}
-                      >
-                        Remove
-                      </button>
-                    ) : null}
                   </li>
                 );
               })}
             </ul>
           </div>
 
-          {/* Active Pin Editor */}
+          {/* Active Pin Editor (debounced Undo bursts + demoted Remove action) */}
           <div className="drawer-section">
-            <h3 className="drawer-section-heading">Edit Pin {activePin.index}</h3>
+            <div className="pin-context-header">
+              <h3 className="drawer-section-heading">Edit Pin {activePin.index}</h3>
+              {exhibit.pins.length > 1 ? (
+                <button
+                  type="button"
+                  className="btn-quiet-danger"
+                  aria-label={`Delete active pin ${activePin.index}: ${activePin.title}`}
+                  onClick={() => onDeletePin(activePin.id)}
+                >
+                  Delete Pin
+                </button>
+              ) : null}
+            </div>
 
             <div className="form-field">
               <label htmlFor="pin-title-input" className="form-label">
@@ -185,7 +250,7 @@ export function PinEditorDrawer({
                 type="text"
                 className="form-input"
                 value={activePin.title}
-                onChange={(e) => onUpdatePin(activePin.id, { title: e.target.value })}
+                onChange={(e) => onUpdatePin(activePin.id, { title: e.target.value }, 'debounced')}
               />
             </div>
 
@@ -204,7 +269,11 @@ export function PinEditorDrawer({
                   onChange={(e) => {
                     const num = Number(e.target.value);
                     if (Number.isFinite(num)) {
-                      onUpdatePin(activePin.id, { x: Math.min(0.94, Math.max(0.06, num / 100)) });
+                      onUpdatePin(
+                        activePin.id,
+                        { x: Math.min(0.94, Math.max(0.06, num / 100)) },
+                        'debounced',
+                      );
                     }
                   }}
                 />
@@ -224,7 +293,11 @@ export function PinEditorDrawer({
                   onChange={(e) => {
                     const num = Number(e.target.value);
                     if (Number.isFinite(num)) {
-                      onUpdatePin(activePin.id, { y: Math.min(0.94, Math.max(0.06, num / 100)) });
+                      onUpdatePin(
+                        activePin.id,
+                        { y: Math.min(0.94, Math.max(0.06, num / 100)) },
+                        'debounced',
+                      );
                     }
                   }}
                 />
@@ -244,7 +317,11 @@ export function PinEditorDrawer({
                   onChange={(e) => {
                     const num = Number(e.target.value);
                     if (Number.isFinite(num)) {
-                      onUpdatePin(activePin.id, { radius: Math.min(0.24, Math.max(0.08, num / 100)) });
+                      onUpdatePin(
+                        activePin.id,
+                        { radius: Math.min(0.24, Math.max(0.08, num / 100)) },
+                        'debounced',
+                      );
                     }
                   }}
                 />
@@ -259,7 +336,7 @@ export function PinEditorDrawer({
                 id="pin-summary-input"
                 className="form-textarea"
                 value={activePin.summary}
-                onChange={(e) => onUpdatePin(activePin.id, { summary: e.target.value })}
+                onChange={(e) => onUpdatePin(activePin.id, { summary: e.target.value }, 'debounced')}
               />
             </div>
 
@@ -271,7 +348,9 @@ export function PinEditorDrawer({
                 id="pin-script-input"
                 className="form-textarea"
                 value={activePin.signingScript}
-                onChange={(e) => onUpdatePin(activePin.id, { signingScript: e.target.value })}
+                onChange={(e) =>
+                  onUpdatePin(activePin.id, { signingScript: e.target.value }, 'debounced')
+                }
               />
             </div>
 
@@ -282,14 +361,14 @@ export function PinEditorDrawer({
             ) : null}
           </div>
 
-          {/* Domain Glossary (fed live to asr.hint and REST hint) */}
+          {/* Domain Glossary (fed to asr.hint and REST hint) */}
           <div className="drawer-section">
             <div className="pin-context-header">
               <h3 className="drawer-section-heading">Domain Glossary</h3>
               <span className="form-hint tabular-nums">{activeGlossaryHint.length} / 450 chars</span>
             </div>
             <p className="form-hint">
-              Injected automatically into Sign-Speak realtime asr.hint and IRIS 5 Gaze batch hint.
+              Fed into Sign-Speak realtime asr.hint and IRIS 5 Gaze batch hint. Glossary updates apply on next live session.
             </p>
             <div className="glossary-chips">
               {exhibit.glossary.map((term) => (
@@ -322,75 +401,37 @@ export function PinEditorDrawer({
                 id="glossary-term-input"
                 type="text"
                 className="form-input"
-                placeholder="Add acronym or technical term…"
+                placeholder="Add acronym or term…"
                 value={newTerm}
                 onChange={(e) => setNewTerm(e.target.value)}
               />
-              <button type="submit" className="btn-dark-utility">
+              <button type="submit" className="utility-commit">
                 Add
               </button>
             </form>
           </div>
 
-          {/* Glance vs Gaze Dual-Pass Word Diff */}
+          {/* PRUNE-6: Concise 1-click bridge to Bidirectional Glance->Gaze view (no 3rd duplicate diff) */}
           <div className="drawer-section">
-            <h3 className="drawer-section-heading">Glance vs Gaze Refinement</h3>
-            <p className="form-hint">
-              Compare live continuous IRIS 5 Glance phrasing against deep IRIS 5 Gaze batch refinement.
-            </p>
-            <p className="dual-pass-text">
-              {diffTokens.map((tok, i) => (
-                <span
-                  key={`${tok.op}-${i}`}
-                  className={
-                    tok.op === 'remove'
-                      ? 'diff-removed'
-                      : tok.op === 'add'
-                        ? 'diff-added'
-                        : undefined
-                  }
-                >
-                  {tok.text}{' '}
-                </span>
-              ))}
-            </p>
-            <div className="history-bar">
-              {latestAnnotation?.status === 'refining' ? (
-                <button
-                  type="button"
-                  className="btn-pearl"
-                  onClick={() => onCancelGaze(latestAnnotation.gazeJobId)}
-                >
-                  Cancel Gaze Job
-                </button>
-              ) : (
-                <button type="button" className="btn-dark-utility" onClick={onTriggerGaze}>
-                  Refine with IRIS 5 Gaze
-                </button>
-              )}
-              {latestAnnotation?.gazeText ? (
-                <>
-                  <button
-                    type="button"
-                    className="btn-pearl"
-                    onClick={() => onAcceptGaze(latestAnnotation.id)}
-                  >
-                    <CheckIcon size={15} />
-                    <span>Accept Gaze</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-pearl"
-                    onClick={() => onRevertGaze(latestAnnotation.id)}
-                  >
-                    Revert to Glance
-                  </button>
-                </>
-              ) : null}
+            <div className="pin-context-header">
+              <h3 className="drawer-section-heading">IRIS 5 Gaze Refinement</h3>
+              <button
+                type="button"
+                className="btn-pearl"
+                onClick={() => {
+                  dialogRef.current?.close();
+                  onOpenBidirectional();
+                }}
+              >
+                Open Bidirectional
+              </button>
             </div>
+            <p className="form-hint">
+              Compare live Glance signing against IRIS 5 Gaze refinement alongside the full-torso camera view.
+            </p>
           </div>
         </div>
-      </aside>
-    </div>
+      </div>
+    </dialog>
   );
 }

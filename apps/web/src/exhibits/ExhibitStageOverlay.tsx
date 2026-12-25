@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { useCallback, useId, useRef, useState } from 'react';
+import { useCallback, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { ExhibitAsset, SafeQuadrantLayout, SpatialPin } from '../state/types';
 
 export interface ExhibitStageOverlayProps {
@@ -8,10 +8,67 @@ export interface ExhibitStageOverlayProps {
   quadrant: SafeQuadrantLayout;
   addPinMode: boolean;
   compactMobile?: boolean;
+  avatarShoulderClient?: { x: number; y: number } | null;
   onSelectPin: (pinId: string) => void;
   onMovePin: (pinId: string, x: number, y: number, commit: boolean) => void;
   onCreatePinAt: (x: number, y: number) => void;
   vectorAnnotations?: ReactNode;
+}
+
+const VIEW_W = 1600;
+const VIEW_H = 900;
+const MOBILE_VIEW_X = 40;
+const MOBILE_VIEW_W = 1080;
+
+function computeMobileTetherPath(
+  activePin: SpatialPin,
+  pins: SpatialPin[],
+): { path: string; endX: number; endY: number } {
+  const pinPx = Math.round(activePin.x * VIEW_W);
+  const pinPy = Math.round(activePin.y * VIEW_H);
+  const centerX = Math.round(MOBILE_VIEW_X + MOBILE_VIEW_W / 2); // 580
+  const endY = VIEW_H - 4;
+
+  // Evaluate clear vertical corridors avoiding other pins and the 2 bottom-left floating controls (x < 340)
+  const otherPins = pins.filter((p) => p.id !== activePin.id);
+  const candidates = [960, 860, 1020, 740];
+
+  let bestCorridor = 940;
+  let bestScore = -Infinity;
+
+  for (const cx of candidates) {
+    let minPinDist = 9999;
+    for (const p of otherPins) {
+      const px = p.x * VIEW_W;
+      const py = p.y * VIEW_H;
+      if (py >= pinPy - 90) {
+        minPinDist = Math.min(minPinDist, Math.abs(cx - px));
+      }
+    }
+    const distanceFromPin = Math.abs(cx - pinPx);
+    const score = minPinDist * 2 - distanceFromPin * 0.25;
+    if (score > bestScore) {
+      bestScore = score;
+      bestCorridor = cx;
+    }
+  }
+
+  const maxLowerPinY = otherPins.reduce((acc, p) => {
+    const py = p.y * VIEW_H;
+    return py > pinPy - 40 ? Math.max(acc, py) : acc;
+  }, pinPy);
+
+  const turnY = Math.min(868, Math.max(pinPy + 72, Math.round(maxLowerPinY) + 96));
+
+  const path = [
+    `M ${pinPx} ${pinPy}`,
+    `L ${bestCorridor} ${pinPy}`,
+    `L ${bestCorridor} ${turnY}`,
+    `L ${centerX} ${turnY}`,
+    `L ${centerX} ${endY}`,
+  ].join(' ');
+
+  return { path, endX: centerX, endY };
 }
 
 export function ExhibitStageOverlay({
@@ -20,6 +77,7 @@ export function ExhibitStageOverlay({
   quadrant,
   addPinMode,
   compactMobile = false,
+  avatarShoulderClient = null,
   onSelectPin,
   onMovePin,
   onCreatePinAt,
@@ -29,19 +87,51 @@ export function ExhibitStageOverlay({
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [draggingPinId, setDraggingPinId] = useState<string | null>(null);
   const dragMovedRef = useRef<boolean>(false);
+  const [projectedShoulder, setProjectedShoulder] = useState<{ x: number; y: number } | null>(null);
 
-  const viewW = 1600;
-  const viewH = 900;
-
+  // Exact pointer-to-normalized conversion using SVG CTM inverse across meet/mobile viewBoxes
   const clientToNormalized = useCallback((clientX: number, clientY: number) => {
     const svg = svgRef.current;
     if (!svg) return null;
+    const ctm = typeof svg.getScreenCTM === 'function' ? svg.getScreenCTM() : null;
+    if (ctm && typeof DOMPoint !== 'undefined') {
+      const pt = new DOMPoint(clientX, clientY).matrixTransform(ctm.inverse());
+      return {
+        x: Math.min(0.94, Math.max(0.06, pt.x / VIEW_W)),
+        y: Math.min(0.94, Math.max(0.06, pt.y / VIEW_H)),
+      };
+    }
     const rect = svg.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
-    const x = Math.min(0.94, Math.max(0.06, (clientX - rect.left) / rect.width));
-    const y = Math.min(0.94, Math.max(0.06, (clientY - rect.top) / rect.height));
-    return { x, y };
+    return {
+      x: Math.min(0.94, Math.max(0.06, (clientX - rect.left) / rect.width)),
+      y: Math.min(0.94, Math.max(0.06, (clientY - rect.top) / rect.height)),
+    };
   }, []);
+
+  // Project exact desktop avatar near-shoulder DOM coordinates into SVG viewBox space (0px gap)
+  useLayoutEffect(() => {
+    if (compactMobile || !avatarShoulderClient) {
+      setProjectedShoulder(null);
+      return;
+    }
+    const svg = svgRef.current;
+    if (!svg || typeof svg.getScreenCTM !== 'function' || typeof DOMPoint === 'undefined') {
+      setProjectedShoulder(null);
+      return;
+    }
+    const ctm = svg.getScreenCTM();
+    if (!ctm) {
+      setProjectedShoulder(null);
+      return;
+    }
+    const pt = new DOMPoint(avatarShoulderClient.x, avatarShoulderClient.y).matrixTransform(
+      ctm.inverse(),
+    );
+    if (Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
+      setProjectedShoulder({ x: Math.round(pt.x), y: Math.round(pt.y) });
+    }
+  }, [compactMobile, avatarShoulderClient, activePin.id, quadrant.avatarX, quadrant.avatarY, quadrant.side]);
 
   const handleStageClick = (e: React.MouseEvent<SVGSVGElement>) => {
     if (!addPinMode) return;
@@ -83,26 +173,61 @@ export function ExhibitStageOverlay({
     setDraggingPinId(null);
   };
 
-  const pinPx = activePin.x * viewW;
-  const pinPy = activePin.y * viewH;
-  const spotR = Math.max(110, Math.round(activePin.radius * viewW));
+  const pinPx = Math.round(activePin.x * VIEW_W);
+  const pinPy = Math.round(activePin.y * VIEW_H);
+  const spotR = Math.max(110, Math.round(activePin.radius * VIEW_W));
 
-  const tetherPath = [
-    `M ${Math.round(quadrant.tetherStart.x * viewW)} ${Math.round(quadrant.tetherStart.y * viewH)}`,
-    `L ${Math.round(quadrant.tetherElbow.x * viewW)} ${Math.round(quadrant.tetherElbow.y * viewH)}`,
-    `L ${Math.round(quadrant.tetherEnd.x * viewW)} ${Math.round(quadrant.tetherEnd.y * viewH)}`,
-  ].join(' ');
+  let tetherPath: string;
+  let tetherEndX: number;
+  let tetherEndY: number;
 
-  const labelOnRight = activePin.x < 0.48;
-  const labelX = labelOnRight ? pinPx + 28 : pinPx - 28;
-  const labelAnchor = labelOnRight ? 'start' : 'end';
+  if (compactMobile) {
+    const mobileTether = computeMobileTetherPath(activePin, exhibit.pins);
+    tetherPath = mobileTether.path;
+    tetherEndX = mobileTether.endX;
+    tetherEndY = mobileTether.endY;
+  } else {
+    tetherEndX = projectedShoulder ? projectedShoulder.x : Math.round(quadrant.tetherEnd.x * VIEW_W);
+    tetherEndY = projectedShoulder ? projectedShoulder.y : Math.round(quadrant.tetherEnd.y * VIEW_H);
+    const elbowX = Math.round(pinPx + (tetherEndX - pinPx) * 0.36);
+    tetherPath = `M ${pinPx} ${pinPy} L ${elbowX} ${tetherEndY} L ${tetherEndX} ${tetherEndY}`;
+  }
+
+  // Dark backing pill + legible callout label positioned cleanly clear of lightning & viewport edges
+  const titleLen = activePin.title.length;
+  const subLen = activePin.metricsLabel ? activePin.metricsLabel.length : 0;
+  const hasSub = Boolean(activePin.metricsLabel);
+
+  const pillW = compactMobile
+    ? Math.min(540, Math.max(260, Math.round(Math.max(titleLen * 23, subLen * 17.5) + 48)))
+    : Math.min(360, Math.max(150, Math.round(Math.max(titleLen * 10.6, subLen * 8.4) + 28)));
+  const pillH = compactMobile ? (hasSub ? 104 : 62) : hasSub ? 54 : 34;
+
+  const minBoundX = compactMobile ? MOBILE_VIEW_X + 16 : 20;
+  const maxBoundX = compactMobile ? MOBILE_VIEW_X + MOBILE_VIEW_W - 16 - pillW : VIEW_W - 20 - pillW;
+  const preferRight = activePin.x < 0.48;
+  const rawPillX = preferRight
+    ? pinPx + (compactMobile ? 46 : 28)
+    : pinPx - (compactMobile ? 46 : 28) - pillW;
+  const pillX = Math.round(Math.min(maxBoundX, Math.max(minBoundX, rawPillX)));
+
+  const rawPillY = pinPy < (compactMobile ? 180 : 120)
+    ? pinPy + (compactMobile ? 48 : 30)
+    : pinPy - pillH - (compactMobile ? 42 : 24);
+  const pillY = Math.round(Math.min(VIEW_H - pillH - 20, Math.max(18, rawPillY)));
+
+  const textPadX = compactMobile ? 22 : 14;
+  const titleY = pillY + (compactMobile ? 44 : 23);
+  const subY = pillY + (compactMobile ? 84 : 43);
+
+  const hitRadius = compactMobile ? 86 : 28;
 
   return (
     <svg
       ref={svgRef}
-      className="exhibit-svg-root"
-      viewBox={compactMobile ? '40 0 1080 900' : `0 0 ${viewW} ${viewH}`}
-      preserveAspectRatio={compactMobile ? 'xMinYMid slice' : 'xMidYMid slice'}
+      className={`exhibit-svg-root${compactMobile ? ' is-compact-mobile' : ''}`}
+      viewBox={compactMobile ? `${MOBILE_VIEW_X} 0 ${MOBILE_VIEW_W} ${VIEW_H}` : `0 0 ${VIEW_W} ${VIEW_H}`}
+      preserveAspectRatio="xMidYMid meet"
       role="img"
       aria-label={`${exhibit.title}. Active pin ${activePin.index}: ${activePin.title}. ${exhibit.plateAlt}`}
       onClick={handleStageClick}
@@ -110,32 +235,32 @@ export function ExhibitStageOverlay({
     >
       <defs>
         <mask id={maskId}>
-          <rect x="0" y="0" width={viewW} height={viewH} fill="#ffffff" />
-          <circle cx={pinPx} cy={pinPy} r={spotR} fill="#000000" />
+          <rect x="-800" y="-200" width={VIEW_W + 1600} height={VIEW_H + 400} fill="white" />
+          <circle cx={pinPx} cy={pinPy} r={spotR} fill="black" />
         </mask>
       </defs>
 
-      {/* High-resolution museum exhibit plate or uploaded slide/PDF */}
+      {/* High-resolution museum exhibit plate or uploaded slide/PDF (meet for custom uploads so portrait PDFs never crop) */}
       <image
         href={exhibit.plateImage}
         x="0"
         y="0"
-        width={viewW}
-        height={viewH}
-        preserveAspectRatio="xMidYMid slice"
+        width={VIEW_W}
+        height={VIEW_H}
+        preserveAspectRatio={exhibit.sourceKind === 'custom' ? 'xMidYMid meet' : 'xMidYMid slice'}
       />
 
-      {/* Crisp geometric exhibit-specific vector annotations */}
-      {vectorAnnotations}
+      {/* Crisp geometric exhibit-specific vector annotations (hidden on compactMobile <=640px) */}
+      {!compactMobile ? vectorAnnotations : null}
 
-      {/* Smooth 35% spotlight dimming veil around non-active regions (zero CSS blur/shadow) */}
+      {/* Smooth 35% spotlight dimming veil extending edge-to-edge across dark stage (zero letterbox seam) */}
       <rect
         className="exhibit-spotlight-veil"
-        x="0"
-        y="0"
-        width={viewW}
-        height={viewH}
-        fill="#000000"
+        x="-800"
+        y="-200"
+        width={VIEW_W + 1600}
+        height={VIEW_H + 400}
+        fill="var(--color-surface-black)"
         fillOpacity="0.35"
         mask={`url(#${maskId})`}
         pointerEvents="none"
@@ -147,7 +272,7 @@ export function ExhibitStageOverlay({
         cy={pinPy}
         r={spotR}
         fill="none"
-        stroke="#2997ff"
+        stroke="var(--color-primary-on-dark)"
         strokeOpacity="0.45"
         strokeWidth="1"
         strokeDasharray="4 6"
@@ -157,41 +282,40 @@ export function ExhibitStageOverlay({
       {/* Single 1px #2997ff Sightline Tether connecting active pin to avatar near shoulder */}
       <path className="exhibit-tether" d={tetherPath} />
       <circle
-        cx={Math.round(quadrant.tetherEnd.x * viewW)}
-        cy={Math.round(quadrant.tetherEnd.y * viewH)}
-        r="3.5"
-        fill="#2997ff"
+        cx={tetherEndX}
+        cy={tetherEndY}
+        r={compactMobile ? 6 : 4}
+        fill="var(--color-primary-on-dark)"
         pointerEvents="none"
       />
 
-      {/* Active pin floating concise callout label — positioned cleanly above the 1px sightline tether */}
+      {/* Active pin floating concise callout label with crisp dark backing pill */}
       <g pointerEvents="none">
-        <text
-          x={labelX}
-          y={pinPy - 28}
-          textAnchor={labelAnchor}
-          className="exhibit-pin-label"
-        >
+        <rect
+          className="exhibit-pin-label-bg"
+          x={pillX}
+          y={pillY}
+          width={pillW}
+          height={pillH}
+          rx={compactMobile ? 14 : 8}
+        />
+        <text x={pillX + textPadX} y={titleY} textAnchor="start" className="exhibit-pin-label">
           {activePin.title}
         </text>
         {activePin.metricsLabel ? (
-          <text
-            x={labelX}
-            y={pinPy - 9}
-            textAnchor={labelAnchor}
-            className="exhibit-pin-sub"
-          >
+          <text x={pillX + textPadX} y={subY} textAnchor="start" className="exhibit-pin-sub">
             {activePin.metricsLabel}
           </text>
         ) : null}
       </g>
 
-      {/* Clickable & draggable normalized spatial pins */}
+      {/* Clickable & draggable normalized spatial pins (>=44x44px hit target at 360px+) */}
       {exhibit.pins.map((pin) => {
-        const cx = Math.round(pin.x * viewW);
-        const cy = Math.round(pin.y * viewH);
+        const cx = Math.round(pin.x * VIEW_W);
+        const cy = Math.round(pin.y * VIEW_H);
         const isActive = pin.id === activePin.id;
         const isDragging = draggingPinId === pin.id;
+        const visibleR = compactMobile ? (isActive ? 34 : 28) : isActive ? 20 : 16;
 
         return (
           <g
@@ -214,14 +338,8 @@ export function ExhibitStageOverlay({
               }
             }}
           >
-            {/* >= 44px equivalent accessible hit target */}
-            <circle cx={cx} cy={cy} r="28" fill="transparent" />
-            <circle
-              className="exhibit-pin-circle"
-              cx={cx}
-              cy={cy}
-              r={isActive ? 20 : 16}
-            />
+            <circle cx={cx} cy={cy} r={hitRadius} fill="transparent" />
+            <circle className="exhibit-pin-circle" cx={cx} cy={cy} r={visibleR} />
             <text className="exhibit-pin-number" x={cx} y={cy}>
               {pin.index}
             </text>
