@@ -1,0 +1,38 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "sightline-api",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "BUDGET_GUARD",
+        "class_name": "BudgetGuardDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["BudgetGuardDO"]
+    }
+  ],
+  "vars": {
+    "SIGN_SPEAK_API_BASE": "https://api.sign-speak.com/v1",
+    "ALLOWED_ORIGINS": "*",
+    "JUDGING_START_DAY_UTC": "2027-01-01",
+    "JUDGING_END_DAY_UTC": "2027-01-05"
+  }
+}

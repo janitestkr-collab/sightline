@@ -1,0 +1,795 @@
+import { DurableObject } from "cloudflare:workers";
+import {
+  ACCOUNT_LIMITS,
+  DEMO_BUDGET_POLICY,
+  OFFICIAL_CREDIT_RATES_PER_MIN,
+  SIGN_SPEAK_API_BASE,
+} from "@sightline/shared";
+import type { AppEnv } from "./env.js";
+
+export type BudgetDenialReason =
+  | "rpm_limit_exceeded"
+  | "ip_concurrency_limit"
+  | "global_concurrency_limit"
+  | "ip_daily_budget_exhausted"
+  | "dev_budget_exhausted"
+  | "daily_budget_exhausted"
+  | "account_quota_exhausted";
+
+export interface AcquireLeaseParams {
+  ipHash: string;
+  estimatedReserveCr?: number;
+  nowMs?: number;
+}
+
+export type AcquireLeaseResult =
+  | {
+      ok: true;
+      leaseId: string;
+      killAtMs: number;
+      ipCreditsUsed: number;
+      ipCreditsCap: number;
+      dailyCreditsUsed: number;
+      dailyCreditsCap: number;
+    }
+  | {
+      ok: false;
+      reason: BudgetDenialReason;
+      activeSessions: number;
+      maxSessions: number;
+      ipCreditsUsed: number;
+      ipCreditsCap: number;
+    };
+
+export interface RegisterCallParams {
+  leaseId: string;
+  callId: string;
+  nowMs?: number;
+}
+
+export interface RegisterCallResult {
+  registered: boolean;
+  serverKillAt: number;
+}
+
+export interface ReleaseLeaseParams {
+  leaseId: string;
+  callId?: string;
+  inputSeconds?: number;
+  slgSeconds?: number;
+  nowMs?: number;
+}
+
+export interface ReleaseLeaseResult {
+  ended: true;
+  creditsRecorded: number;
+}
+
+export interface ReserveRestParams {
+  ipHash: string;
+  estimatedCredits: number;
+  estimatedInputSeconds?: number;
+  nowMs?: number;
+}
+
+export type ReserveRestResult =
+  | {
+      ok: true;
+      ipCreditsUsed: number;
+      ipCreditsCap: number;
+      dailyCreditsUsed: number;
+      dailyCreditsCap: number;
+    }
+  | {
+      ok: false;
+      reason: BudgetDenialReason;
+      ipCreditsUsed: number;
+      ipCreditsCap: number;
+    };
+
+export interface RefundRestParams {
+  ipHash: string;
+  credits: number;
+  inputSeconds?: number;
+  nowMs?: number;
+}
+
+export interface RpmCheckResult {
+  ok: boolean;
+  count: number;
+  limit: number;
+  retryAfterSec: number;
+}
+
+export interface GuardUsageSummary {
+  demoWindow: {
+    dailyCapCr: number;
+    dailyUsedCr: number;
+    ipCapCr: number;
+    ipUsedCr: number;
+    activeSessions: number;
+    maxSessions: number;
+    judgingReserveCr: number;
+    totalUsedCr: number;
+    totalInputSecEst: number;
+  };
+  usageCache: {
+    fetchedAtMs: number;
+    payloadJson: string;
+    fresh: boolean;
+  } | null;
+}
+
+interface ActiveLeaseRow {
+  [key: string]: SqlStorageValue;
+  lease_id: string;
+  ip_hash: string;
+  call_id: string | null;
+  created_at_ms: number;
+  kill_at_ms: number;
+}
+
+interface SpendAggregateRow {
+  [key: string]: SqlStorageValue;
+  credits: number | null;
+  input_sec: number | null;
+}
+
+interface IpSpendRow {
+  [key: string]: SqlStorageValue;
+  credits_est: number;
+  rpm_count: number;
+  rpm_window_min: number;
+}
+
+interface UsageCacheRow {
+  [key: string]: SqlStorageValue;
+  fetched_at_ms: number;
+  payload_json: string;
+}
+
+const MS_PER_DAY = 86_400_000;
+const FALLBACK_ABANDONED_SESSION_CREDITS = 1.82;
+const FALLBACK_ABANDONED_SESSION_INPUT_SEC = 60;
+
+function toDayUtc(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+function daysBetweenUtc(startDay: string, endDay: string): number {
+  const startMs = Date.parse(`${startDay}T00:00:00Z`);
+  const endMs = Date.parse(`${endDay}T00:00:00Z`);
+  return Math.floor((endMs - startMs) / MS_PER_DAY);
+}
+
+function round3(value: number): number {
+  return Math.round(value * 1000) / 1000;
+}
+
+export class BudgetGuardDO extends DurableObject<AppEnv> {
+  constructor(ctx: DurableObjectState, env: AppEnv) {
+    super(ctx, env);
+    ctx.blockConcurrencyWhile(async () => {
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS active_leases (
+          lease_id        TEXT PRIMARY KEY,
+          ip_hash         TEXT NOT NULL,
+          call_id         TEXT,
+          created_at_ms   INTEGER NOT NULL,
+          kill_at_ms      INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS daily_spend (
+          day_utc         TEXT PRIMARY KEY,
+          credits_est     REAL NOT NULL DEFAULT 0,
+          input_sec_est   REAL NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS ip_daily_spend (
+          day_utc         TEXT NOT NULL,
+          ip_hash         TEXT NOT NULL,
+          credits_est     REAL NOT NULL DEFAULT 0,
+          rpm_count       INTEGER NOT NULL DEFAULT 0,
+          rpm_window_min  INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (day_utc, ip_hash)
+        );
+        CREATE TABLE IF NOT EXISTS usage_cache (
+          id              INTEGER PRIMARY KEY CHECK (id = 1),
+          fetched_at_ms   INTEGER NOT NULL,
+          payload_json    TEXT NOT NULL
+        );
+      `);
+    });
+  }
+
+  private getJudgingBounds(): { startDay: string; endDay: string } {
+    return {
+      startDay: this.env.JUDGING_START_DAY_UTC ?? DEMO_BUDGET_POLICY.JUDGING_START_DAY_UTC,
+      endDay: this.env.JUDGING_END_DAY_UTC ?? DEMO_BUDGET_POLICY.JUDGING_END_DAY_UTC,
+    };
+  }
+
+  private getSpendTotals(): { totalCredits: number; totalInputSec: number } {
+    const row = this.ctx.storage.sql
+      .exec<SpendAggregateRow>(
+        "SELECT COALESCE(SUM(credits_est), 0) AS credits, COALESCE(SUM(input_sec_est), 0) AS input_sec FROM daily_spend",
+      )
+      .toArray()[0];
+    return {
+      totalCredits: Number(row?.credits ?? 0),
+      totalInputSec: Number(row?.input_sec ?? 0),
+    };
+  }
+
+  private getWindowSpend(
+    clause: string,
+    ...bindings: SqlStorageValue[]
+  ): { credits: number; inputSec: number } {
+    const row = this.ctx.storage.sql
+      .exec<SpendAggregateRow>(
+        `SELECT COALESCE(SUM(credits_est), 0) AS credits, COALESCE(SUM(input_sec_est), 0) AS input_sec FROM daily_spend WHERE ${clause}`,
+        ...bindings,
+      )
+      .toArray()[0];
+    return {
+      credits: Number(row?.credits ?? 0),
+      inputSec: Number(row?.input_sec ?? 0),
+    };
+  }
+
+  private getIpRow(dayUtc: string, ipHash: string): IpSpendRow {
+    const row = this.ctx.storage.sql
+      .exec<IpSpendRow>(
+        "SELECT credits_est, rpm_count, rpm_window_min FROM ip_daily_spend WHERE day_utc = ? AND ip_hash = ?",
+        dayUtc,
+        ipHash,
+      )
+      .toArray()[0];
+    return row ?? { credits_est: 0, rpm_count: 0, rpm_window_min: 0 };
+  }
+
+  private consumeRpmSync(
+    ipHash: string,
+    limit: number,
+    nowMs: number,
+  ): RpmCheckResult {
+    const dayUtc = toDayUtc(nowMs);
+    const windowMin = Math.floor(nowMs / 60_000);
+    const row = this.getIpRow(dayUtc, ipHash);
+    const currentCount = row.rpm_window_min === windowMin ? row.rpm_count : 0;
+
+    if (currentCount >= limit) {
+      const elapsedSec = Math.floor((nowMs % 60_000) / 1000);
+      return {
+        ok: false,
+        count: currentCount,
+        limit,
+        retryAfterSec: Math.max(1, 60 - elapsedSec),
+      };
+    }
+
+    const nextCount = currentCount + 1;
+    this.ctx.storage.sql.exec(
+      `INSERT INTO ip_daily_spend (day_utc, ip_hash, credits_est, rpm_count, rpm_window_min)
+       VALUES (?, ?, 0, ?, ?)
+       ON CONFLICT(day_utc, ip_hash) DO UPDATE SET
+         rpm_count = excluded.rpm_count,
+         rpm_window_min = excluded.rpm_window_min`,
+      dayUtc,
+      ipHash,
+      nextCount,
+      windowMin,
+    );
+
+    return { ok: true, count: nextCount, limit, retryAfterSec: 0 };
+  }
+
+  private checkBudgetCapacity(
+    dayUtc: string,
+    ipHash: string,
+    addCredits: number,
+    addInputSec: number,
+  ):
+    | { ok: true; dailyCapCr: number; dailyUsedCr: number; ipUsedCr: number }
+    | { ok: false; reason: BudgetDenialReason; ipUsedCr: number } {
+    const { startDay, endDay } = this.getJudgingBounds();
+    const { totalCredits, totalInputSec } = this.getSpendTotals();
+    const ipRow = this.getIpRow(dayUtc, ipHash);
+    const ipUsedCr = Number(ipRow.credits_est);
+
+    // 1. Account-level hard ceilings (400 cr / 36,000 input-seconds)
+    if (
+      totalCredits + addCredits > ACCOUNT_LIMITS.HACKATHON_GRANT_CREDITS + 1e-9 ||
+      totalInputSec + addInputSec > ACCOUNT_LIMITS.ROLLING_30D_INPUT_SECONDS_CAP + 1e-9
+    ) {
+      return { ok: false, reason: "account_quota_exhausted", ipUsedCr };
+    }
+
+    // 2. Per-IP daily cap (10 cr/IP/day)
+    if (ipUsedCr + addCredits > DEMO_BUDGET_POLICY.IP_DAILY_CREDITS_CAP + 1e-9) {
+      return { ok: false, reason: "ip_daily_budget_exhausted", ipUsedCr };
+    }
+
+    const todaySpend = this.getWindowSpend("day_utc = ?", dayUtc);
+
+    // 3. Window partition enforcement ($80 reserve before judging; rolling 64 cr/day during judging)
+    if (dayUtc < startDay) {
+      const devSpend = this.getWindowSpend("day_utc < ?", startDay);
+      if (
+        devSpend.credits + addCredits > DEMO_BUDGET_POLICY.DEV_MAX_CREDITS + 1e-9 ||
+        devSpend.inputSec + addInputSec > DEMO_BUDGET_POLICY.DEV_MAX_INPUT_SECONDS + 1e-9
+      ) {
+        return { ok: false, reason: "dev_budget_exhausted", ipUsedCr };
+      }
+      return {
+        ok: true,
+        dailyCapCr: DEMO_BUDGET_POLICY.DEV_MAX_CREDITS,
+        dailyUsedCr: round3(devSpend.credits),
+        ipUsedCr: round3(ipUsedCr),
+      };
+    }
+
+    if (dayUtc <= endDay) {
+      const dayNumber = Math.max(1, daysBetweenUtc(startDay, dayUtc) + 1);
+      const cumulativeAllowanceCr = Math.min(
+        DEMO_BUDGET_POLICY.JUDGING_RESERVE_CREDITS,
+        dayNumber * DEMO_BUDGET_POLICY.JUDGING_DAILY_CREDITS_CAP,
+      );
+      const cumulativeAllowanceSec = Math.min(
+        DEMO_BUDGET_POLICY.JUDGING_RESERVE_INPUT_SECONDS,
+        dayNumber * DEMO_BUDGET_POLICY.JUDGING_DAILY_INPUT_SECONDS_CAP,
+      );
+      const judgingSpend = this.getWindowSpend(
+        "day_utc >= ? AND day_utc <= ?",
+        startDay,
+        endDay,
+      );
+      if (
+        judgingSpend.credits + addCredits > cumulativeAllowanceCr + 1e-9 ||
+        judgingSpend.inputSec + addInputSec > cumulativeAllowanceSec + 1e-9
+      ) {
+        return { ok: false, reason: "daily_budget_exhausted", ipUsedCr };
+      }
+      const priorJudgingSpend = Math.max(0, judgingSpend.credits - todaySpend.credits);
+      const effectiveTodayCap = Math.max(0, round3(cumulativeAllowanceCr - priorJudgingSpend));
+      return {
+        ok: true,
+        dailyCapCr: effectiveTodayCap,
+        dailyUsedCr: round3(todaySpend.credits),
+        ipUsedCr: round3(ipUsedCr),
+      };
+    }
+
+    return {
+      ok: true,
+      dailyCapCr: DEMO_BUDGET_POLICY.JUDGING_DAILY_CREDITS_CAP,
+      dailyUsedCr: round3(todaySpend.credits),
+      ipUsedCr: round3(ipUsedCr),
+    };
+  }
+
+  private recordSpendSync(
+    dayUtc: string,
+    ipHash: string,
+    creditsDelta: number,
+    inputSecDelta: number,
+  ): void {
+    const safeCredits = Math.max(0, creditsDelta);
+    const safeInputSec = Math.max(0, inputSecDelta);
+    if (safeCredits === 0 && safeInputSec === 0) {
+      return;
+    }
+
+    this.ctx.storage.sql.exec(
+      `INSERT INTO daily_spend (day_utc, credits_est, input_sec_est)
+       VALUES (?, ?, ?)
+       ON CONFLICT(day_utc) DO UPDATE SET
+         credits_est = credits_est + excluded.credits_est,
+         input_sec_est = input_sec_est + excluded.input_sec_est`,
+      dayUtc,
+      safeCredits,
+      safeInputSec,
+    );
+
+    this.ctx.storage.sql.exec(
+      `INSERT INTO ip_daily_spend (day_utc, ip_hash, credits_est, rpm_count, rpm_window_min)
+       VALUES (?, ?, ?, 0, 0)
+       ON CONFLICT(day_utc, ip_hash) DO UPDATE SET
+         credits_est = credits_est + excluded.credits_est`,
+      dayUtc,
+      ipHash,
+      safeCredits,
+    );
+  }
+
+  private async syncNextAlarm(): Promise<void> {
+    const row = this.ctx.storage.sql
+      .exec<{ [key: string]: SqlStorageValue; next_kill: number | null }>(
+        "SELECT MIN(kill_at_ms) AS next_kill FROM active_leases",
+      )
+      .toArray()[0];
+
+    if (row && row.next_kill !== null) {
+      await this.ctx.storage.setAlarm(Number(row.next_kill));
+    } else {
+      await this.ctx.storage.deleteAlarm();
+    }
+  }
+
+  async checkAndConsumeRpm(
+    ipHash: string,
+    limit: number = DEMO_BUDGET_POLICY.BYOK_RPM_LIMIT,
+    nowMs: number = Date.now(),
+  ): Promise<RpmCheckResult> {
+    return this.consumeRpmSync(ipHash, limit, nowMs);
+  }
+
+  async acquireRealtimeLease(params: AcquireLeaseParams): Promise<AcquireLeaseResult> {
+    const nowMs = params.nowMs ?? Date.now();
+    const dayUtc = toDayUtc(nowMs);
+    const reserveCr = params.estimatedReserveCr ?? 0.5;
+
+    // Prune expired unregistered leases before evaluating concurrency
+    this.ctx.storage.sql.exec(
+      "DELETE FROM active_leases WHERE call_id IS NULL AND kill_at_ms <= ?",
+      nowMs,
+    );
+
+    const rpm = this.consumeRpmSync(params.ipHash, DEMO_BUDGET_POLICY.DEMO_RPM_LIMIT, nowMs);
+    const activeRows = this.ctx.storage.sql
+      .exec<ActiveLeaseRow>("SELECT lease_id, ip_hash, call_id, created_at_ms, kill_at_ms FROM active_leases")
+      .toArray();
+    const activeCount = activeRows.length;
+    const ipActiveCount = activeRows.filter((r) => r.ip_hash === params.ipHash).length;
+    const ipUsedNow = round3(Number(this.getIpRow(dayUtc, params.ipHash).credits_est));
+
+    if (!rpm.ok) {
+      return {
+        ok: false,
+        reason: "rpm_limit_exceeded",
+        activeSessions: activeCount,
+        maxSessions: DEMO_BUDGET_POLICY.MAX_LIVE_SESSIONS_GLOBAL,
+        ipCreditsUsed: ipUsedNow,
+        ipCreditsCap: DEMO_BUDGET_POLICY.IP_DAILY_CREDITS_CAP,
+      };
+    }
+
+    if (ipActiveCount >= DEMO_BUDGET_POLICY.MAX_LIVE_SESSIONS_PER_IP) {
+      return {
+        ok: false,
+        reason: "ip_concurrency_limit",
+        activeSessions: activeCount,
+        maxSessions: DEMO_BUDGET_POLICY.MAX_LIVE_SESSIONS_GLOBAL,
+        ipCreditsUsed: ipUsedNow,
+        ipCreditsCap: DEMO_BUDGET_POLICY.IP_DAILY_CREDITS_CAP,
+      };
+    }
+
+    if (activeCount >= DEMO_BUDGET_POLICY.MAX_LIVE_SESSIONS_GLOBAL) {
+      return {
+        ok: false,
+        reason: "global_concurrency_limit",
+        activeSessions: activeCount,
+        maxSessions: DEMO_BUDGET_POLICY.MAX_LIVE_SESSIONS_GLOBAL,
+        ipCreditsUsed: ipUsedNow,
+        ipCreditsCap: DEMO_BUDGET_POLICY.IP_DAILY_CREDITS_CAP,
+      };
+    }
+
+    const capCheck = this.checkBudgetCapacity(dayUtc, params.ipHash, reserveCr, 30);
+    if (!capCheck.ok) {
+      return {
+        ok: false,
+        reason: capCheck.reason,
+        activeSessions: activeCount,
+        maxSessions: DEMO_BUDGET_POLICY.MAX_LIVE_SESSIONS_GLOBAL,
+        ipCreditsUsed: round3(capCheck.ipUsedCr),
+        ipCreditsCap: DEMO_BUDGET_POLICY.IP_DAILY_CREDITS_CAP,
+      };
+    }
+
+    const leaseId = `lease_${crypto.randomUUID()}`;
+    const killAtMs = nowMs + DEMO_BUDGET_POLICY.SERVER_KILL_ALARM_DELAY_SEC * 1000;
+
+    this.ctx.storage.sql.exec(
+      "INSERT INTO active_leases (lease_id, ip_hash, call_id, created_at_ms, kill_at_ms) VALUES (?, ?, NULL, ?, ?)",
+      leaseId,
+      params.ipHash,
+      nowMs,
+      killAtMs,
+    );
+
+    await this.syncNextAlarm();
+
+    return {
+      ok: true,
+      leaseId,
+      killAtMs,
+      ipCreditsUsed: capCheck.ipUsedCr,
+      ipCreditsCap: DEMO_BUDGET_POLICY.IP_DAILY_CREDITS_CAP,
+      dailyCreditsUsed: capCheck.dailyUsedCr,
+      dailyCreditsCap: capCheck.dailyCapCr,
+    };
+  }
+
+  async registerRealtimeCall(params: RegisterCallParams): Promise<RegisterCallResult> {
+    const nowMs = params.nowMs ?? Date.now();
+    const killAtMs = nowMs + DEMO_BUDGET_POLICY.SERVER_KILL_ALARM_DELAY_SEC * 1000;
+
+    const existing = this.ctx.storage.sql
+      .exec<ActiveLeaseRow>(
+        "SELECT lease_id, ip_hash, call_id, created_at_ms, kill_at_ms FROM active_leases WHERE lease_id = ?",
+        params.leaseId,
+      )
+      .toArray()[0];
+
+    if (!existing) {
+      return { registered: false, serverKillAt: killAtMs };
+    }
+
+    this.ctx.storage.sql.exec(
+      "UPDATE active_leases SET call_id = ?, kill_at_ms = ? WHERE lease_id = ?",
+      params.callId,
+      killAtMs,
+      params.leaseId,
+    );
+
+    await this.syncNextAlarm();
+
+    return {
+      registered: true,
+      serverKillAt: killAtMs,
+    };
+  }
+
+  async releaseRealtimeLease(params: ReleaseLeaseParams): Promise<ReleaseLeaseResult> {
+    const nowMs = params.nowMs ?? Date.now();
+    const dayUtc = toDayUtc(nowMs);
+
+    const existing = this.ctx.storage.sql
+      .exec<ActiveLeaseRow>(
+        "SELECT lease_id, ip_hash, call_id, created_at_ms, kill_at_ms FROM active_leases WHERE lease_id = ?",
+        params.leaseId,
+      )
+      .toArray()[0];
+
+    let creditsRecorded = 0;
+
+    if (existing) {
+      this.ctx.storage.sql.exec("DELETE FROM active_leases WHERE lease_id = ?", params.leaseId);
+
+      const inputSeconds = Math.max(0, params.inputSeconds ?? 0);
+      const slgSeconds = Math.max(0, params.slgSeconds ?? 0);
+      const slrCredits =
+        (inputSeconds / 60) * OFFICIAL_CREDIT_RATES_PER_MIN.slr.realtime["iris.5.glance"];
+      const slgCredits = (slgSeconds / 60) * OFFICIAL_CREDIT_RATES_PER_MIN.slg.realtime;
+      creditsRecorded = round3(slrCredits + slgCredits);
+
+      this.recordSpendSync(dayUtc, existing.ip_hash, creditsRecorded, inputSeconds + slgSeconds);
+    } else if (params.callId) {
+      this.ctx.storage.sql.exec("DELETE FROM active_leases WHERE call_id = ?", params.callId);
+    }
+
+    await this.syncNextAlarm();
+
+    return {
+      ended: true,
+      creditsRecorded,
+    };
+  }
+
+  async reserveRestBudget(params: ReserveRestParams): Promise<ReserveRestResult> {
+    const nowMs = params.nowMs ?? Date.now();
+    const dayUtc = toDayUtc(nowMs);
+    const credits = Math.max(0, params.estimatedCredits);
+    const inputSec = Math.max(0, params.estimatedInputSeconds ?? 0);
+
+    const rpm = this.consumeRpmSync(params.ipHash, DEMO_BUDGET_POLICY.DEMO_RPM_LIMIT, nowMs);
+    const ipUsedNow = round3(Number(this.getIpRow(dayUtc, params.ipHash).credits_est));
+
+    if (!rpm.ok) {
+      return {
+        ok: false,
+        reason: "rpm_limit_exceeded",
+        ipCreditsUsed: ipUsedNow,
+        ipCreditsCap: DEMO_BUDGET_POLICY.IP_DAILY_CREDITS_CAP,
+      };
+    }
+
+    const capCheck = this.checkBudgetCapacity(dayUtc, params.ipHash, credits, inputSec);
+    if (!capCheck.ok) {
+      return {
+        ok: false,
+        reason: capCheck.reason,
+        ipCreditsUsed: round3(capCheck.ipUsedCr),
+        ipCreditsCap: DEMO_BUDGET_POLICY.IP_DAILY_CREDITS_CAP,
+      };
+    }
+
+    this.recordSpendSync(dayUtc, params.ipHash, credits, inputSec);
+
+    return {
+      ok: true,
+      ipCreditsUsed: round3(capCheck.ipUsedCr + credits),
+      ipCreditsCap: DEMO_BUDGET_POLICY.IP_DAILY_CREDITS_CAP,
+      dailyCreditsUsed: round3(capCheck.dailyUsedCr + credits),
+      dailyCreditsCap: capCheck.dailyCapCr,
+    };
+  }
+
+  async refundRestBudget(params: RefundRestParams): Promise<void> {
+    const nowMs = params.nowMs ?? Date.now();
+    const dayUtc = toDayUtc(nowMs);
+    const credits = Math.max(0, params.credits);
+    const inputSec = Math.max(0, params.inputSeconds ?? 0);
+
+    this.ctx.storage.sql.exec(
+      `UPDATE daily_spend
+       SET credits_est = MAX(0, credits_est - ?),
+           input_sec_est = MAX(0, input_sec_est - ?)
+       WHERE day_utc = ?`,
+      credits,
+      inputSec,
+      dayUtc,
+    );
+
+    this.ctx.storage.sql.exec(
+      `UPDATE ip_daily_spend
+       SET credits_est = MAX(0, credits_est - ?)
+       WHERE day_utc = ? AND ip_hash = ?`,
+      credits,
+      dayUtc,
+      params.ipHash,
+    );
+  }
+
+  async getUsageSummary(params: {
+    ipHash: string;
+    nowMs?: number;
+  }): Promise<GuardUsageSummary> {
+    const nowMs = params.nowMs ?? Date.now();
+    const dayUtc = toDayUtc(nowMs);
+    const { startDay, endDay } = this.getJudgingBounds();
+    const { totalCredits, totalInputSec } = this.getSpendTotals();
+    const todaySpend = this.getWindowSpend("day_utc = ?", dayUtc);
+    const ipRow = this.getIpRow(dayUtc, params.ipHash);
+
+    const activeCountRow = this.ctx.storage.sql
+      .exec<{ [key: string]: SqlStorageValue; cnt: number }>(
+        "SELECT COUNT(*) AS cnt FROM active_leases",
+      )
+      .toArray()[0];
+
+    let dailyCapCr: number = DEMO_BUDGET_POLICY.JUDGING_DAILY_CREDITS_CAP;
+    let dailyUsedCr = round3(todaySpend.credits);
+    let judgingReserveCr: number = DEMO_BUDGET_POLICY.JUDGING_RESERVE_CREDITS;
+
+    if (dayUtc < startDay) {
+      const devSpend = this.getWindowSpend("day_utc < ?", startDay);
+      dailyCapCr = DEMO_BUDGET_POLICY.DEV_MAX_CREDITS;
+      dailyUsedCr = round3(devSpend.credits);
+      judgingReserveCr = DEMO_BUDGET_POLICY.JUDGING_RESERVE_CREDITS;
+    } else if (dayUtc <= endDay) {
+      const dayNumber = Math.max(1, daysBetweenUtc(startDay, dayUtc) + 1);
+      const cumulativeAllowanceCr = Math.min(
+        DEMO_BUDGET_POLICY.JUDGING_RESERVE_CREDITS,
+        dayNumber * DEMO_BUDGET_POLICY.JUDGING_DAILY_CREDITS_CAP,
+      );
+      const judgingSpend = this.getWindowSpend(
+        "day_utc >= ? AND day_utc <= ?",
+        startDay,
+        endDay,
+      );
+      const priorJudgingSpend = Math.max(0, judgingSpend.credits - todaySpend.credits);
+      dailyCapCr = Math.max(0, round3(cumulativeAllowanceCr - priorJudgingSpend));
+      judgingReserveCr = Math.max(
+        0,
+        round3(DEMO_BUDGET_POLICY.JUDGING_RESERVE_CREDITS - judgingSpend.credits),
+      );
+    }
+
+    const cacheRow = this.ctx.storage.sql
+      .exec<UsageCacheRow>("SELECT fetched_at_ms, payload_json FROM usage_cache WHERE id = 1")
+      .toArray()[0];
+
+    const usageCache = cacheRow
+      ? {
+          fetchedAtMs: Number(cacheRow.fetched_at_ms),
+          payloadJson: cacheRow.payload_json,
+          fresh: nowMs - Number(cacheRow.fetched_at_ms) < DEMO_BUDGET_POLICY.USAGE_CACHE_TTL_MS,
+        }
+      : null;
+
+    return {
+      demoWindow: {
+        dailyCapCr,
+        dailyUsedCr,
+        ipCapCr: DEMO_BUDGET_POLICY.IP_DAILY_CREDITS_CAP,
+        ipUsedCr: round3(Number(ipRow.credits_est)),
+        activeSessions: Number(activeCountRow?.cnt ?? 0),
+        maxSessions: DEMO_BUDGET_POLICY.MAX_LIVE_SESSIONS_GLOBAL,
+        judgingReserveCr,
+        totalUsedCr: round3(totalCredits),
+        totalInputSecEst: round3(totalInputSec),
+      },
+      usageCache,
+    };
+  }
+
+  async setUsageCache(payloadJson: string, nowMs: number = Date.now()): Promise<void> {
+    this.ctx.storage.sql.exec(
+      `INSERT INTO usage_cache (id, fetched_at_ms, payload_json)
+       VALUES (1, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         fetched_at_ms = excluded.fetched_at_ms,
+         payload_json = excluded.payload_json`,
+      nowMs,
+      payloadJson,
+    );
+  }
+
+  override async alarm(): Promise<void> {
+    const nowMs = Date.now();
+    const minRow = this.ctx.storage.sql
+      .exec<{ [key: string]: SqlStorageValue; next_kill: number | null }>(
+        "SELECT MIN(kill_at_ms) AS next_kill FROM active_leases",
+      )
+      .toArray()[0];
+
+    if (!minRow || minRow.next_kill === null) {
+      return;
+    }
+
+    // In production Cloudflare invokes alarm() at or after MIN(kill_at_ms).
+    // Taking max(nowMs, next_kill) also supports deterministic test execution via runDurableObjectAlarm().
+    const cutoffMs = Math.max(nowMs, Number(minRow.next_kill));
+    const dayUtc = toDayUtc(cutoffMs);
+    const expired = this.ctx.storage.sql
+      .exec<ActiveLeaseRow>(
+        "SELECT lease_id, ip_hash, call_id, created_at_ms, kill_at_ms FROM active_leases WHERE kill_at_ms <= ?",
+        cutoffMs,
+      )
+      .toArray();
+
+    const apiBase = this.env.SIGN_SPEAK_API_BASE ?? SIGN_SPEAK_API_BASE;
+    const serverKey = this.env.SIGN_SPEAK_API_KEY;
+
+    for (const lease of expired) {
+      // Remove lease first so an upstream timeout can never leave a permanent zombie lock
+      this.ctx.storage.sql.exec("DELETE FROM active_leases WHERE lease_id = ?", lease.lease_id);
+      this.recordSpendSync(
+        dayUtc,
+        lease.ip_hash,
+        FALLBACK_ABANDONED_SESSION_CREDITS,
+        FALLBACK_ABANDONED_SESSION_INPUT_SEC,
+      );
+
+      if (lease.call_id && serverKey) {
+        try {
+          const deleteUrl = `${apiBase}/realtime/calls/${encodeURIComponent(lease.call_id)}`;
+          const res = await fetch(deleteUrl, {
+            method: "DELETE",
+            headers: {
+              Authorization: `Bearer ${serverKey}`,
+            },
+          });
+          console.log(
+            JSON.stringify({
+              event: "budget_guard_alarm_kill",
+              leaseId: lease.lease_id,
+              upstreamStatus: res.status,
+            }),
+          );
+        } catch (err) {
+          console.error(
+            JSON.stringify({
+              event: "budget_guard_alarm_kill_error",
+              leaseId: lease.lease_id,
+              error: err instanceof Error ? err.message : "unknown_error",
+            }),
+          );
+        }
+      }
+    }
+
+    await this.syncNextAlarm();
+  }
+}
