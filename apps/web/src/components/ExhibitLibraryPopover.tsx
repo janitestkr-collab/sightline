@@ -27,9 +27,16 @@ export function ExhibitLibraryPopover({
   onClose,
 }: ExhibitLibraryPopoverProps) {
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const confirmCardRef = useRef<HTMLDivElement | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  // Mandate #4: Auto-scroll expanded inline delete confirmation into view so Cancel/Confirm are 100% unclipped
+  useEffect(() => {
+    if (!confirmDeleteId) return;
+    confirmCardRef.current?.scrollIntoView?.({ block: 'nearest' });
+  }, [confirmDeleteId]);
 
   useEffect(() => {
     if (!open) {
@@ -251,6 +258,7 @@ export function ExhibitLibraryPopover({
                   </div>
                   {isConfirmingDelete && onDeleteCustomExhibit ? (
                     <div
+                      ref={confirmCardRef}
                       className="confirm-inline-card"
                       data-testid="confirm-inline-card"
                       role="alert"

@@ -1,10 +1,4 @@
 import { useEffect, useRef, useState } from 'react';
-import {
-  buildStandaloneHtmlBundleAsync,
-  buildWebVtt,
-  getSightlineEngine,
-  triggerFileDownload,
-} from '../state/engine-bridge';
 import type {
   ExhibitAsset,
   StageMode,
@@ -35,59 +29,6 @@ export interface ActionDockProps {
   onOpenQrJoin?: () => void;
   onExportDeckJson?: () => void;
   onAnnounce: (msg: string) => void;
-}
-
-function blobToDataUrl(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result ?? ''));
-    reader.onerror = () => reject(new Error('Failed to encode diagram asset.'));
-    reader.readAsDataURL(blob);
-  });
-}
-
-async function resolveInlineExhibitImage(plateImage: string): Promise<string> {
-  if (/^data:image\//i.test(plateImage)) return plateImage;
-  try {
-    const resp = await fetch(plateImage);
-    if (!resp.ok) return plateImage;
-    const blob = await resp.blob();
-    return await blobToDataUrl(blob);
-  } catch {
-    return plateImage;
-  }
-}
-
-function buildWordCountTimedSegments(
-  exhibit: ExhibitAsset,
-  segments: TranscriptSegment[],
-): Array<{ text: string; start: number; end: number }> {
-  const liveTimed = segments.filter(
-    (s) =>
-      s.source === 'slr_batch' &&
-      typeof s.startSec === 'number' &&
-      typeof s.endSec === 'number' &&
-      s.endSec > s.startSec &&
-      s.text.trim().length > 0,
-  );
-  if (liveTimed.length > 0) {
-    return liveTimed.map((s) => ({
-      text: s.text.trim(),
-      start: Math.round(s.startSec! * 10) / 10,
-      end: Math.round(s.endSec! * 10) / 10,
-    }));
-  }
-
-  let cursor = 0;
-  return exhibit.pins.map((pin) => {
-    const clean = pin.signingScript.trim();
-    const wordCount = clean.split(/\s+/).filter(Boolean).length;
-    const duration = Math.max(1.8, Math.round((wordCount / 2.4) * 10) / 10);
-    const start = Math.round(cursor * 10) / 10;
-    const end = Math.round((cursor + duration) * 10) / 10;
-    cursor = end + 0.6;
-    return { text: clean, start, end };
-  });
 }
 
 export function ActionDock({
@@ -137,6 +78,12 @@ export function ActionDock({
   }, []);
 
   useEffect(() => {
+    if (replyTrayOpen) {
+      void import('../styles/dialogs.css');
+    }
+  }, [replyTrayOpen]);
+
+  useEffect(() => {
     if (!exportOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -180,40 +127,24 @@ export function ActionDock({
   const slug = exhibit.id.replace(/[^a-z0-9-]+/gi, '-').toLowerCase();
 
   const handleExportVtt = () => {
-    const vtt = buildWebVtt(segments, exhibit.pins);
-    triggerFileDownload(
-      new Blob([vtt], { type: 'text/vtt;charset=utf-8' }),
-      `sightline-${slug}.vtt`,
-    );
-    setExportOpen(false);
-    onAnnounce('Exported WebVTT caption track.');
+    void import('./action-dock-exports').then((mod) => {
+      mod.exportWebVttBundle(exhibit, segments, slug);
+      setExportOpen(false);
+      onAnnounce('Exported WebVTT caption track.');
+    });
   };
 
   const handleExportHtml = async () => {
     setExportingHtml(true);
     try {
-      const inlinePlate = await resolveInlineExhibitImage(exhibit.plateImage);
-      const exhibitWithEmbeddedPlate: ExhibitAsset = {
-        ...exhibit,
-        plateImage: inlinePlate,
-      };
-      // Eval-v1.2 Mandate #2 FIX: Never concatenate all 4 pins into translatedCaptions[lang].
-      // engine-bridge.ts already builds clean 4-item per-pin Braille editions for es/ko/fr/zh.
-      const translatedCaptions: Record<string, string> =
-        targetLanguage !== 'en' && translatedCaption
-          ? { [targetLanguage]: translatedCaption }
-          : {};
-
-      const html = await buildStandaloneHtmlBundleAsync({
-        exhibit: exhibitWithEmbeddedPlate,
+      const mod = await import('./action-dock-exports');
+      await mod.exportStandaloneHtmlBundle({
+        exhibit,
         segments,
-        translatedCaptions,
-        activeLanguage: targetLanguage,
+        translatedCaption,
+        targetLanguage,
+        slug,
       });
-      triggerFileDownload(
-        new Blob([html], { type: 'text/html;charset=utf-8' }),
-        `sightline-${slug}-bundle.html`,
-      );
       onAnnounce('Exported standalone Braille-ready HTML bundle with embedded diagram.');
     } finally {
       setExportingHtml(false);
@@ -230,13 +161,8 @@ export function ActionDock({
 
     setExportingMp3(true);
     try {
-      const timed = buildWordCountTimedSegments(exhibit, segments);
-      const blob = await getSightlineEngine().exportVoiceoverMp3({
-        exhibitSlug: slug,
-        segments: timed,
-        byokKey,
-      });
-      triggerFileDownload(blob, `sightline-${slug}-voiceover.mp3`);
+      const mod = await import('./action-dock-exports');
+      await mod.exportVoiceoverMp3Bundle({ exhibit, segments, byokKey, slug });
       onAnnounce('Exported synchronized MP3 voiceover.');
     } catch (err) {
       const msg = err instanceof Error && err.message ? err.message : '';

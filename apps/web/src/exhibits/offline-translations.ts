@@ -29,6 +29,18 @@ export const OFFLINE_TRANSLATIONS: Record<string, Partial<Record<TargetLanguage,
     fr: 'Évitez les abris ouverts et les arbres ; réfugiez-vous dans un bâtiment fermé avec des alertes visuelles NOAA.',
     zh: '远离敞开式凉亭和树木，进入封闭建筑并依靠视觉闪光或震动 NOAA 警报。',
   },
+  'noaa-return-stroke': {
+    es: 'Cuando el trazador alcanza una descarga ascendente, la descarga de retorno calienta el aire a treinta mil kelvin y produce el trueno.',
+    ko: '선도 방전이 상승 스트리머와 연결되면 밝은 귀환 뇌격이 공기를 3만 켈빈까지 가열하며 천둥 충격파를 만듭니다.',
+    fr: 'Lorsque le traceur rejoint un arc ascendant, la décharge de retour chauffe l’air à trente mille kelvins et crée le tonnerre.',
+    zh: '当阶梯先导与上升先导接通时，强烈的回击将空气加热至三万开尔文并产生雷声冲击波。',
+  },
+  'noaa-conduit': {
+    es: 'Dentro de un edificio cerrado, manténgase alejado de tuberías metálicas, dispositivos con cable y muros de hormigón que conducen corriente.',
+    ko: '밀폐된 건물 안에서는 접지 전류가 흐를 수 있는 금속 배관, 유선 기기, 콘크리트 벽에서 떨어져 있어야 합니다.',
+    fr: 'Dans un bâtiment fermé, éloignez-vous des conduites métalliques, appareils filaires et murs en béton conducteurs.',
+    zh: '在封闭建筑内应远离金属水管、有线电器和可能传导接地电流的混凝土墙面。',
+  },
   'ww-oval': {
     es: 'Las ventanas curvas del sur iluminan la Oficina Oval y mantienen líneas de visión claras sobre el escritorio Resolute.',
     ko: '남쪽 곡면 창문이 오벌 오피스를 비추어 레졸루트 책상 너머로도 시야가 막힘없이 트입니다.',

@@ -253,7 +253,7 @@
   padding: var(--space-20);
   border-radius: var(--radius-card);
   background-color: var(--t1-surface);
-  box-shadow: var(--matte-ring), var(--shadow-card);
+  box-shadow: var(--matte-ring);
   color: var(--ink-1);
   display: flex;
   flex-direction: column;
@@ -385,7 +385,7 @@
   border-radius: var(--radius-card);
   background-color: var(--cream-surface);
   color: var(--cream-ink);
-  box-shadow: var(--shadow-card);
+  box-shadow: var(--matte-ring);
   display: flex;
   flex-direction: column;
   justify-content: space-between;
@@ -1683,6 +1683,157 @@ dialog.autopin-review-dialog {
 /* =========================================================
    E. ALPHA MATTE TUNER, QR JOIN, COMMAND PALETTE & SESSION LIFECYCLE
    ========================================================= */
+.alpha-tuner-section {
+  border-top: 1px solid var(--hairline);
+  padding-top: var(--space-xxs);
+  margin-top: var(--space-2xs);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xxs);
+}
+
+@media (min-width: 641px) {
+  .stage-controls-popover[data-tuner-open="true"] {
+    display: grid;
+    grid-template-columns: 280px 264px;
+    gap: var(--space-xs);
+    align-items: start;
+    width: max-content;
+    max-width: calc(100dvw - var(--space-xl));
+  }
+
+  .stage-controls-popover[data-tuner-open="true"] .alpha-tuner-section {
+    border-top: 0;
+    border-left: 1px solid var(--hairline);
+    padding-top: 0;
+    padding-left: var(--space-xs);
+    margin-top: 0;
+  }
+}
+
+.spatial-anchor-ghost {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 5;
+  width: var(--ghost-w, 280px);
+  height: var(--ghost-h, 200px);
+  transform: translate3d(var(--ghost-x, 0px), var(--ghost-y, 0px), 0);
+  border-radius: var(--radius-lg);
+  border: 1px dashed var(--accent-sky);
+  background-color: var(--sky-tint-bg);
+  opacity: 0.45;
+  pointer-events: none;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding-top: var(--space-sm);
+}
+
+.spatial-ghost-label { font-size: var(--text-fine-print); font-weight: var(--weight-semibold); white-space: nowrap; }
+
+.saccade-compare-hud {
+  position: absolute;
+  top: var(--space-md);
+  right: var(--space-20);
+  z-index: 13;
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-xs);
+  max-width: calc(100% - var(--space-xl));
+  padding: var(--space-xxs) var(--space-sm) var(--space-xxs) var(--space-xxs);
+  border-radius: var(--radius-pill);
+  background-color: var(--t2-elevated);
+  box-shadow: var(--matte-ring-strong), var(--shadow-cta);
+  color: var(--ink-1);
+}
+
+.saccade-compare-hud.is-below-stepper { top: calc(var(--space-md) + 58px); }
+.saccade-mode-toggle { display: inline-flex; align-items: center; gap: var(--space-2xs); }
+
+.saccade-mode-btn {
+  min-height: var(--touch-min);
+  padding: 0 var(--space-sm);
+  border: 0;
+  border-radius: var(--radius-xs);
+  background-color: transparent;
+  color: var(--ink-2);
+  font-size: var(--text-fine-print);
+  font-weight: var(--weight-medium);
+  white-space: nowrap;
+}
+
+.saccade-mode-btn:hover { color: var(--ink-1); background-color: var(--t3-interactive); }
+.saccade-mode-btn[aria-pressed="true"] { background-color: var(--t3-interactive); box-shadow: var(--matte-ring-active); color: var(--ink-1); font-weight: var(--weight-semibold); }
+.saccade-delta-readout { font-size: var(--text-fine-print); font-weight: var(--weight-semibold); color: var(--accent-sky); white-space: nowrap; }
+
+.reply-tray { width: 100%; max-width: var(--reading-max); }
+
+.reply-tray-card {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-xs);
+  padding: var(--space-sm);
+  border-radius: var(--radius-lg);
+  background-color: var(--t1-surface);
+  color: var(--ink-1);
+  box-shadow: var(--matte-ring-strong);
+}
+
+.reply-input {
+  flex: 1 1 240px;
+  min-height: var(--touch-min);
+  padding: 0 var(--space-md);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--hairline-strong);
+  background-color: var(--t0-canvas);
+  font-size: var(--text-body);
+}
+
+.reply-save-qa-label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-6);
+  min-height: var(--touch-min);
+  padding: 0 var(--space-xs);
+  font-size: var(--text-fine-print);
+  font-weight: var(--weight-medium);
+  color: var(--ink-2);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.reply-save-qa-checkbox { width: 18px; height: 18px; accent-color: var(--accent-sky); flex-shrink: 0; }
+
+.feedback-popover { padding-top: var(--space-sm); }
+
+.feedback-card {
+  background-color: var(--t2-elevated);
+  color: var(--ink-1);
+  box-shadow: var(--matte-ring-strong);
+  border-radius: var(--radius-lg);
+  padding: var(--space-md) var(--space-lg);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+}
+
+.feedback-label-dark { color: var(--ink-1); }
+.feedback-notice-dark { margin: 0; font-size: var(--text-fine-print); color: var(--ink-2); }
+.feedback-card-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-sm); }
+
+.feedback-input {
+  flex: 1 1 300px;
+  min-height: var(--touch-min);
+  padding: var(--space-xs) var(--space-14);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--hairline-strong);
+  background-color: var(--t0-canvas);
+  font-size: var(--text-body);
+}
+
 .alpha-tuner-panel {
   padding: var(--space-6) var(--space-xs) var(--space-xs);
   border-radius: var(--radius-md);

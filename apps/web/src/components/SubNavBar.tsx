@@ -16,6 +16,7 @@ import {
   SightlineMarkIcon,
   UploadIcon,
 } from './Icons';
+import { prefetchSessionReceiptEmblem } from './asset-prefetch';
 
 const ExhibitLibraryPopover = lazy(() =>
   import('./ExhibitLibraryPopover').then((m) => ({ default: m.ExhibitLibraryPopover })),
@@ -431,6 +432,8 @@ export function SubNavBar({
             data-live={isLive ? 'true' : 'false'}
             data-stage-mode={stageMode}
             disabled={guardrailBlocked && !isLive}
+            onMouseEnter={prefetchSessionReceiptEmblem}
+            onFocus={prefetchSessionReceiptEmblem}
             onClick={onToggleLiveSession}
           >
             {primaryCtaLabel}
@@ -541,6 +544,8 @@ export function SubNavBar({
             type="button"
             className="btn-outline-pill"
             disabled={guardrailBlocked && !isLive}
+            onMouseEnter={prefetchSessionReceiptEmblem}
+            onFocus={prefetchSessionReceiptEmblem}
             onClick={() => {
               setMobileMenuOpen(false);
               onToggleLiveSession();

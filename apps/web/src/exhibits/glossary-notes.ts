@@ -58,6 +58,18 @@ export const GLOSSARY_TERM_NOTES: Record<string, GlossaryTermNote> = {
     definition: 'How readily wet soil or buried lines carry lightning ground current away from the strike.',
     aslGloss: 'WET SOIL CARRY ELECTRIC FLOW',
   },
+  'Acoustic Shockwave': {
+    definition: 'Rapid thermal expansion of superheated air along the return stroke channel producing thunder.',
+    aslGloss: 'SUPERHOT AIR EXPAND FAST THUNDER WAVE',
+  },
+  'Grounding Conduit': {
+    definition: 'Metal electrical wiring and plumbing pathways inside enclosed buildings that route strike current to earth.',
+    aslGloss: 'METAL PIPE + WIRE CARRY ELECTRIC TO-GROUND',
+  },
+  'Wired Plumbing': {
+    definition: 'Interior water pipes and corded lines to avoid touching while sheltering indoors during a storm.',
+    aslGloss: 'AVOID WATER FAUCET + CORD PLUG DURING STORM',
+  },
   'West Wing': {
     definition: 'Executive office wing of the White House housing the Oval Office, Cabinet Room, and briefing rooms.',
     aslGloss: 'WHITE-HOUSE WEST WING OFFICE',

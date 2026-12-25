@@ -66,97 +66,30 @@ function writeLocalFallback(snapshot: StudyProgressSnapshot): void {
 }
 
 /**
- * Lazy-loads study-engine.ts + deck-store.ts on demand so initial index.js never
- * bundles the 37 KB study engine until Study Mode is opened.
+ * Lazy-loads study-persistence + study-engine + deck-store strictly on demand so initial
+ * index.js stays < 195 kB with 0 eager chunks.
  */
 export async function loadPersistedStudyProgress(
   exhibitId: string,
 ): Promise<StudyProgressSnapshot> {
-  try {
-    const [{ createStudyEngine }, { deckStore }] = await Promise.all([
-      import('../engine/study-engine'),
-      import('../engine/deck-store'),
-    ]);
-    const engine = createStudyEngine(deckStore);
-    const rec = await engine.getExhibitProgress(exhibitId);
-    if (
-      rec.masteredPinIds.length > 0 ||
-      rec.masteredCardIds.length > 0 ||
-      rec.quizAttempts > 0
-    ) {
-      return {
-        exhibitId,
-        masteredPinIds: [...rec.masteredPinIds],
-        masteredCardIds: [...rec.masteredCardIds],
-        quizAttempts: rec.quizAttempts,
-        quizCorrect: rec.quizCorrect,
-        bestStreak: rec.bestStreak,
-        updatedAtMs: rec.updatedAtMs,
-      };
-    }
-  } catch {
-    // Fall back to localStorage below when IDB is unavailable
-  }
-  return readLocalFallback(exhibitId) ?? emptyProgress(exhibitId);
+  const { loadIdbStudyProgress } = await import('./study-persistence');
+  return (await loadIdbStudyProgress(exhibitId)) ?? readLocalFallback(exhibitId) ?? emptyProgress(exhibitId);
 }
 
 export async function savePersistedStudyProgress(
   snapshot: StudyProgressSnapshot,
 ): Promise<void> {
-  const stamped: StudyProgressSnapshot = {
-    ...snapshot,
-    updatedAtMs: Date.now(),
-  };
+  const stamped: StudyProgressSnapshot = { ...snapshot, updatedAtMs: Date.now() };
   writeLocalFallback(stamped);
-  try {
-    const [{ createStudyEngine }, { deckStore }] = await Promise.all([
-      import('../engine/study-engine'),
-      import('../engine/deck-store'),
-    ]);
-    const engine = createStudyEngine(deckStore);
-    await engine.saveExhibitProgress({
-      exhibitId: stamped.exhibitId,
-      masteredPinIds: stamped.masteredPinIds,
-      masteredCardIds: stamped.masteredCardIds,
-      quizAttempts: stamped.quizAttempts,
-      quizCorrect: stamped.quizCorrect,
-      bestStreak: stamped.bestStreak,
-      totalHintsUsed: 0,
-      completedQuizRuns: 0,
-      updatedAtMs: stamped.updatedAtMs,
-    });
-  } catch {
-    // Local fallback already saved cleanly
-  }
+  const { saveIdbStudyProgress } = await import('./study-persistence');
+  await saveIdbStudyProgress(stamped);
 }
 
-/**
- * Builds rich ASL Glossary flashcards merging real glossary-notes.ts ASL Gloss + definitions
- * (never printing raw pin coordinate/location metadata in place of ASL Gloss).
- */
 export async function buildRichGlossaryFlashcards(
   exhibit: ExhibitAsset,
 ): Promise<StudyFlashcard[]> {
-  const { lookupGlossaryTermNote } = await import('../exhibits/glossary-notes');
-  const uniqueTerms = Array.from(
-    new Set(
-      [...exhibit.glossary, ...exhibit.pins.flatMap((p) => p.glossaryTerms)].filter(Boolean),
-    ),
-  );
-  return uniqueTerms.map((term, idx) => {
-    const note = lookupGlossaryTermNote(term, exhibit);
-    const related = exhibit.pins.find((p) =>
-      p.glossaryTerms.some((g) => g.toLowerCase() === term.toLowerCase()),
-    );
-    return {
-      id: `card_${exhibit.id}_${idx}`,
-      term,
-      aslGloss: note.aslGloss,
-      definition: note.definition,
-      relatedPinId: related?.id,
-      relatedPinTitle: related ? `Pin ${related.index}: ${related.title}` : undefined,
-    };
-  });
+  const { buildRichGlossaryFlashcardsImpl } = await import('./study-persistence');
+  return buildRichGlossaryFlashcardsImpl(exhibit);
 }
 
 export function useStudySlice(activeExhibitId: string, studyDialogOpen = false) {

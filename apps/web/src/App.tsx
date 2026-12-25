@@ -6,7 +6,6 @@ import { MinimizeIcon, PauseIcon, PlayIcon, QrCodeIcon } from './components/Icon
 import { SpatialStage } from './components/SpatialStage';
 import { SubNavBar } from './components/SubNavBar';
 import { TourChapterRail } from './components/TourChapterRail';
-import { buildStandaloneHtmlBundleAsync, triggerFileDownload } from './state/engine-bridge';
 import { useWorkspaceStore } from './state/workspace-store';
 
 // Mandate #4: Lazy-load all dialogs & drawers out of the critical initial bundle (<220 kB raw)
@@ -50,19 +49,14 @@ export function App() {
 
   const handleExportReceiptBundle = useCallback(async () => {
     const slug = store.activeExhibit.id.replace(/[^a-z0-9-]+/gi, '-').toLowerCase();
-    const html = await buildStandaloneHtmlBundleAsync({
+    const mod = await import('./components/action-dock-exports');
+    await mod.exportStandaloneHtmlBundle({
       exhibit: store.activeExhibit,
       segments: store.activeSegments,
-      translatedCaptions:
-        store.targetLanguage !== 'en' && store.translatedCaption
-          ? { [store.targetLanguage]: store.translatedCaption }
-          : {},
-      activeLanguage: store.targetLanguage,
+      translatedCaption: store.translatedCaption,
+      targetLanguage: store.targetLanguage,
+      slug,
     });
-    triggerFileDownload(
-      new Blob([html], { type: 'text/html;charset=utf-8' }),
-      `sightline-${slug}-bundle.html`,
-    );
     store.announcePolite('Exported standalone Braille-ready HTML bundle from session receipt.');
   }, [
     store.activeExhibit,
@@ -244,6 +238,8 @@ export function App() {
             onCycleAvatarScale={store.cycleAvatarScale}
             onCycleAvatarSubject={store.cycleAvatarSubject}
             onToggleSlgBacking={store.toggleSlgBacking}
+            onChangePlaybackRate={store.setPreviewPlaybackRate}
+            onToggleMirror={() => store.setPreviewMirrored((v) => !v)}
             onChangeAlphaTunerParam={store.setAlphaTunerParam}
             onApplyAlphaPreset={store.applyAlphaPreset}
             onStopSigning={() => {

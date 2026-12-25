@@ -10,7 +10,6 @@ import {
 import {
   DECK_ID_QUERY_RE,
   cloneExhibits,
-  cloudPayloadToExhibitAsset,
   hasLocalIdbDecksFlag,
   loadLegacyCustomExhibitsOnce,
   markLocalIdbDecksFlag,
@@ -146,62 +145,15 @@ export function useExhibitSlice({
   const hydrateIdbFromDisk = useCallback(async () => {
     if (idbDiskLoadedRef.current) return;
     idbDiskLoadedRef.current = true;
-    const deckStore = getV2Engines().deckStore;
     try {
-      const [storedCustoms, storedPatches] = await Promise.all([
-        deckStore.loadCustomExhibits?.() ?? Promise.resolve([]),
-        deckStore.loadExhibitPatches?.() ?? Promise.resolve([]),
-      ]);
-
-      for (const rec of storedCustoms) {
-        if (rec.pdfBuffer && rec.pdfBuffer.byteLength > 0) {
-          pdfBuffersRef.current.set(rec.id, rec.pdfBuffer.slice(0));
-        }
-        if (rec.cloudDeckId && rec.editToken) {
-          editTokensRef.current.set(rec.cloudDeckId, rec.editToken);
-        }
-      }
-      for (const patch of storedPatches) {
-        if (patch.cloudDeckId && patch.editToken) {
-          editTokensRef.current.set(patch.cloudDeckId, patch.editToken);
-        }
-      }
-
-      if (storedCustoms.length > 0 || storedPatches.length > 0) {
-        markLocalIdbDecksFlag();
-        setExhibits((prev) => {
-          const patchMap = new Map(storedPatches.map((p) => [p.exhibitId, p]));
-          const merged = prev.map((ex) => {
-            const patch = patchMap.get(ex.id);
-            if (!patch) return ex;
-            const updated: ExhibitAsset = {
-              ...ex,
-              pins: patch.pins.length > 0 ? patch.pins : ex.pins,
-              glossary: patch.glossary.length > 0 ? patch.glossary : ex.glossary,
-              threads: patch.threads ?? ex.threads ?? [],
-              cloudDeckId: patch.cloudDeckId ?? ex.cloudDeckId,
-            };
-            lastPersistedExhibitsRef.current.set(updated.id, updated);
-            return updated;
-          });
-          const existingIds = new Set(merged.map((e) => e.id));
-          const extraCustoms = storedCustoms
-            .map((r) => {
-              const hydrated: ExhibitAsset = {
-                ...r.exhibit,
-                cloudDeckId: r.cloudDeckId ?? r.exhibit.cloudDeckId,
-              };
-              lastPersistedExhibitsRef.current.set(hydrated.id, hydrated);
-              return hydrated;
-            })
-            .filter((e) => !existingIds.has(e.id));
-          return [...merged, ...extraCustoms];
-        });
-      } else {
-        for (const ex of exhibitsRef.current) {
-          lastPersistedExhibitsRef.current.set(ex.id, ex);
-        }
-      }
+      const { runHydrateIdbFromDisk } = await import('./deck-io-actions');
+      await runHydrateIdbFromDisk({
+        exhibitsRef,
+        pdfBuffersRef,
+        editTokensRef,
+        lastPersistedExhibitsRef,
+        setExhibits,
+      });
     } catch {
       // Ignore IndexedDB unavailability
     } finally {
@@ -238,41 +190,18 @@ export function useExhibitSlice({
       }
 
       if (!hasDeckQuery || cancelled || typeof window === 'undefined') return;
-      const deckStore = getV2Engines().deckStore;
-      try {
-        const fetched = await deckStore.fetchCloudDeck?.({ deckId });
-        if (cancelled) return;
-        if (!fetched) {
-          const msg = `Shared deck "${deckId}" was not found or has expired. Showing default exhibit.`;
-          setAssertiveAnnouncement(msg);
-          showNoticeBanner(msg, 'error');
-          return;
-        }
-        const hydratedExhibit = cloudPayloadToExhibitAsset(
-          fetched.deck,
-          fetched.threads,
-          fetched.deckId,
-        );
-        setExhibits((prev) => {
-          const withoutDup = prev.filter(
-            (e) => e.id !== hydratedExhibit.id && e.cloudDeckId !== fetched.deckId,
-          );
-          return [...withoutDup, hydratedExhibit];
-        });
-        setActiveExhibitId(hydratedExhibit.id);
-        setActivePinId(hydratedExhibit.pins[0]!.id);
-        setLastShareUrl(`${window.location.origin}/?deck=${fetched.deckId}`);
-        setPoliteAnnouncement(`Loaded shared deck ${hydratedExhibit.title}.`);
-      } catch (err) {
-        if (!cancelled) {
-          const msg =
-            err instanceof Error
-              ? `Could not load shared deck "${deckId}": ${err.message}`
-              : `Could not load shared deck "${deckId}".`;
-          setAssertiveAnnouncement(msg);
-          showNoticeBanner(msg, 'error');
-        }
-      }
+      const { runFetchSharedCloudDeck } = await import('./deck-io-actions');
+      await runFetchSharedCloudDeck({
+        deckId,
+        isCancelled: () => cancelled,
+        setExhibits,
+        setActiveExhibitId,
+        setActivePinId,
+        setLastShareUrl,
+        showNoticeBanner,
+        setAssertiveAnnouncement,
+        setPoliteAnnouncement,
+      });
     };
 
     void run();

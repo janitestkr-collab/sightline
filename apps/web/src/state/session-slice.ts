@@ -13,6 +13,7 @@ import {
   needsAsrSessionUpgrade,
   type EnableHearingMicDeps,
 } from './session-helpers';
+import type { SessionActionContext } from './session-actions';
 import type {
   AvatarSubjectId,
   ContrastMode,
@@ -71,7 +72,7 @@ export interface UseSessionSliceParams {
 
 /**
  * Live IRIS 5 session lifecycle, connecting/receipt telemetry, webcam/mic consent,
- * translation cache, and BYOK budget slice (<620 lines).
+ * translation cache, and BYOK budget slice (heavy async actions lazy-loaded via session-actions.ts).
  */
 export function useSessionSlice({
   activeExhibit,
@@ -147,7 +148,6 @@ export function useSessionSlice({
   biometricConsentedRef.current = biometricConsented;
   const activeSessionModalitiesRef = useRef<Array<'slr' | 'slg' | 'asr'>>([]);
 
-  // Session lifecycle receipt metrics
   const sessionStartMsRef = useRef<number>(0);
   const sessionPinsVisitedRef = useRef<Set<string>>(new Set());
   const sessionGazeRefinementsRef = useRef<number>(0);
@@ -303,115 +303,61 @@ export function useSessionSlice({
     setEngineState((prev) => ({ ...prev, asrMuted: true }));
   }, []);
 
+  const actionCtxRef = useRef<SessionActionContext>(null as unknown as SessionActionContext);
+
   const startLiveSession = useCallback(
     async (
       overrideSource?: VideoSourceMode,
       overrideStageMode?: StageMode,
       options?: { forceIncludeAsr?: boolean },
     ) => {
-      if (guardrail.blocked) {
-        setAssertiveAnnouncement(
-          `${guardrail.title ?? 'Blocked domain'}: Sign-Speak transmission blocked under ${guardrail.policyClause}.`,
-        );
-        return;
-      }
-
-      const targetMode = overrideStageMode ?? stageModeRef.current;
-      const source = overrideSource ?? videoSource;
-      if (targetMode === 'bidirectional' && source === 'webcam' && !biometricConsentedRef.current) {
-        setPendingConsentAction(() => () => {
-          void startLiveSession('webcam', 'bidirectional', options);
-        });
-        setConsentOpen(true);
-        return;
-      }
-
-      if (sessionStartMsRef.current === 0) {
-        sessionStartMsRef.current = Date.now();
-        sessionPinsVisitedRef.current = new Set([activePin.id]);
-        sessionGazeRefinementsRef.current = 0;
-        sessionSegmentsCountRef.current = 1;
-      }
-
-      const localSampleSegments: TranscriptSegment[] = (
-        activeExhibit.sampleSegments ?? [
-          {
-            id: `seg_local_${Date.now()}`,
-            text: activeExhibit.sampleDraftText ?? activePin.signingScript,
-            state: 'final',
-            source: 'slr_realtime',
-            feedbackEligible: false,
-            startSec: 0,
-            endSec: 4.2,
-          },
-        ]
-      ).map((seg) => ({ ...seg, feedbackEligible: false }));
-
-      const liveAudioTrack = micStreamRef.current?.getAudioTracks()[0] ?? null;
-      const activeModalities = computeRealtimeModalities(
-        targetMode,
-        Boolean(liveAudioTrack),
-        Boolean(options?.forceIncludeAsr),
-      );
-      activeSessionModalitiesRef.current = activeModalities;
-
-      if (targetMode === 'explore') {
-        setEngineState((prev) => ({
-          ...prev,
-          segments: prev.segments.filter(
-            (seg) => seg.source !== 'slr_realtime' && seg.source !== 'slr_batch',
-          ),
-        }));
-      }
-
-      await getSightlineEngine().startRealtimeSession(
-        {
-          avatar: avatarSubject,
-          slgBackground: slgBacking,
-          stageBgHex: contrastMode === 'theater' ? '#000000' : '#11151e',
-          asrHint: activeGlossaryHint,
-          initialScript: activePin.signingScript,
-          videoSource: source,
-          sampleVideoUrl: activeExhibit.sampleVideo,
-          sampleVideoCrop: activeExhibit.sampleVideo?.includes('noaa-lightning-asl')
-            ? 'noaa'
-            : 'center',
-          webcamStream:
-            targetMode === 'bidirectional' && source === 'webcam' ? webcamStreamRef.current : null,
-          audioTrack: liveAudioTrack,
-          byokKey,
-          modalities: activeModalities,
-        },
-        {
-          onState: (patch) => {
-            setEngineState((prev) =>
-              mergeEngineStatePatch(prev, patch, targetMode, localSampleSegments),
-            );
-          },
-        },
-      );
-
-      if (liveAudioTrack) {
-        setEngineState((prev) => ({ ...prev, asrMuted: false }));
-      }
-      setPoliteAnnouncement('Spatial ASL stage session updated.');
+      const mod = await import('./session-actions');
+      await mod.runStartLiveSession(actionCtxRef.current, overrideSource, overrideStageMode, options);
     },
-    [
-      guardrail,
-      videoSource,
-      activeExhibit,
-      activePin.id,
-      activePin.signingScript,
-      avatarSubject,
-      slgBacking,
-      contrastMode,
-      activeGlossaryHint,
-      byokKey,
-      setConsentOpen,
-      setAssertiveAnnouncement,
-      setPoliteAnnouncement,
-    ],
+    [],
   );
+
+  actionCtxRef.current = {
+    activeExhibit,
+    activePin,
+    guardrail,
+    activeGlossaryHint,
+    avatarSubject,
+    slgBacking,
+    contrastMode,
+    videoSource,
+    micActive,
+    byokKey,
+    usageSummary,
+    stageModeRef,
+    enginePhaseRef,
+    engineOriginRef,
+    engineInputSecsRef,
+    biometricConsentedRef,
+    activeSessionModalitiesRef,
+    webcamStreamRef,
+    micStreamRef,
+    pinRenderTimerRef,
+    sessionStartMsRef,
+    sessionPinsVisitedRef,
+    sessionGazeRefinementsRef,
+    sessionSegmentsCountRef,
+    setEngineState,
+    setWebcamStream,
+    setVideoSource,
+    setStageMode,
+    setMicActive,
+    setManualSigningActive,
+    setPendingConsentAction,
+    setConsentOpen,
+    openSessionReceipt,
+    stopWebcam,
+    stopHearingMic,
+    refreshUsageSummary,
+    startLiveSession,
+    setAssertiveAnnouncement,
+    setPoliteAnnouncement,
+  };
 
   const interactions = useInteractionSlice({
     activeExhibit,
@@ -481,90 +427,14 @@ export function useSessionSlice({
   );
 
   const toggleHearingMic = useCallback(async () => {
-    if (micActive) {
-      await stopHearingMic();
-      setPoliteAnnouncement('Hearing microphone muted.');
-      return;
-    }
-    if (guardrail.blocked) {
-      setAssertiveAnnouncement(
-        `${guardrail.title ?? 'Blocked domain'}: Live ASR microphone blocked under ${guardrail.policyClause}.`,
-      );
-      return;
-    }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-      const audioTrack = stream.getAudioTracks()[0] ?? null;
-      if (!audioTrack) {
-        stream.getTracks().forEach((t) => t.stop());
-        setAssertiveAnnouncement('No audio track returned by microphone.');
-        return;
-      }
-      micStreamRef.current = stream;
-      setMicActive(true);
-      const engine = getSightlineEngine();
-      await enableHearingMicWithUpgrade({
-        audioTrack,
-        phase: enginePhaseRef.current,
-        activeModalities: activeSessionModalitiesRef.current,
-        startOrUpgradeSessionWithAsr: () =>
-          startLiveSession(undefined, undefined, { forceIncludeAsr: true }),
-        attachAudioTrack: (track) => engine.attachAudioTrack?.(track),
-        setAsrMuted: (muted) => engine.setAsrMuted(muted),
-      });
-      setEngineState((prev) => ({ ...prev, asrMuted: false }));
-      setPoliteAnnouncement('Hearing microphone active for Sign-Speak ASR.');
-    } catch {
-      setAssertiveAnnouncement(
-        'Microphone access unavailable. You can still type a hearing reply below.',
-      );
-    }
-  }, [
-    micActive,
-    stopHearingMic,
-    guardrail,
-    startLiveSession,
-    setAssertiveAnnouncement,
-    setPoliteAnnouncement,
-  ]);
+    const mod = await import('./session-actions');
+    await mod.runToggleHearingMic(actionCtxRef.current);
+  }, []);
 
   const requestWebcamSource = useCallback(async () => {
-    const startCam = async () => {
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } },
-          audio: false,
-        });
-        webcamStreamRef.current?.getTracks().forEach((t) => t.stop());
-        webcamStreamRef.current = stream;
-        setWebcamStream(stream);
-        setVideoSource('webcam');
-        setStageMode('bidirectional');
-        const videoTrack = stream.getVideoTracks()[0] ?? null;
-        if (engineOriginRef.current === 'live_api') {
-          if (activeSessionModalitiesRef.current.includes('slr')) {
-            await getSightlineEngine().replaceVideoTrack?.(videoTrack);
-          } else {
-            await startLiveSession('webcam', 'bidirectional');
-          }
-        }
-        setPoliteAnnouncement('Webcam ready at 640 by 480.');
-      } catch {
-        setAssertiveAnnouncement(
-          'Camera access unavailable. Switched to zero-biometric Public Domain 18s sample.',
-        );
-        setVideoSource('sample');
-        setStageMode('bidirectional');
-      }
-    };
-
-    if (!biometricConsentedRef.current) {
-      setPendingConsentAction(() => startCam);
-      setConsentOpen(true);
-      return;
-    }
-    await startCam();
-  }, [startLiveSession, setConsentOpen, setAssertiveAnnouncement, setPoliteAnnouncement]);
+    const mod = await import('./session-actions');
+    await mod.runRequestWebcamSource(actionCtxRef.current);
+  }, []);
 
   const confirmBiometricConsent = useCallback(() => {
     biometricConsentedRef.current = true;
@@ -612,105 +482,20 @@ export function useSessionSlice({
     setPoliteAnnouncement('Finished manual ASL signing capture.');
   }, [setPoliteAnnouncement]);
 
-  // Mandate #3: Wire post-session receipt modal on endLiveSession() with 2x2 tabular-nums stats
-  const endLiveSession = useCallback(
-    async (options?: { skipReceipt?: boolean }) => {
-      if (pinRenderTimerRef.current) {
-        clearTimeout(pinRenderTimerRef.current);
-        pinRenderTimerRef.current = null;
-      }
-
-      const startedAt = sessionStartMsRef.current;
-      const origin = engineOriginRef.current;
-      const shouldShowReceipt = !options?.skipReceipt && (startedAt > 0 || origin !== 'idle');
-
-      const durationSec =
-        engineInputSecsRef.current > 0
-          ? Math.max(1, Math.round(engineInputSecsRef.current))
-          : startedAt > 0
-            ? Math.max(1, Math.round((Date.now() - startedAt) / 1000))
-            : 1;
-
-      const receiptSnapshot: SessionReceiptSnapshot | null = shouldShowReceipt
-        ? {
-            exhibitTitle: activeExhibit.title,
-            durationSec,
-            pinsVisited: Math.max(1, sessionPinsVisitedRef.current.size),
-            segmentsCaptured: Math.max(1, sessionSegmentsCountRef.current),
-            gazeRefinements: sessionGazeRefinementsRef.current,
-            creditsUsedLabel:
-              origin === 'local_preview'
-                ? '0.00 cr (Local)'
-                : `${usageSummary.demoWindow.dailyUsedCr.toFixed(2)} / ${usageSummary.demoWindow.dailyCapCr} cr`,
-            origin,
-            endedAtIso: new Date().toISOString(),
-          }
-        : null;
-
-      sessionStartMsRef.current = 0;
-      sessionPinsVisitedRef.current.clear();
-      sessionGazeRefinementsRef.current = 0;
-      sessionSegmentsCountRef.current = 0;
-      activeSessionModalitiesRef.current = [];
-      setManualSigningActive(false);
-
-      await getSightlineEngine().stopRealtimeSession();
-      stopWebcam();
-      await stopHearingMic();
-      setEngineState(INITIAL_ENGINE_SNAPSHOT);
-
-      if (receiptSnapshot) {
-        openSessionReceipt(receiptSnapshot);
-        void refreshUsageSummary();
-      }
-      setPoliteAnnouncement('Live session ended.');
-    },
-    [
-      activeExhibit.title,
-      usageSummary.demoWindow.dailyUsedCr,
-      usageSummary.demoWindow.dailyCapCr,
-      stopWebcam,
-      stopHearingMic,
-      openSessionReceipt,
-      refreshUsageSummary,
-      setPoliteAnnouncement,
-    ],
-  );
+  const endLiveSession = useCallback(async (options?: { skipReceipt?: boolean }) => {
+    const mod = await import('./session-actions');
+    await mod.runEndLiveSession(actionCtxRef.current, options);
+  }, []);
 
   const cancelConnectingSession = useCallback(async () => {
     await endLiveSession({ skipReceipt: true });
     setPoliteAnnouncement('Canceled live session connection.');
   }, [endLiveSession, setPoliteAnnouncement]);
 
-  const openAskInAsl = useCallback(
-    async (source: VideoSourceMode) => {
-      if (guardrail.blocked) {
-        setAssertiveAnnouncement(
-          `${guardrail.title ?? 'Blocked domain'}: Sign-Speak transmission blocked under ${guardrail.policyClause}.`,
-        );
-        return;
-      }
-      if (source === 'webcam') {
-        await requestWebcamSource();
-        return;
-      }
-      stopWebcam();
-      setVideoSource('sample');
-      setStageMode('bidirectional');
-      const phase = enginePhaseRef.current;
-      const sessionRunning =
-        phase === 'active' ||
-        phase === 'admitted' ||
-        phase === 'connecting' ||
-        phase === 'minting' ||
-        phase === 'waiting';
-      const hasSlr = activeSessionModalitiesRef.current.includes('slr');
-      if (!sessionRunning || !hasSlr) {
-        await startLiveSession('sample', 'bidirectional');
-      }
-    },
-    [guardrail, requestWebcamSource, stopWebcam, startLiveSession, setAssertiveAnnouncement],
-  );
+  const openAskInAsl = useCallback(async (source: VideoSourceMode) => {
+    const mod = await import('./session-actions');
+    await mod.runOpenAskInAsl(actionCtxRef.current, source);
+  }, []);
 
   const saveByokKey = useCallback(
     (key: string | null) => {
