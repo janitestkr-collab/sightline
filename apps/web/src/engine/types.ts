@@ -592,6 +592,11 @@ export interface SpatialPinAnnotation {
   readonly segments?: readonly VttCueInput[];
 }
 
+export interface SlgRenderDoneEvent {
+  readonly itemId: string;
+  readonly status: "completed" | "canceled";
+}
+
 export interface SpatialPinRecord {
   readonly id: string;
   readonly index: number;
@@ -599,8 +604,22 @@ export interface SpatialPinRecord {
   readonly explanation: string;
   readonly x: number;
   readonly y: number;
+  readonly radius?: number;
+  readonly pageNumber?: number;
   readonly glossaryTerms?: readonly string[];
   readonly annotation?: SpatialPinAnnotation;
+}
+
+export interface BundlePinThread {
+  readonly threadId: string;
+  readonly pinId: string;
+  readonly authorRole: "deaf_signer" | "hearing_partner" | "curator";
+  readonly authorLabel: string;
+  readonly language: string;
+  readonly bodyText: string;
+  readonly sourceModality: string;
+  readonly slgSigned?: boolean;
+  readonly createdAtIso?: string;
 }
 
 export interface BundleTranslationEdition {
@@ -626,6 +645,7 @@ export interface BundleExportPayload {
   readonly pins: readonly SpatialPinRecord[];
   readonly glossaryTerms?: readonly string[];
   readonly translations?: readonly BundleTranslationEdition[];
+  readonly threads?: readonly BundlePinThread[];
   readonly audioBase64Mp3?: string;
   readonly audioTranscript?: string;
 }
