@@ -35,7 +35,10 @@ import {
   buildKaraokeTimeline,
   requestSpeechMp3,
 } from './karaoke-tts';
-import { SampleStreamController } from './sample-stream';
+import {
+  SampleStreamController,
+  type SampleStreamControllerOptions,
+} from './sample-stream';
 import { SessionFsmController } from './session-fsm';
 import type {
   RealtimeSessionResponse,
@@ -43,11 +46,171 @@ import type {
   StageSurfaceHex,
   TranscriptSegment as EngineTranscriptSegment,
 } from './types';
-import { WhipClient, WhipError } from './whip-client';
+import { WhipClient, WhipError, type WhipClientOptions } from './whip-client';
+
+export interface SightlineExtendedEngineAdapter extends SightlineEngineAdapter {
+  startManualSigning: () => Promise<void>;
+  stopManualSigning: () => Promise<void>;
+  replaceVideoTrack: (track: MediaStreamTrack | null) => Promise<void>;
+  attachAudioTrack: (track: MediaStreamTrack | null) => Promise<void>;
+}
 
 export interface LiveAdapterOptions {
   readonly apiBaseUrl?: string;
   readonly fetchFn?: typeof fetch;
+  readonly disconnectGraceMs?: number;
+  readonly createWhipClient?: (opts: WhipClientOptions) => WhipClient;
+  readonly createSampleStreamController?: (
+    opts: SampleStreamControllerOptions,
+  ) => SampleStreamController;
+  readonly createClipRecorder?: typeof createLocalClipRecorder;
+}
+
+export interface PreviewSourceCropRect {
+  readonly sx: number;
+  readonly sy: number;
+  readonly sw: number;
+  readonly sh: number;
+  readonly dx: number;
+  readonly dy: number;
+  readonly dw: number;
+  readonly dh: number;
+}
+
+/**
+ * Computes a clean, aspect-preserving, bottom-anchored crop for local preview clips.
+ * For NOAA (640x480), the signer spans x in [0.165..0.575]*vw while burned-in broadcast
+ * graphics/text start at >=0.60*vw, so a 0.42*vw-wide crop anchored at x=0.145*vw
+ * centers the full signer with zero text/graphic bleed and zero letterbox bars.
+ */
+export function computePreviewSourceCrop(
+  vw: number,
+  vh: number,
+  dstW: number,
+  dstH: number,
+  cropMode: 'noaa' | 'center',
+): PreviewSourceCropRect {
+  const safeVw = Math.max(1, vw);
+  const safeVh = Math.max(1, vh);
+
+  if (cropMode === 'noaa') {
+    const sw = Math.min(safeVw, Math.max(1, Math.round(safeVw * 0.42)));
+    const sx = Math.max(0, Math.min(safeVw - sw, Math.round(safeVw * 0.145)));
+    const sy = Math.max(0, Math.round(safeVh * 0.24));
+    const sh = Math.max(1, Math.min(safeVh - sy, Math.round(safeVh * 0.635)));
+
+    const drawScale = Math.min(dstW / sw, dstH / sh);
+    const dw = Math.max(1, Math.round(sw * drawScale));
+    const dh = Math.max(1, Math.round(sh * drawScale));
+    const dx = Math.floor((dstW - dw) / 2);
+    const dy = dstH - dh;
+    return { sx, sy, sw, sh, dx, dy, dw, dh };
+  }
+
+  const scale = Math.max(dstW / safeVw, dstH / safeVh);
+  const sw = Math.min(safeVw, dstW / scale);
+  const sh = Math.min(safeVh, dstH / scale);
+  const sx = Math.max(0, Math.min(safeVw - sw, safeVw * 0.5 - sw * 0.5));
+  const sy = Math.max(0, Math.min(safeVh - sh, safeVh * 0.28 - sh * 0.28));
+  return { sx, sy, sw, sh, dx: 0, dy: 0, dw: dstW, dh: dstH };
+}
+
+/**
+ * Clean bottom-anchored dark-curtain chroma/luma key matte for NOAA studio preview frames.
+ * Keys out dark pleated navy backdrop while preserving warm skin tones, neutral sweater,
+ * hair, and bottom-anchored torso continuity (zero cheap circular vignette).
+ */
+export function computeDarkCurtainMatteAlpha(
+  r: number,
+  g: number,
+  b: number,
+  x: number,
+  y: number,
+  contentLeft: number,
+  contentRight: number,
+): number {
+  if (x < contentLeft || x > contentRight) {
+    return 0;
+  }
+
+  const leftFeather = smoothstep(0, 14, x - contentLeft);
+  const rightFeather = smoothstep(0, 14, contentRight - x);
+  const topFeather = smoothstep(0, 18, y);
+  const edgeMask = leftFeather * rightFeather * topFeather;
+  if (edgeMask <= 0) {
+    return 0;
+  }
+
+  const rn = r / 255;
+  const gn = g / 255;
+  const bn = b / 255;
+  const luma = 0.299 * rn + 0.587 * gn + 0.114 * bn;
+  const warmth = rn - bn;
+  const blueExcess = bn - Math.max(rn, gn);
+
+  const lumaFg = smoothstep(0.16, 0.27, luma);
+  const warmFg = smoothstep(0.025, 0.095, warmth) * smoothstep(0.08, 0.18, rn);
+  const curtainSuppress =
+    1 - smoothstep(0.02, 0.07, blueExcess) * (1 - smoothstep(0.18, 0.3, luma));
+
+  return clamp01(Math.max(lumaFg, warmFg) * curtainSuppress * edgeMask);
+}
+
+/**
+ * Clean bottom-anchored rounded-top portrait matte (anchored flush to stage floor,
+ * zero mid-air circular radial-gradient porthole).
+ */
+export function computeBottomAnchoredPortraitAlpha(
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+): number {
+  const padX = Math.round(width * 0.08);
+  const padTop = Math.round(height * 0.04);
+  const cornerR = 24;
+
+  const left = padX;
+  const right = width - padX;
+  const top = padTop;
+
+  if (x < left - 2 || x > right + 2 || y < top - 2) {
+    return 0;
+  }
+
+  let signedDist = Math.min(x - left, right - x, y - top);
+
+  // Smooth rounded top-left and top-right corners; bottom remains flush at full opacity
+  if (x < left + cornerR && y < top + cornerR) {
+    const cx = left + cornerR;
+    const cy = top + cornerR;
+    signedDist = cornerR - Math.hypot(x - cx, y - cy);
+  } else if (x > right - cornerR && y < top + cornerR) {
+    const cx = right - cornerR;
+    const cy = top + cornerR;
+    signedDist = cornerR - Math.hypot(x - cx, y - cy);
+  }
+
+  return clamp01(smoothstep(-2, 4, signedDist));
+}
+
+export function deriveClipFilename(blob: Blob, sourceUrl?: string): string {
+  const mime = (blob.type || '').toLowerCase();
+  if (mime.includes('webm')) return 'sightline-clip.webm';
+  if (mime.includes('mp4') || mime.includes('quicktime')) return 'sightline-clip.mp4';
+  if (sourceUrl?.toLowerCase().endsWith('.mp4')) return 'sightline-clip.mp4';
+  return 'sightline-clip.webm';
+}
+
+function getReducedMotionMediaQuery(): MediaQueryList | null {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return null;
+  }
+  try {
+    return window.matchMedia('(prefers-reduced-motion: reduce)');
+  } catch {
+    return null;
+  }
 }
 
 function resolveDefaultApiBaseUrl(): string {
@@ -124,10 +287,10 @@ interface DoubleHeightCanvasSource extends VideoFrameSourceLike {
 
 /**
  * Generates a real double-height RGB+Alpha canvas frame matching Sign-Speak's slg.3
- * transparent layout (top = signer RGB, bottom = smooth grayscale alpha matte)
+ * transparent layout (top = signer RGB, bottom = clean bottom-anchored grayscale alpha matte)
  * so WebGL2 AlphaCompositor runs genuinely even when no Sign-Speak API key is active yet.
  */
-class SyntheticDoubleHeightPreviewSource {
+export class SyntheticDoubleHeightPreviewSource {
   private readonly width = 480;
   private readonly avatarHeight = 360;
   private readonly stackedHeight = 720;
@@ -135,6 +298,7 @@ class SyntheticDoubleHeightPreviewSource {
   private stackedCanvas: HTMLCanvasElement | null = null;
   private stackedCtx: CanvasRenderingContext2D | null = null;
   private matteCanvas: HTMLCanvasElement | null = null;
+  private dynamicMatteImageData: ImageData | null = null;
   private fallbackTopCanvas: HTMLCanvasElement | null = null;
   private previewVideo: HTMLVideoElement | null = null;
   private sampleUrl: string | null = null;
@@ -142,6 +306,8 @@ class SyntheticDoubleHeightPreviewSource {
   private rafId: number | null = null;
   private running = false;
   private pausedByVisibility = false;
+  private pausedByReducedMotion = false;
+  private reducedMotionMql: MediaQueryList | null = null;
   private lastDrawMs = 0;
   private onFrame: ((source: VideoFrameSourceLike, nowMs: number) => void) | null = null;
 
@@ -150,13 +316,29 @@ class SyntheticDoubleHeightPreviewSource {
     this.pausedByVisibility = document.visibilityState === 'hidden';
   };
 
+  private readonly handleReducedMotionChange = (event: MediaQueryListEvent): void => {
+    this.pausedByReducedMotion = Boolean(event.matches);
+    if (this.pausedByReducedMotion) {
+      if (this.rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.rafId);
+        this.rafId = null;
+      }
+      this.previewVideo?.pause();
+    } else if (this.running && this.onFrame) {
+      if (this.previewVideo) {
+        void this.previewVideo.play().catch(() => {});
+      }
+      this.scheduleLoop();
+    }
+  };
+
   private ensureCanvases(): boolean {
     if (typeof document === 'undefined') return false;
     if (!this.stackedCanvas) {
       const canvas = document.createElement('canvas');
       canvas.width = this.width;
       canvas.height = this.stackedHeight;
-      const ctx = canvas.getContext('2d');
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
       if (!ctx) return false;
       this.stackedCanvas = canvas;
       this.stackedCtx = ctx;
@@ -175,17 +357,14 @@ class SyntheticDoubleHeightPreviewSource {
       if (mctx) {
         const img = mctx.createImageData(this.width, this.avatarHeight);
         const data = img.data;
-        const cx = this.width * 0.5;
-        const cy = this.avatarHeight * 0.54;
-        const rx = this.width * 0.34;
-        const ry = this.avatarHeight * 0.45;
-
         for (let y = 0; y < this.avatarHeight; y++) {
           for (let x = 0; x < this.width; x++) {
-            const nx = (x - cx) / rx;
-            const ny = (y - cy) / ry;
-            const d = Math.hypot(nx, ny);
-            const alpha = 1 - smoothstep(0.74, 0.99, d);
+            const alpha = computeBottomAnchoredPortraitAlpha(
+              x,
+              y,
+              this.width,
+              this.avatarHeight,
+            );
             const byte = Math.round(clamp01(alpha) * 255);
             const idx = (y * this.width + x) * 4;
             data[idx] = byte;
@@ -239,7 +418,7 @@ class SyntheticDoubleHeightPreviewSource {
       video.preload = 'auto';
       video.src = sampleUrl;
       this.previewVideo = video;
-      if (this.running) {
+      if (this.running && !this.pausedByReducedMotion) {
         void video.play().catch(() => {});
       }
     }
@@ -254,32 +433,122 @@ class SyntheticDoubleHeightPreviewSource {
     );
   }
 
+  private writeDarkCurtainMatte(contentLeft: number, contentRight: number): boolean {
+    const ctx = this.stackedCtx;
+    if (
+      !ctx ||
+      typeof ctx.getImageData !== 'function' ||
+      typeof ctx.putImageData !== 'function' ||
+      typeof ctx.createImageData !== 'function'
+    ) {
+      return false;
+    }
+
+    try {
+      const topData = ctx.getImageData(0, 0, this.width, this.avatarHeight).data;
+      if (
+        !this.dynamicMatteImageData ||
+        this.dynamicMatteImageData.width !== this.width ||
+        this.dynamicMatteImageData.height !== this.avatarHeight
+      ) {
+        this.dynamicMatteImageData = ctx.createImageData(this.width, this.avatarHeight);
+      }
+      const out = this.dynamicMatteImageData.data;
+
+      for (let y = 0; y < this.avatarHeight; y++) {
+        for (let x = 0; x < this.width; x++) {
+          const idx = (y * this.width + x) * 4;
+          const alpha = computeDarkCurtainMatteAlpha(
+            topData[idx] ?? 0,
+            topData[idx + 1] ?? 0,
+            topData[idx + 2] ?? 0,
+            x,
+            y,
+            contentLeft,
+            contentRight,
+          );
+          const byte = Math.round(alpha * 255);
+          out[idx] = byte;
+          out[idx + 1] = byte;
+          out[idx + 2] = byte;
+          out[idx + 3] = 255;
+        }
+      }
+
+      ctx.putImageData(this.dynamicMatteImageData, 0, this.avatarHeight);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   private composeStackedFrame(): void {
     if (!this.stackedCtx) return;
     const ctx = this.stackedCtx;
     ctx.clearRect(0, 0, this.width, this.stackedHeight);
 
-    // Top half: cover-cropped PD signer frame (or deterministic synthetic silhouette fallback)
     const vid = this.previewVideo;
+    let wroteDynamicMatte = false;
+
     if (vid && vid.readyState >= 2 && vid.videoWidth > 0 && vid.videoHeight > 0) {
-      const vw = vid.videoWidth;
-      const vh = vid.videoHeight;
-      const scale = Math.max(this.width / vw, this.avatarHeight / vh) * (this.cropMode === 'noaa' ? 1.18 : 1.0);
-      const sw = this.width / scale;
-      const sh = this.avatarHeight / scale;
-      const focusX = this.cropMode === 'noaa' ? 0.21 : 0.5;
-      const focusY = 0.20;
-      const sx = Math.max(0, Math.min(vw - sw, vw * focusX - sw * 0.5));
-      const sy = Math.max(0, Math.min(vh - sh, vh * focusY - sh * 0.25));
-      ctx.drawImage(vid, sx, sy, sw, sh, 0, 0, this.width, this.avatarHeight);
+      const crop = computePreviewSourceCrop(
+        vid.videoWidth,
+        vid.videoHeight,
+        this.width,
+        this.avatarHeight,
+        this.cropMode,
+      );
+
+      if (this.cropMode === 'noaa') {
+        // Fill side margins with dark curtain neutral so chroma/luma key isolates signer cleanly
+        ctx.fillStyle = '#101222';
+        ctx.fillRect(0, 0, this.width, this.avatarHeight);
+      }
+
+      ctx.drawImage(
+        vid,
+        crop.sx,
+        crop.sy,
+        crop.sw,
+        crop.sh,
+        crop.dx,
+        crop.dy,
+        crop.dw,
+        crop.dh,
+      );
+
+      if (this.cropMode === 'noaa') {
+        wroteDynamicMatte = this.writeDarkCurtainMatte(crop.dx, crop.dx + crop.dw);
+      }
     } else if (this.fallbackTopCanvas) {
       ctx.drawImage(this.fallbackTopCanvas, 0, 0, this.width, this.avatarHeight);
     }
 
-    // Bottom half: soft grayscale alpha matte (exact Sign-Speak slg.3 double-height contract)
-    if (this.matteCanvas) {
+    if (!wroteDynamicMatte && this.matteCanvas) {
       ctx.drawImage(this.matteCanvas, 0, this.avatarHeight, this.width, this.avatarHeight);
     }
+  }
+
+  private scheduleLoop(): void {
+    if (!this.running || this.pausedByReducedMotion || this.rafId !== null) return;
+    if (typeof requestAnimationFrame !== 'function') return;
+
+    const tick = (nowMs: number) => {
+      this.rafId = null;
+      if (!this.running || this.pausedByReducedMotion) return;
+      if (!this.pausedByVisibility && nowMs - this.lastDrawMs >= 33) {
+        this.lastDrawMs = nowMs;
+        if (this.stackedCanvas && this.onFrame) {
+          this.composeStackedFrame();
+          this.onFrame(this.stackedCanvas as unknown as DoubleHeightCanvasSource, nowMs);
+        }
+      }
+      if (this.running && !this.pausedByReducedMotion && typeof requestAnimationFrame === 'function') {
+        this.rafId = requestAnimationFrame(tick);
+      }
+    };
+
+    this.rafId = requestAnimationFrame(tick);
   }
 
   public start(onFrame: (source: VideoFrameSourceLike, nowMs: number) => void): void {
@@ -289,32 +558,28 @@ class SyntheticDoubleHeightPreviewSource {
     this.running = true;
     this.pausedByVisibility =
       typeof document !== 'undefined' && document.visibilityState === 'hidden';
+    this.reducedMotionMql = getReducedMotionMediaQuery();
+    this.pausedByReducedMotion = Boolean(this.reducedMotionMql?.matches);
+
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', this.handleVisibilityChange);
     }
+    this.reducedMotionMql?.addEventListener?.('change', this.handleReducedMotionChange);
+
     if (this.previewVideo) {
-      void this.previewVideo.play().catch(() => {});
+      if (this.pausedByReducedMotion) {
+        this.previewVideo.pause();
+      } else {
+        void this.previewVideo.play().catch(() => {});
+      }
     }
 
     // Render frame 0 immediately so the stage NEVER shows a dark empty frame
     this.renderOnce(onFrame);
 
-    const tick = (nowMs: number) => {
-      if (!this.running) return;
-      if (!this.pausedByVisibility && nowMs - this.lastDrawMs >= 33) {
-        this.lastDrawMs = nowMs;
-        if (this.stackedCanvas && this.onFrame) {
-          this.composeStackedFrame();
-          this.onFrame(this.stackedCanvas as unknown as DoubleHeightCanvasSource, nowMs);
-        }
-      }
-      if (typeof requestAnimationFrame === 'function') {
-        this.rafId = requestAnimationFrame(tick);
-      }
-    };
-
-    if (typeof requestAnimationFrame === 'function') {
-      this.rafId = requestAnimationFrame(tick);
+    // Pause rAF loop strictly when prefers-reduced-motion: reduce is active
+    if (!this.pausedByReducedMotion) {
+      this.scheduleLoop();
     }
   }
 
@@ -328,6 +593,8 @@ class SyntheticDoubleHeightPreviewSource {
     if (typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', this.handleVisibilityChange);
     }
+    this.reducedMotionMql?.removeEventListener?.('change', this.handleReducedMotionChange);
+    this.reducedMotionMql = null;
     if (this.previewVideo) {
       this.previewVideo.pause();
     }
@@ -342,6 +609,7 @@ class SyntheticDoubleHeightPreviewSource {
     this.stackedCanvas = null;
     this.stackedCtx = null;
     this.matteCanvas = null;
+    this.dynamicMatteImageData = null;
     this.fallbackTopCanvas = null;
     this.sampleUrl = null;
   }
@@ -349,9 +617,16 @@ class SyntheticDoubleHeightPreviewSource {
 
 export function createSightlineLiveAdapter(
   options: LiveAdapterOptions = {},
-): SightlineEngineAdapter {
+): SightlineExtendedEngineAdapter {
   const apiBaseUrl = (options.apiBaseUrl ?? resolveDefaultApiBaseUrl()).replace(/\/+$/, '');
   const fetchFn: typeof fetch = options.fetchFn ?? ((input, init) => fetch(input, init));
+  const disconnectGraceMs = options.disconnectGraceMs ?? 5000;
+  const createWhipClient =
+    options.createWhipClient ?? ((opts: WhipClientOptions) => new WhipClient(opts));
+  const createSampleStreamController =
+    options.createSampleStreamController ??
+    ((opts: SampleStreamControllerOptions) => new SampleStreamController(opts));
+  const createClipRecorder = options.createClipRecorder ?? createLocalClipRecorder;
 
   let activeByokKey: string | null = null;
   let serverKeyConfigured: boolean | null = null;
@@ -360,8 +635,12 @@ export function createSightlineLiveAdapter(
   let fsmUnsubscribe: (() => void) | null = null;
   let sampleStreamController: SampleStreamController | null = null;
   let clipRecorder: LocalClipRecorderHandle | null = null;
+  let activeClipSourceStream: MediaStream | null = null;
   let lastRecordedClipBlob: Blob | null = null;
   let activeGazeRefiner: GazeRefiner | null = null;
+  let currentSampleVideoUrl: string | null = null;
+  let hasActiveMic = false;
+  let disconnectGraceTimer: ReturnType<typeof setTimeout> | null = null;
 
   let compositor: AlphaCompositor | null = null;
   let compositorCanvasEl: HTMLCanvasElement | null = null;
@@ -398,17 +677,20 @@ export function createSightlineLiveAdapter(
     }
   };
 
+  const clearDisconnectGraceTimer = (): void => {
+    if (disconnectGraceTimer !== null) {
+      clearTimeout(disconnectGraceTimer);
+      disconnectGraceTimer = null;
+    }
+  };
+
   const syncCompositorPipeline = (): void => {
     if (!compositor || !compositorCanvasEl) return;
     compositor.setStageBg(currentStageBg);
     compositor.setHighContrastBacking(currentHighContrastBacking);
 
-    if (currentHighContrastBacking) {
-      syntheticPreview.stop();
-      compositor.stop();
-      return;
-    }
-
+    // Keep rendering through AlphaCompositor even when high-contrast solid backing is enabled
+    // so only the top RGB half composited on #272729/#000000 is ever drawn (never raw bottom matte).
     if (currentSessionOrigin === 'live_api' && remoteAvatarStream && avatarVideoEl) {
       if (avatarVideoEl.srcObject !== remoteAvatarStream) {
         avatarVideoEl.srcObject = remoteAvatarStream;
@@ -424,7 +706,7 @@ export function createSightlineLiveAdapter(
           compositor?.renderFrame(source, nowMs);
         });
         const onFirstRemoteFrame = () => {
-          if (currentSessionOrigin === 'live_api' && avatarVideoEl && compositor && !currentHighContrastBacking) {
+          if (currentSessionOrigin === 'live_api' && avatarVideoEl && compositor) {
             syntheticPreview.stop();
             compositor.start(avatarVideoEl);
           }
@@ -477,6 +759,7 @@ export function createSightlineLiveAdapter(
   };
 
   const cleanupSessionResources = async (): Promise<void> => {
+    clearDisconnectGraceTimer();
     stopLocalPreviewTimer();
     syntheticPreview.stop();
 
@@ -491,6 +774,8 @@ export function createSightlineLiveAdapter(
       }
       clipRecorder = null;
     }
+    activeClipSourceStream = null;
+    hasActiveMic = false;
 
     if (fsmUnsubscribe) {
       fsmUnsubscribe();
@@ -624,6 +909,11 @@ export function createSightlineLiveAdapter(
       currentCallbacks = callbacks;
       currentStageBg = normalizeStageBg(opts.stageBgHex ?? '#272729');
       currentHighContrastBacking = opts.slgBackground === 'solid';
+      currentSampleVideoUrl = opts.sampleVideoUrl ?? null;
+      hasActiveMic = Boolean(
+        opts.videoSource === 'webcam' &&
+          opts.webcamStream?.getAudioTracks().some((t) => t.readyState !== 'ended'),
+      );
       syntheticPreview.configure(opts.sampleVideoUrl, opts.sampleVideoCrop ?? 'center');
 
       callbacks.onState({
@@ -666,11 +956,12 @@ export function createSightlineLiveAdapter(
         // Exercise real SampleStreamController when sample video is active in a DOM environment
         if (opts.videoSource === 'sample' && opts.sampleVideoUrl && typeof document !== 'undefined') {
           try {
-            const ctrl = new SampleStreamController();
+            const ctrl = createSampleStreamController({});
             const handle = await ctrl.prepare(opts.sampleVideoUrl);
             sampleStreamController = ctrl;
+            activeClipSourceStream = handle.stream;
             try {
-              clipRecorder = createLocalClipRecorder(handle.stream, { maxDurationSec: 60 });
+              clipRecorder = createClipRecorder(handle.stream, { maxDurationSec: 60 });
             } catch {
               // Headless/restricted MediaRecorder optional in local preview
             }
@@ -707,15 +998,72 @@ export function createSightlineLiveAdapter(
       }
 
       // Real Sign-Speak Live WebRTC Path (WhipClient + SessionFsmController + SampleStream + AlphaCompositor)
-      const minted = sessionResult.data;
+      let activeMinted = sessionResult.data;
       currentSessionOrigin = 'live_api';
+      const initialScript = (
+        opts as StartSessionOptions & { readonly initialScript?: string }
+      ).initialScript?.trim();
+      let admittedHandled = false;
 
-      const client = new WhipClient({
+      const startRecorderSafe = (stream: MediaStream | null): void => {
+        if (!stream || clipRecorder) return;
+        try {
+          clipRecorder = createClipRecorder(stream, { maxDurationSec: 60 });
+        } catch {
+          // Optional in-memory Gaze clip capture
+        }
+      };
+
+      const client = createWhipClient({
         apiBaseUrl,
         fetchFn,
         byokKeyProvider: () => activeByokKey,
         onMessage: (rawJson) => {
-          fsmController?.handleRawMessage(rawJson);
+          const event = fsmController?.handleRawMessage(rawJson);
+          if (!event || !fsmController) return;
+
+          const modalities = activeMinted.lockedConfig.modalities;
+          const slrEnabled = modalities.includes('slr');
+          const slgEnabled = modalities.length === 0 || modalities.includes('slg');
+          const asrEnabled = modalities.includes('asr') || opts.modalities.includes('asr');
+          const sadEnabled =
+            activeMinted.betaMode?.sad !== undefined
+              ? Boolean(activeMinted.betaMode.sad)
+              : Boolean(activeMinted.lockedConfig.slr?.sign_activity_detection?.enabled);
+
+          if (event.type === 'session.admitted' && !admittedHandled) {
+            admittedHandled = true;
+
+            // P0-2: Mute ASR on admission when no active user microphone is attached
+            if (!hasActiveMic && asrEnabled) {
+              fsmController.requestAsrMute(true);
+            }
+
+            // P0-1: Emit initial SLG render immediately upon admission if provided
+            if (initialScript && slgEnabled) {
+              fsmController.requestSlgRender(initialScript);
+            }
+
+            // P0-1: Defer SampleStreamController.play() until AFTER session.admitted,
+            // and trigger slr.start when sample plays or when SAD beta is unavailable.
+            if (opts.videoSource === 'sample' && sampleStreamController) {
+              if (slrEnabled) {
+                fsmController.requestSlrStart();
+              }
+              void sampleStreamController.play().catch(() => {});
+              startRecorderSafe(activeClipSourceStream);
+            } else if (!sadEnabled && slrEnabled) {
+              fsmController.requestSlrStart();
+            }
+          }
+
+          // P0-2: Auto-pipe finalized live hearing ASR speech into SLG.3 transparent avatar
+          if (event.type === 'asr.transcript.done' && slgEnabled) {
+            const spokenText = event.text.trim();
+            if (spokenText) {
+              fsmController.requestSlgRender(spokenText);
+            }
+          }
         },
         onTrack: (track, streams) => {
           if (track.kind === 'video') {
@@ -725,7 +1073,59 @@ export function createSightlineLiveAdapter(
             syncCompositorPipeline();
           }
         },
+        onConnectionStateChange: (connectionState) => {
+          if (currentSessionOrigin !== 'live_api') return;
+
+          if (connectionState === 'connected') {
+            clearDisconnectGraceTimer();
+            callbacks.onState({
+              statusMessage: 'Sign-Speak IRIS 5 Live',
+              errorMessage: null,
+            });
+            return;
+          }
+
+          if (connectionState === 'disconnected') {
+            callbacks.onState({
+              statusMessage: 'Connection interrupted — attempting WebRTC recovery...',
+            });
+            if (disconnectGraceTimer === null) {
+              disconnectGraceTimer = setTimeout(() => {
+                disconnectGraceTimer = null;
+                if (currentSessionOrigin !== 'live_api') return;
+                void cleanupSessionResources();
+                callbacks.onState({
+                  phase: 'error',
+                  sessionOrigin: 'idle',
+                  slgState: 'idle',
+                  sadState: 'idle',
+                  statusMessage: 'WebRTC connection dropped.',
+                  errorMessage:
+                    'WebRTC media connection dropped. Reconnect or continue with IRIS 5 Gaze refinement.',
+                  allowByokRecovery: false,
+                });
+              }, disconnectGraceMs);
+            }
+            return;
+          }
+
+          if (connectionState === 'failed') {
+            clearDisconnectGraceTimer();
+            void cleanupSessionResources();
+            callbacks.onState({
+              phase: 'error',
+              sessionOrigin: 'idle',
+              slgState: 'idle',
+              sadState: 'idle',
+              statusMessage: 'WebRTC connection failed.',
+              errorMessage:
+                'Direct WebRTC connection failed (network or firewall blocked media). Retry live session or use IRIS 5 Gaze refinement.',
+              allowByokRecovery: false,
+            });
+          }
+        },
         onHangup: (reason) => {
+          clearDisconnectGraceTimer();
           if (reason !== 'user') {
             callbacks.onState({
               phase: 'ended',
@@ -770,29 +1170,28 @@ export function createSightlineLiveAdapter(
       });
 
       // Prepare outgoing media tracks (same-origin SampleStream or consented live webcam)
+      // SampleStreamController.play() is strictly deferred until session.admitted arrives.
       let videoTrack: MediaStreamTrack | null = null;
       let micTrack: MediaStreamTrack | null = null;
 
       if (opts.videoSource === 'sample' && opts.sampleVideoUrl) {
-        const ctrl = new SampleStreamController();
+        const ctrl = createSampleStreamController({
+          onEnded: () => {
+            if (currentSessionOrigin === 'live_api' && fsmController) {
+              fsmController.requestSlrStop();
+            }
+          },
+        });
         const handle = await ctrl.prepare(opts.sampleVideoUrl);
-        await ctrl.play();
         sampleStreamController = ctrl;
+        activeClipSourceStream = handle.stream;
         videoTrack = handle.videoTrack;
         micTrack = handle.audioTrack;
-        try {
-          clipRecorder = createLocalClipRecorder(handle.stream, { maxDurationSec: 60 });
-        } catch {
-          // Optional in-memory Gaze clip capture
-        }
       } else if (opts.webcamStream) {
         videoTrack = opts.webcamStream.getVideoTracks()[0] ?? null;
         micTrack = opts.webcamStream.getAudioTracks()[0] ?? null;
-        try {
-          clipRecorder = createLocalClipRecorder(opts.webcamStream, { maxDurationSec: 60 });
-        } catch {
-          // Optional in-memory Gaze clip capture
-        }
+        activeClipSourceStream = opts.webcamStream;
+        startRecorderSafe(opts.webcamStream);
       }
 
       fsm.markConnecting();
@@ -806,13 +1205,14 @@ export function createSightlineLiveAdapter(
       });
 
       try {
-        await client.connect(minted, { micTrack, videoTrack });
+        await client.connect(activeMinted, { micTrack, videoTrack });
       } catch (err) {
         // Single 401 client-secret re-mint per Stage 2 §3.2
         if (err instanceof WhipError && err.needsRemint) {
           const retrySession = await requestRealtimeSessionToken(opts);
           if (retrySession.ok) {
-            await client.connect(retrySession.data, { micTrack, videoTrack });
+            activeMinted = retrySession.data;
+            await client.connect(activeMinted, { micTrack, videoTrack });
             syncCompositorPipeline();
             return;
           }
@@ -845,7 +1245,101 @@ export function createSightlineLiveAdapter(
 
     async cancelAvatarSigning() {
       if (currentSessionOrigin === 'live_api' && fsmController) {
-        fsmController.requestSlgCancel();
+        const st = fsmController.getState();
+        if (st.slgState === 'signing' || st.pendingSlgText !== null) {
+          fsmController.requestSlgCancel();
+        }
+      }
+    },
+
+    async startManualSigning() {
+      if (currentSessionOrigin === 'live_api' && fsmController) {
+        fsmController.requestSlrStart();
+      } else if (currentSessionOrigin === 'local_preview') {
+        currentCallbacks?.onState({ sadState: 'signing' });
+      }
+    },
+
+    async stopManualSigning() {
+      if (currentSessionOrigin === 'live_api' && fsmController) {
+        fsmController.requestSlrStop();
+      } else if (currentSessionOrigin === 'local_preview') {
+        currentCallbacks?.onState({ sadState: 'idle' });
+      }
+    },
+
+    async replaceVideoTrack(track: MediaStreamTrack | null) {
+      if (clipRecorder) {
+        const prevRecorder = clipRecorder;
+        clipRecorder = null;
+        try {
+          const harvested = await prevRecorder.stop();
+          if (harvested.size > 0) {
+            lastRecordedClipBlob = harvested;
+          }
+        } catch {
+          prevRecorder.cancel();
+        }
+      }
+
+      if (currentSessionOrigin !== 'live_api' || !whipClient) {
+        return;
+      }
+
+      if (track) {
+        if (sampleStreamController) {
+          sampleStreamController.pause();
+        }
+        await whipClient.replaceOutgoingVideoTrack(track);
+        if (typeof MediaStream !== 'undefined') {
+          try {
+            const nextStream = new MediaStream([track]);
+            activeClipSourceStream = nextStream;
+            clipRecorder = createClipRecorder(nextStream, { maxDurationSec: 60 });
+          } catch {
+            // Optional in-memory clip capture
+          }
+        }
+        return;
+      }
+
+      if (currentSampleVideoUrl) {
+        if (sampleStreamController) {
+          await sampleStreamController.dispose();
+          sampleStreamController = null;
+        }
+        const ctrl = createSampleStreamController({
+          onEnded: () => {
+            if (currentSessionOrigin === 'live_api' && fsmController) {
+              fsmController.requestSlrStop();
+            }
+          },
+        });
+        const handle = await ctrl.prepare(currentSampleVideoUrl);
+        sampleStreamController = ctrl;
+        activeClipSourceStream = handle.stream;
+        await whipClient.replaceOutgoingVideoTrack(handle.videoTrack);
+        fsmController?.requestSlrStart();
+        void ctrl.play().catch(() => {});
+        try {
+          clipRecorder = createClipRecorder(handle.stream, { maxDurationSec: 60 });
+        } catch {
+          // Optional in-memory clip capture
+        }
+        return;
+      }
+
+      activeClipSourceStream = null;
+      await whipClient.replaceOutgoingVideoTrack(null);
+    },
+
+    async attachAudioTrack(track: MediaStreamTrack | null) {
+      hasActiveMic = Boolean(track);
+      if (currentSessionOrigin === 'live_api' && whipClient) {
+        await whipClient.replaceOutgoingAudioTrack(track);
+        fsmController?.requestAsrMute(!track);
+      } else if (currentSessionOrigin === 'local_preview') {
+        currentCallbacks?.onState({ asrMuted: !track });
       }
     },
 
@@ -901,7 +1395,37 @@ export function createSightlineLiveAdapter(
       signal?.addEventListener('abort', onAbort, { once: true });
 
       try {
-        let mediaBlob = blob ?? lastRecordedClipBlob ?? undefined;
+        // P1-2: Harvest active in-memory clipRecorder blob (e.g. live webcam signing) BEFORE falling back to sample clip
+        let mediaBlob = blob;
+        if (!mediaBlob && clipRecorder) {
+          const activeRecorder = clipRecorder;
+          clipRecorder = null;
+          try {
+            const harvested = await activeRecorder.stop();
+            if (harvested.size > 0) {
+              lastRecordedClipBlob = harvested;
+              mediaBlob = harvested;
+            }
+          } catch {
+            activeRecorder.cancel();
+          }
+
+          if (
+            currentSessionOrigin === 'live_api' &&
+            activeClipSourceStream &&
+            activeClipSourceStream.getVideoTracks().some((t) => t.readyState !== 'ended')
+          ) {
+            try {
+              clipRecorder = createClipRecorder(activeClipSourceStream, { maxDurationSec: 60 });
+            } catch {
+              // Optional in-memory Gaze clip capture
+            }
+          }
+        }
+
+        if (!mediaBlob) {
+          mediaBlob = lastRecordedClipBlob ?? undefined;
+        }
         if (!mediaBlob && sampleVideoUrl) {
           const mediaRes = await fetchFn(sampleVideoUrl, { signal });
           if (mediaRes.ok) {
@@ -912,7 +1436,7 @@ export function createSightlineLiveAdapter(
         if (mediaBlob && mediaBlob.size > 0) {
           const refined = await refiner.refine({
             mediaBlob,
-            filename: 'sightline-clip.mp4',
+            filename: deriveClipFilename(mediaBlob, sampleVideoUrl),
             glanceDraft: fallbackDraft,
             glossaryHint: hint.slice(0, DEMO_BUDGET_POLICY.GLOSSARY_MAX_CHARS),
             responseFormat: 'json',

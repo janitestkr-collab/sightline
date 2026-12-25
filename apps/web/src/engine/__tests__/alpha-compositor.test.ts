@@ -123,6 +123,23 @@ describe("alpha-compositor shader & pixel math", () => {
     // Center pixel of avatar torso is inside opaque core -> alpha === 255
     const centerOffset = (Math.floor(24 / 2) * 32 + Math.floor(32 / 2)) * 4;
     expect(composited[centerOffset + 3]).toBe(255);
+
+    // Solid backing composites top RGB half over opaque stageBg (#272729 / #000000) without exposing raw bottom matte
+    const solidDark = compositeDoubleHeightFrameCpu(frame.rgba, frame.width, frame.stackedHeight, {
+      stageBg: "#272729",
+      solidBacking: true,
+    });
+    expect(solidDark[0]).toBe(39);
+    expect(solidDark[1]).toBe(39);
+    expect(solidDark[2]).toBe(41);
+    expect(solidDark[3]).toBe(255);
+    expect(solidDark[centerOffset + 3]).toBe(255);
+
+    const solidBlack = compositeDoubleHeightPixel([0.8, 0.5, 0.3], [0.02, 0.02, 0.02], {
+      stageBg: "#000000",
+      solidBacking: true,
+    });
+    expect(solidBlack).toEqual([0, 0, 0, 1]);
   });
 });
 
@@ -221,12 +238,23 @@ describe("AlphaCompositor lifecycle & fallback ladder", () => {
       true
     );
 
-    // High-contrast backing toggles directly to solid with #000000 stageBg when requested
+    // High-contrast backing toggles directly to solid with #000000 stageBg and STILL renders opaque top RGB half
     compositor.setStageBg("#000000");
     compositor.setHighContrastBacking(true);
     expect(compositor.getMetrics().tier).toBe("solid");
     expect(compositor.getMetrics().stageBg).toBe("#000000");
     expect(compositor.getMetrics().highContrastBacking).toBe(true);
+
+    const putsBefore = outputCtx.puts.length;
+    expect(compositor.renderFrame(video, 3600)).toBe(true);
+    expect(outputCtx.puts.length).toBe(putsBefore + 1);
+    const lastPut = outputCtx.puts[outputCtx.puts.length - 1]!;
+    expect(lastPut.height).toBe(8);
+    // Corner pixel is opaque #000000 (solid backing), never raw bottom matte
+    expect(lastPut.data[0]).toBe(0);
+    expect(lastPut.data[1]).toBe(0);
+    expect(lastPut.data[2]).toBe(0);
+    expect(lastPut.data[3]).toBe(255);
   });
 
   it("renders on WebGL2 with dynamic u_texelSize and degrades immediately to Canvas2D on webglcontextlost", () => {
@@ -319,6 +347,17 @@ describe("AlphaCompositor lifecycle & fallback ladder", () => {
     expect(uniforms["u_texelSize"]).toEqual([1 / 688, 1 / 1024]);
     expect(uniforms["u_alphaLow"]).toEqual([0.06]);
     expect(uniforms["u_alphaHigh"]).toEqual([0.94]);
+    expect(uniforms["u_solidBacking"]).toEqual([0]);
+
+    // Toggling highContrastBacking mid-session renders solid backing inside WebGL2 (u_solidBacking = 1)
+    compositor.setStageBg("#000000");
+    compositor.setHighContrastBacking(true);
+    expect(compositor.getMetrics().tier).toBe("solid");
+    expect(compositor.renderFrame(video, 120)).toBe(true);
+    expect(uniforms["u_solidBacking"]).toEqual([1]);
+    expect(fakeGl.clearColor).toHaveBeenLastCalledWith(0, 0, 0, 1);
+    compositor.setHighContrastBacking(false);
+    expect(compositor.getMetrics().tier).toBe("webgl2");
 
     // Trigger webglcontextlost -> automatic Canvas2D fallback
     const preventDefault = vi.fn();

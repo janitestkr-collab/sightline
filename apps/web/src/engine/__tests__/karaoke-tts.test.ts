@@ -45,40 +45,47 @@ describe("karaoke-tts timeline & active word highlighter", () => {
   });
 });
 
-describe("karaoke-tts /api/speech request validation & 503 backoff", () => {
-  it("retries 503 overloaded up to twice with backoff and returns MP3 bytes", async () => {
-    let attempts = 0;
-    const delays: number[] = [];
-
-    const fetchFn = vi.fn(async () => {
-      attempts += 1;
-      if (attempts <= 2) {
-        return new Response(JSON.stringify({ error: { code: "overloaded" } }), { status: 503 });
-      }
-      return new Response(new Uint8Array([0x49, 0x44, 0x33, 0x04]), {
+describe("karaoke-tts /api/speech request validation & single-shot 503 handling", () => {
+  it("returns MP3 bytes and estimated credits on 200 OK without duplicate client retries", async () => {
+    const fetchFn = vi.fn(async () =>
+      new Response(new Uint8Array([0x49, 0x44, 0x33, 0x04]), {
         status: 200,
         headers: {
           "Content-Type": "audio/mpeg",
           "X-Estimated-Credits": "0.024",
         },
-      });
-    });
+      })
+    );
 
     const result = await requestSpeechMp3(
       { input: "Stay indoors for thirty minutes.", voice: "default-female", language: "en" },
-      {
-        fetchFn,
-        sleepFn: async (ms) => {
-          delays.push(ms);
-        },
-      }
+      { fetchFn }
     );
 
-    expect(attempts).toBe(3);
-    expect(delays).toEqual([600, 1500]);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
     expect(result.mimeType).toBe("audio/mpeg");
     expect(result.audioBytes.byteLength).toBe(4);
     expect(result.estimatedCredits).toBeCloseTo(0.024, 5);
+  });
+
+  it("does NOT duplicate Worker 503 retries on the client (exact 1 attempt, zero 9x amplification)", async () => {
+    let attempts = 0;
+    const fetchFn = vi.fn(async () => {
+      attempts += 1;
+      return new Response(
+        JSON.stringify({ error: { code: "overloaded", message: "Upstream TTS overloaded" } }),
+        { status: 503 }
+      );
+    });
+
+    await expect(
+      requestSpeechMp3(
+        { input: "Stay indoors for thirty minutes.", voice: "default-female", language: "en" },
+        { fetchFn }
+      )
+    ).rejects.toMatchObject({ status: 503, code: "overloaded" });
+
+    expect(attempts).toBe(1);
   });
 
   it("rejects inputs exceeding Sign-Speak 4096-char or 500-segment caps before network call", async () => {

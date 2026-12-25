@@ -4,12 +4,15 @@ import { BUILTIN_EXHIBITS } from '../../exhibits';
 import {
   BYOK_KEY_REGEX,
   buildStandaloneHtmlBundle,
+  buildStandaloneHtmlBundleAsync,
   buildWebVtt,
+  clearInlineExhibitImageCache,
   computeWordDiff,
   evaluateSafetyGuardrail,
   extractDomainGlossary,
   formatGlossaryHint,
   getSightlineEngine,
+  loadCustomPdfPage,
   registerSightlineEngine,
   solveSafeQuadrant,
 } from '../engine-bridge';
@@ -205,5 +208,108 @@ describe('Sightline integrated bridge (@sightline/shared + W3-B engine + UI stat
     const usage = await adapter.fetchUsageSummary();
     expect(usage.available).toBe(true);
     expect(usage.demoWindow.dailyUsedCr).toBe(2.5);
+  });
+
+  it('uses authentic fluent IRIS 5 sampleDraftText (including NOAA live quote) and feedbackEligible: false on static sampleSegments', () => {
+    expect(BUILTIN_EXHIBITS).toHaveLength(3);
+    for (const exhibit of BUILTIN_EXHIBITS) {
+      expect(exhibit.sampleDraftText).toBeDefined();
+      // Must never use caveman ALL-CAPS gloss strings
+      expect(exhibit.sampleDraftText).not.toBe(exhibit.sampleDraftText?.toUpperCase());
+      for (const seg of exhibit.sampleSegments ?? []) {
+        expect(seg.feedbackEligible).toBe(false);
+      }
+    }
+
+    const noaa = BUILTIN_EXHIBITS.find((e) => e.id === 'noaa-lightning');
+    expect(noaa?.sampleDraftText).toContain('Can you see lightning from 10 miles away?');
+    expect(noaa?.sampleRefinedText).toContain('Can you see lightning from 10 miles away?');
+  });
+
+  it('fetches and base64-inlines /exhibits/*.jpg plates into standalone HTML bundles and caches for sync export', async () => {
+    clearInlineExhibitImageCache();
+    const exhibit = BUILTIN_EXHIBITS[0]!;
+    const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]);
+    const mockFetch = vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      expect(url).toBe('/exhibits/noaa-lightning.jpg');
+      return new Response(jpegBytes, {
+        status: 200,
+        headers: { 'Content-Type': 'image/jpeg' },
+      });
+    });
+
+    const htmlAsync = await buildStandaloneHtmlBundleAsync(
+      {
+        exhibit,
+        segments: exhibit.sampleSegments ?? [],
+        translatedCaptions: { es: 'Prueba en español' },
+        activeLanguage: 'es',
+      },
+      mockFetch as unknown as typeof fetch,
+    );
+
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(htmlAsync).toContain('<img src="data:image/jpeg;base64,/9j/4AAQSkY="');
+    expect(htmlAsync).toContain('lang="es"');
+    // Multi-pin offline translations also embedded for Spanish edition
+    expect(htmlAsync).toContain('Charge Separation');
+
+    // Subsequent sync buildStandaloneHtmlBundle hits the populated base64 cache too!
+    const htmlSync = buildStandaloneHtmlBundle({
+      exhibit,
+      segments: exhibit.sampleSegments ?? [],
+      translatedCaptions: {},
+      activeLanguage: 'en',
+    });
+    expect(htmlSync).toContain('<img src="data:image/jpeg;base64,/9j/4AAQSkY="');
+  });
+
+  it('loads multi-page PDF via loadCustomPdfPage returning pageCount and non-detached pdfBuffer across page switches', async () => {
+    const fakePdfJs = {
+      getDocument: vi.fn(() => ({
+        promise: Promise.resolve({
+          numPages: 4,
+          getPage: vi.fn(async (pageNum: number) => ({
+            getViewport: ({ scale }: { scale: number }) => ({
+              width: Math.round(1200 * scale),
+              height: Math.round(900 * scale),
+            }),
+            render: vi.fn(() => ({ promise: Promise.resolve() })),
+            getTextContent: async () => ({
+              items: [{ str: `Page ${pageNum} NOAA Lightning Diagram` }],
+            }),
+          })),
+          destroy: vi.fn(async () => {}),
+        }),
+      })),
+    };
+    const fakeCanvas = {
+      width: 0,
+      height: 0,
+      getContext: vi.fn(() => ({})),
+      toDataURL: vi.fn(() => 'data:image/png;base64,iVBORw0KGgo='),
+    };
+
+    const sourceBuf = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37]).buffer;
+    const page1 = await loadCustomPdfPage(sourceBuf, 1, {
+      filename: 'lightning-slides.pdf',
+      pdfJs: fakePdfJs,
+      createCanvas: () => fakeCanvas,
+    });
+    expect(page1.pageCount).toBe(4);
+    expect(page1.currentPage).toBe(1);
+    expect(page1.pdfBuffer.byteLength).toBe(8);
+    expect(page1.extractedText).toContain('Page 1');
+
+    // Re-use returned pdfBuffer to rasterize page 3 cleanly
+    const page3 = await loadCustomPdfPage(page1.pdfBuffer, 3, {
+      filename: 'lightning-slides.pdf',
+      pdfJs: fakePdfJs,
+      createCanvas: () => fakeCanvas,
+    });
+    expect(page3.pageCount).toBe(4);
+    expect(page3.currentPage).toBe(3);
+    expect(page3.extractedText).toContain('Page 3');
   });
 });

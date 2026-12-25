@@ -202,6 +202,30 @@ describe("session-fsm state transitions & admission guard", () => {
     expect(controller.getState().pendingSlgText).toBeNull();
   });
 
+  it("prevents duplicate slg.cancel when requestSlgCancel is immediately followed by requestSlgRender while signing", () => {
+    const sent: RealtimeClientEventPayload[] = [];
+    const controller = new SessionFsmController((payload) => sent.push(payload));
+    controller.handleServerEvent({ type: "session.admitted" });
+    controller.requestSlgRender("Pin 1");
+    controller.handleServerEvent({
+      type: "slg.render.started",
+      item_id: "slg_1",
+      text: "Pin 1",
+    });
+
+    controller.requestSlgCancel();
+    expect(controller.getState().slgCancelInFlight).toBe(true);
+
+    // Calling requestSlgRender before slg.canceled arrives queues without emitting a 2nd slg.cancel
+    controller.requestSlgRender("Pin 2");
+    expect(sent.filter((e) => e.type === "slg.cancel")).toHaveLength(1);
+    expect(controller.getState().pendingSlgText).toBe("Pin 2");
+
+    controller.handleServerEvent({ type: "slg.canceled" });
+    expect(sent[sent.length - 1]).toEqual({ type: "slg.render", text: "Pin 2" });
+    expect(controller.getState().slgCancelInFlight).toBe(false);
+  });
+
   it("tracks usage.update, SAD activity, non-fatal vs fatal errors without losing completed utterances", () => {
     const controller = new SessionFsmController(vi.fn());
     controller.handleServerEvent({ type: "session.admitted" });

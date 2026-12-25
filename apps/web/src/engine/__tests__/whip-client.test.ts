@@ -39,7 +39,15 @@ const SAMPLE_SESSION: RealtimeSessionResponse = {
 
 function createFakePeerConnection(sdpOffer?: string) {
   const ops: string[] = [];
-  const transceivers: Array<{ mid: string | null; kind: string; direction: string }> = [];
+  const transceivers: Array<{
+    mid: string | null;
+    kind: string;
+    direction: RTCRtpTransceiverDirection;
+    sender: {
+      track: { kind: string } | null;
+      replaceTrack: ReturnType<typeof vi.fn<(withTrack: MediaStreamTrack | null) => Promise<void>>>;
+    };
+  }> = [];
   const dataChannel: WhipDataChannelLike = {
     label: "sign-speak-events",
     readyState: "open",
@@ -56,6 +64,16 @@ function createFakePeerConnection(sdpOffer?: string) {
     null;
   let onconnectionstatechange: (() => void) | null = null;
 
+  const makeSender = (initialTrack: { kind: string } | null) => {
+    const sender = {
+      track: initialTrack,
+      replaceTrack: vi.fn(async (next: MediaStreamTrack | null) => {
+        sender.track = next;
+      }),
+    };
+    return sender;
+  };
+
   const pc: WhipPeerConnectionLike = {
     connectionState: "new",
     localDescription: null,
@@ -65,11 +83,14 @@ function createFakePeerConnection(sdpOffer?: string) {
     }),
     addTrack: vi.fn((track: MediaStreamTrack) => {
       ops.push(`addTrack:${track.kind}`);
+      const sender = makeSender(track);
       transceivers.push({
         mid: String(transceivers.length),
         kind: track.kind,
         direction: "sendrecv",
+        sender,
       });
+      return sender;
     }),
     addTransceiver: vi.fn(
       (
@@ -79,22 +100,36 @@ function createFakePeerConnection(sdpOffer?: string) {
         const kind = typeof trackOrKind === "string" ? trackOrKind : trackOrKind.kind;
         const direction = init?.direction ?? "sendrecv";
         ops.push(`addTransceiver:${kind}:${direction}`);
-        const tx = {
+        const sender = makeSender(typeof trackOrKind === "string" ? null : trackOrKind);
+        const entry = {
           mid: String(transceivers.length),
           kind,
           direction,
+          sender,
+        };
+        transceivers.push(entry);
+        return {
+          mid: entry.mid,
+          get direction() {
+            return entry.direction;
+          },
+          set direction(next: RTCRtpTransceiverDirection) {
+            entry.direction = next;
+          },
+          sender,
           receiver: { track: { kind } as MediaStreamTrack },
         };
-        transceivers.push({ mid: tx.mid, kind, direction });
-        return tx;
       }
     ),
     getTransceivers: vi.fn(() =>
       transceivers.map((t) => ({
         mid: t.mid,
+        direction: t.direction,
+        sender: t.sender,
         receiver: { track: { kind: t.kind } as MediaStreamTrack },
       }))
     ),
+    getSenders: vi.fn(() => transceivers.map((t) => t.sender)),
     createOffer: vi.fn(async () => ({
       type: "offer" as const,
       sdp:
@@ -138,6 +173,7 @@ function createFakePeerConnection(sdpOffer?: string) {
   return {
     pc,
     ops,
+    transceivers,
     dataChannel,
     emitCandidate(candidate: RTCIceCandidateInit | null) {
       onicecandidate?.({ candidate });
@@ -368,7 +404,7 @@ describe("WhipClient handshake, retry, trickle ICE, timers, and pagehide cleanup
     await vi.advanceTimersByTimeAsync(16_000);
     expect(onHangup2).toHaveBeenCalledWith("max_duration");
 
-    // Verify pagehide fires keepalive: true DELETE and sendBeacon("/api/realtime/hangup")
+    // Verify pagehide fires keepalive: true DELETE and fetch(..., { keepalive: true }) /api/realtime/hangup with BYOK header
     const fakePc3 = createFakePeerConnection();
     const pagehideCbs3: Array<() => void> = [];
     fetchCalls.length = 0;
@@ -376,6 +412,7 @@ describe("WhipClient handshake, retry, trickle ICE, timers, and pagehide cleanup
     const client3 = new WhipClient({
       fetchFn,
       peerConnectionFactory: () => fakePc3.pc,
+      byokKeyProvider: () => "s8k_sk_byok_pagehide_1234",
       sendBeaconFn: (url, data) => {
         beacons.push({ url, data });
         return true;
@@ -392,8 +429,107 @@ describe("WhipClient handshake, retry, trickle ICE, timers, and pagehide cleanup
     const deleteCall = fetchCalls.find((c) => c.init.method === "DELETE");
     expect(deleteCall).toBeDefined();
     expect(deleteCall?.init.keepalive).toBe(true);
-    expect(beacons).toHaveLength(1);
-    expect(beacons[0]?.url).toBe("/api/realtime/hangup");
+    expect(beacons).toHaveLength(0);
+
+    const hangupCall = fetchCalls.find((c) => c.url === "/api/realtime/hangup");
+    expect(hangupCall).toBeDefined();
+    expect(hangupCall?.init.keepalive).toBe(true);
+    expect(new Headers(hangupCall?.init.headers).get("X-User-Sign-Speak-Key")).toBe(
+      "s8k_sk_byok_pagehide_1234"
+    );
+  });
+
+  it("releases sessionLeaseId via keepalive fetch on pagehide even when callId is still null (tab closed mid-offer)", async () => {
+    const fakePc = createFakePeerConnection();
+    const pagehideCbs: Array<() => void> = [];
+    const fetchCalls: Array<{ url: string; init: RequestInit }> = [];
+
+    let resolveOffer!: (res: Response) => void;
+    const fetchFn = vi.fn((input: string | URL | Request, init: RequestInit = {}) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      fetchCalls.push({ url, init });
+      if (url.endsWith("/realtime/calls") && init.method === "POST") {
+        return new Promise<Response>((resolve) => {
+          resolveOffer = resolve;
+        });
+      }
+      return Promise.resolve(new Response(JSON.stringify({ ended: true }), { status: 200 }));
+    });
+
+    const client = new WhipClient({
+      fetchFn,
+      peerConnectionFactory: () => fakePc.pc,
+      byokKeyProvider: () => "s8k_sk_mid_offer_123456",
+      windowTarget: {
+        addEventListener: (_evt, cb) => pagehideCbs.push(cb),
+        removeEventListener: vi.fn(),
+      },
+    });
+
+    const connectPromise = client.connect(SAMPLE_SESSION, { micTrack: null, videoTrack: null });
+    await vi.advanceTimersByTimeAsync(10);
+
+    // Tab closes before POST /realtime/calls returns Location (callId is still null!)
+    expect(pagehideCbs).toHaveLength(1);
+    pagehideCbs[0]?.();
+
+    const hangupCall = fetchCalls.find((c) => c.url === "/api/realtime/hangup");
+    expect(hangupCall).toBeDefined();
+    expect(hangupCall?.init.keepalive).toBe(true);
+    expect(new Headers(hangupCall?.init.headers).get("X-User-Sign-Speak-Key")).toBe(
+      "s8k_sk_mid_offer_123456"
+    );
+    const parsedBody = JSON.parse(String(hangupCall?.init.body)) as Record<string, unknown>;
+    expect(parsedBody.sessionLeaseId).toBe(SAMPLE_SESSION.sessionLeaseId);
+    expect(parsedBody.callId).toBeUndefined();
+
+    // Unblock hanging offer promise cleanly
+    resolveOffer(
+      new Response("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n", {
+        status: 201,
+        headers: { Location: "/v1/realtime/calls/call_late_99" },
+      })
+    );
+    await connectPromise.catch(() => {});
+  });
+
+  it("replaces outgoing video and audio tracks cleanly on live RTCRtpSenders (even when audio started trackless)", async () => {
+    const fakePc = createFakePeerConnection();
+    const fetchFn = vi.fn(async (input: string | URL | Request, init: RequestInit = {}) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/realtime/calls") && init.method === "POST") {
+        return new Response("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n", {
+          status: 201,
+          headers: { Location: "/v1/realtime/calls/call_swap_7" },
+        });
+      }
+      return new Response(JSON.stringify({ registered: true, serverKillAt: Date.now() + 125_000 }), {
+        status: 200,
+      });
+    });
+
+    const initialVideo = { kind: "video", id: "vid_sample" } as unknown as MediaStreamTrack;
+    const webcamVideo = { kind: "video", id: "vid_webcam" } as unknown as MediaStreamTrack;
+    const micAudio = { kind: "audio", id: "aud_mic" } as unknown as MediaStreamTrack;
+
+    const client = new WhipClient({
+      fetchFn,
+      peerConnectionFactory: () => fakePc.pc,
+    });
+    await client.connect(SAMPLE_SESSION, { micTrack: null, videoTrack: initialVideo });
+
+    expect(await client.replaceOutgoingVideoTrack(webcamVideo)).toBe(true);
+    expect(fakePc.transceivers[1]?.sender.replaceTrack).toHaveBeenCalledWith(webcamVideo);
+
+    // Audio transceiver started trackless (sendonly); replaceOutgoingAudioTrack still finds it!
+    expect(await client.replaceOutgoingAudioTrack(micAudio)).toBe(true);
+    expect(fakePc.transceivers[0]?.sender.replaceTrack).toHaveBeenCalledWith(micAudio);
+
+    expect(await client.replaceOutgoingAudioTrack(null)).toBe(true);
+    expect(fakePc.transceivers[0]?.sender.replaceTrack).toHaveBeenLastCalledWith(null);
+
+    await client.hangup("user");
+    expect(await client.replaceOutgoingVideoTrack(webcamVideo)).toBe(false);
   });
 
   it("rejects inverted video-before-audio SDP before sending POST /calls and flags 401 as needsRemint", async () => {
