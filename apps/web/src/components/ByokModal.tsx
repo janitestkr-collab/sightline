@@ -107,12 +107,12 @@ export function ByokModal({
       <div className="dialog-inner">
         <div className="dialog-header">
           <h2 id="byok-dialog-title" className="dialog-title">
-            BYOK &amp; Session Budget
+            API Key &amp; Session Budget
           </h2>
           <button
             type="button"
             className="btn-pearl"
-            aria-label="Close BYOK and budget dialog"
+            aria-label="Close API key and budget dialog"
             onClick={() => dialogRef.current?.close()}
           >
             <CloseIcon size={18} />
@@ -125,7 +125,7 @@ export function ByokModal({
             {usageSummary.available && usageSummary.signSpeakKeyConfigured
               ? 'Worker API connected with Sign-Speak demo pool.'
               : usageSummary.available
-                ? 'Worker API connected (add BYOK key or server secret for live Sign-Speak calls).'
+                ? 'Worker API connected (add session key or server secret for live Sign-Speak calls).'
                 : 'Worker API offline (running in local preview fallback).'}
           </strong>
         </p>
@@ -143,7 +143,7 @@ export function ByokModal({
             className="form-input"
             autoComplete="off"
             spellCheck={false}
-            placeholder="s8k_sk_..."
+            placeholder="s8k_sk_…"
             aria-describedby="byok-key-hint"
             aria-invalid={touched && !isValidFormat ? 'true' : undefined}
             value={draftKey}
@@ -169,8 +169,8 @@ export function ByokModal({
                 Clear Session Key
               </button>
             ) : null}
-            <button type="submit" className="btn-dark-utility">
-              {trimmed ? 'Save Session Key' : 'Use Shared Demo Pool'}
+            <button type="submit" className="utility-commit">
+              {trimmed ? 'Save Session Key' : 'Use Shared Pool'}
             </button>
           </div>
         </form>

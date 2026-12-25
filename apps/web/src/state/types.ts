@@ -103,6 +103,9 @@ export interface ExhibitAsset {
   plateAlt: string;
   aspectWidth: number;
   aspectHeight: number;
+  extractedText?: string;
+  pageCount?: number;
+  currentPage?: number;
   sampleVideo?: string;
   sampleLabel?: string;
   attribution: ExhibitAttribution;
@@ -167,6 +170,7 @@ export interface EngineSessionSnapshot {
   sessionOrigin: SessionOrigin;
   queuePosition: number | null;
   sadState: SadState;
+  sadAvailable?: boolean;
   slgState: SlgState;
   asrMuted: boolean;
   compositorTier: CompositorTier;
@@ -185,6 +189,7 @@ export interface StartSessionOptions {
   slgBackground: SlgBackingMode;
   stageBgHex?: '#272729' | '#000000';
   asrHint: string;
+  initialScript?: string;
   videoSource: VideoSourceMode;
   sampleVideoUrl?: string;
   sampleVideoCrop?: 'noaa' | 'center';
@@ -227,6 +232,13 @@ export interface SightlineEngineAdapter {
   stopRealtimeSession: () => Promise<void>;
   renderAvatarScript: (text: string) => Promise<void>;
   cancelAvatarSigning: () => Promise<void>;
+  startManualSigning?: () => Promise<void> | void;
+  stopManualSigning?: () => Promise<void> | void;
+  replaceVideoTrack?: (
+    track: MediaStreamTrack | null,
+    sampleVideoUrl?: string,
+  ) => Promise<void> | void;
+  attachAudioTrack?: (track: MediaStreamTrack | null) => Promise<void> | void;
   setAsrMuted: (muted: boolean) => void;
   updateAsrHint: (hint: string) => void;
   attachAvatarElements: (

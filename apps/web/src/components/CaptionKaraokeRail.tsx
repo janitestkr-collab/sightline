@@ -9,8 +9,6 @@ export interface CaptionKaraokeRailProps {
   targetLanguage: TargetLanguage;
   engineState: EngineSessionSnapshot;
   apiAvailable: boolean;
-  politeAnnouncement: string;
-  assertiveAnnouncement: string;
   onSubmitFeedback: (segmentId: string, rating: 'good' | 'bad', correction?: string) => Promise<boolean>;
   onOpenByok: () => void;
 }
@@ -22,16 +20,15 @@ export function CaptionKaraokeRail({
   targetLanguage,
   engineState,
   apiAvailable,
-  politeAnnouncement,
-  assertiveAnnouncement,
   onSubmitFeedback,
   onOpenByok,
 }: CaptionKaraokeRailProps) {
   const [feedbackOpen, setFeedbackOpen] = useState(false);
   const [correctionDraft, setCorrectionDraft] = useState('');
   const [sending, setSending] = useState(false);
+  const [feedbackNotice, setFeedbackNotice] = useState<string | null>(null);
 
-  // Strict Sign-Speak API rule: only SLR seg_* IDs support POST /v1/feedback (never ASR)
+  // Strict Sign-Speak API rule: only eligible live SLR seg_* IDs support POST /v1/feedback (never ASR)
   const feedbackTarget = [...segments].reverse().find((s) => s.feedbackEligible) ?? null;
 
   const statusLabel = (() => {
@@ -40,21 +37,17 @@ export function CaptionKaraokeRail({
       return `Sign-Speak Queue #${engineState.queuePosition}`;
     }
     if (engineState.isSpeakingTts) {
-      return engineState.ttsOrigin === 'live_api'
-        ? 'Sign-Speak TTS Playing'
-        : 'Local Visual Sweep';
+      return engineState.ttsOrigin === 'live_api' ? 'Voice Playing' : 'Visual Sweep';
     }
     if (engineState.sessionOrigin === 'live_api') {
-      if (engineState.sadState === 'signing') return 'Sign-Speak Live: Signing';
-      if (engineState.slgState === 'signing') return 'Sign-Speak Live: Avatar';
-      return 'Sign-Speak Live: Ready';
+      if (engineState.sadState === 'signing') return 'Live Signing';
+      if (engineState.slgState === 'signing') return 'Avatar Signing';
+      return 'Live Ready';
     }
     if (engineState.sessionOrigin === 'local_preview') {
-      return engineState.compositorTier === 'webgl2'
-        ? 'Local WebGL2 Preview'
-        : 'Local Preview Mode';
+      return engineState.compositorTier === 'webgl2' ? 'Local WebGL2' : 'Local Preview';
     }
-    return apiAvailable ? 'Sign-Speak API Ready' : 'Offline Exhibit Preview';
+    return apiAvailable ? 'API Ready' : 'Exhibit Preview';
   })();
 
   const fullText = segments.map((s) => s.text).join(' ').trim();
@@ -63,36 +56,45 @@ export function CaptionKaraokeRail({
   const openEditor = () => {
     if (!feedbackTarget) return;
     setCorrectionDraft(feedbackTarget.text);
+    setFeedbackNotice(null);
     setFeedbackOpen((prev) => !prev);
   };
 
   const handleConfirmGood = async () => {
     if (!feedbackTarget) return;
     setSending(true);
-    await onSubmitFeedback(feedbackTarget.id, 'good');
+    const ok = await onSubmitFeedback(feedbackTarget.id, 'good');
     setSending(false);
-    setFeedbackOpen(false);
+    if (ok) {
+      setFeedbackNotice(null);
+      setFeedbackOpen(false);
+    } else {
+      setFeedbackNotice('Saved locally — Sign-Speak API offline, not transmitted.');
+    }
   };
 
   const handleSendCorrection = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!feedbackTarget) return;
     setSending(true);
-    await onSubmitFeedback(feedbackTarget.id, 'bad', correctionDraft);
+    const ok = await onSubmitFeedback(feedbackTarget.id, 'bad', correctionDraft);
     setSending(false);
-    setFeedbackOpen(false);
+    if (ok) {
+      setFeedbackNotice(null);
+      setFeedbackOpen(false);
+    } else {
+      setFeedbackNotice('Saved locally — Sign-Speak API offline, not transmitted.');
+    }
   };
+
+  const feedbackButtonLabel = feedbackTarget?.feedbackSent
+    ? feedbackTarget.feedbackOrigin === 'live_api'
+      ? 'Verified'
+      : 'Saved locally'
+    : 'Edit / Feedback';
 
   return (
     <section className="caption-rail" aria-label="Live captions and status">
-      {/* Centralized screen-reader announcements */}
-      <div className="visually-hidden" aria-live="polite" aria-atomic="true">
-        {politeAnnouncement}
-      </div>
-      <div className="visually-hidden" aria-live="assertive" aria-atomic="true">
-        {assertiveAnnouncement || engineState.errorMessage || ''}
-      </div>
-
       <div className="caption-rail-inner">
         <div className="caption-copy-stack" aria-live="polite" aria-atomic="false">
           {engineState.errorMessage ? (
@@ -100,7 +102,7 @@ export function CaptionKaraokeRail({
               {engineState.errorMessage}{' '}
               {engineState.allowByokRecovery ? (
                 <button type="button" className="btn-feedback-dark" onClick={onOpenByok}>
-                  Add Session BYOK Key
+                  Add API Key
                 </button>
               ) : null}
             </p>
@@ -153,18 +155,15 @@ export function CaptionKaraokeRail({
               aria-expanded={feedbackOpen}
               onClick={openEditor}
             >
-              <EditIcon size={15} />
-              <span>
-                {feedbackTarget.feedbackSent
-                  ? feedbackTarget.feedbackOrigin === 'live_api'
-                    ? 'Feedback Sent to API'
-                    : 'Edited Locally'
-                  : 'Edit / Send Feedback'}
+              <span className="accent-icon-dark">
+                <EditIcon size={15} />
               </span>
+              <span>{feedbackButtonLabel}</span>
             </button>
           ) : null}
 
           <span className="status-badge-dark">
+            <span className="status-dot-dark" aria-hidden="true" />
             <span>{statusLabel}</span>
             {engineState.liveInputSeconds > 0 ? (
               <span className="tabular-nums">{engineState.liveInputSeconds.toFixed(0)}s</span>
@@ -173,12 +172,12 @@ export function CaptionKaraokeRail({
         </div>
       </div>
 
-      {/* Inline 1-tap POST /v1/feedback popover strictly for SLR seg_* */}
+      {/* Inline 1-tap POST /v1/feedback popover strictly for eligible SLR seg_* */}
       {feedbackOpen && feedbackTarget ? (
         <div className="feedback-popover">
           <form className="feedback-card" onSubmit={handleSendCorrection}>
             <div className="feedback-card-row">
-              <label htmlFor="slr-feedback-input" className="form-label" style={{ color: 'var(--color-body-on-dark)' }}>
+              <label htmlFor="slr-feedback-input" className="form-label feedback-label-dark">
                 Verify or correct IRIS 5 ASL segment ({feedbackTarget.id})
               </label>
               <button
@@ -187,7 +186,9 @@ export function CaptionKaraokeRail({
                 disabled={sending}
                 onClick={handleConfirmGood}
               >
-                <CheckIcon size={15} />
+                <span className="accent-icon-dark">
+                  <CheckIcon size={15} />
+                </span>
                 <span>Mark Accurate</span>
               </button>
             </div>
@@ -200,7 +201,7 @@ export function CaptionKaraokeRail({
                 onChange={(e) => setCorrectionDraft(e.target.value)}
                 required
               />
-              <button type="submit" className="btn-primary-pill" disabled={sending}>
+              <button type="submit" className="btn-feedback-dark" disabled={sending}>
                 Save Correction
               </button>
               <button
@@ -208,9 +209,14 @@ export function CaptionKaraokeRail({
                 className="btn-feedback-dark"
                 onClick={() => setFeedbackOpen(false)}
               >
-                Cancel
+                Close
               </button>
             </div>
+            {feedbackNotice ? (
+              <p className="feedback-notice-dark" role="status">
+                {feedbackNotice}
+              </p>
+            ) : null}
           </form>
         </div>
       ) : null}

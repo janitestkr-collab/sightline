@@ -29,6 +29,10 @@ import type {
 } from './types';
 
 const CUSTOM_EXHIBITS_STORAGE_KEY = 'sightline.customExhibits.v1';
+const PIN_RENDER_DEBOUNCE_MS = 350;
+const UNDO_BURST_DEBOUNCE_MS = 600;
+const MAX_STORED_EXTRACTED_TEXT = 20000;
+const SYNTHETIC_SAMPLE_SEG_RE = /^seg_(?:noaa|westwing|ada)_01$/;
 
 interface HistorySnapshot {
   exhibits: ExhibitAsset[];
@@ -36,8 +40,42 @@ interface HistorySnapshot {
   activePinId: string;
 }
 
+interface LoadedArtifactWithPages {
+  dataUrl: string;
+  aspectWidth: number;
+  aspectHeight: number;
+  extractedText: string;
+  shortLabel: string;
+  title: string;
+  pageCount?: number;
+  currentPage?: number;
+  selectedPage?: number;
+}
+
+type CustomArtifactLoaderWithPage = (
+  file: File,
+  pageNumber?: number,
+) => Promise<LoadedArtifactWithPages>;
+
 function cloneExhibits(list: ExhibitAsset[]): ExhibitAsset[] {
-  return structuredClone(list);
+  return list.map((exhibit) => ({
+    ...exhibit,
+    attribution: { ...exhibit.attribution },
+    glossary: [...exhibit.glossary],
+    pins: exhibit.pins.map((pin) => ({
+      ...pin,
+      glossaryTerms: [...pin.glossaryTerms],
+      manualAvatarAnchor: pin.manualAvatarAnchor ? { ...pin.manualAvatarAnchor } : pin.manualAvatarAnchor,
+      annotations: pin.annotations.map((ann) => ({
+        ...ann,
+        diffTokens: ann.diffTokens ? ann.diffTokens.map((t) => ({ ...t })) : undefined,
+        segments: ann.segments.map((s) => ({ ...s })),
+      })),
+    })),
+    sampleSegments: exhibit.sampleSegments
+      ? exhibit.sampleSegments.map((s) => ({ ...s, feedbackEligible: false }))
+      : undefined,
+  }));
 }
 
 function loadStoredCustomExhibits(): ExhibitAsset[] {
@@ -52,12 +90,13 @@ function loadStoredCustomExhibits(): ExhibitAsset[] {
   }
 }
 
-function persistCustomExhibits(exhibits: ExhibitAsset[]): void {
+function persistCustomExhibits(exhibits: ExhibitAsset[]): boolean {
   try {
     const customs = exhibits.filter((e) => e.sourceKind === 'custom');
     window.localStorage.setItem(CUSTOM_EXHIBITS_STORAGE_KEY, JSON.stringify(customs));
+    return true;
   } catch {
-    // Ignore storage quota restrictions
+    return false;
   }
 }
 
@@ -66,6 +105,7 @@ const INITIAL_ENGINE_SNAPSHOT: EngineSessionSnapshot = {
   sessionOrigin: 'idle',
   queuePosition: null,
   sadState: 'idle',
+  sadAvailable: true,
   slgState: 'idle',
   asrMuted: true,
   compositorTier: 'preview',
@@ -87,7 +127,7 @@ export function useWorkspaceStore() {
   const [activeExhibitId, setActiveExhibitId] = useState<string>(BUILTIN_EXHIBITS[0]!.id);
   const [activePinId, setActivePinId] = useState<string>(BUILTIN_EXHIBITS[0]!.pins[1]!.id);
 
-  // Command-pattern Undo / Redo stack
+  // Command-pattern Undo / Redo stack with debounced edit bursts
   const [past, setPast] = useState<HistorySnapshot[]>([]);
   const [future, setFuture] = useState<HistorySnapshot[]>([]);
 
@@ -104,6 +144,8 @@ export function useWorkspaceStore() {
   const [slgBacking, setSlgBacking] = useState<SlgBackingMode>('transparent');
   const [dragAnchorEnabled, setDragAnchorEnabled] = useState<boolean>(false);
   const [addPinMode, setAddPinMode] = useState<boolean>(false);
+  const [manualSigningActive, setManualSigningActive] = useState<boolean>(false);
+  const [micActive, setMicActive] = useState<boolean>(false);
 
   // Drawers & Modals
   const [pinDrawerOpen, setPinDrawerOpen] = useState<boolean>(false);
@@ -130,10 +172,27 @@ export function useWorkspaceStore() {
   const [assertiveAnnouncement, setAssertiveAnnouncement] = useState<string>('');
   const [politeAnnouncement, setPoliteAnnouncement] = useState<string>('');
 
-  // Webcam & Gaze Cancellation Refs
+  // Refs for webcam, hearing mic, PDF files, debounce timers, and live state snapshots
   const webcamStreamRef = useRef<MediaStream | null>(null);
   const [webcamStream, setWebcamStream] = useState<MediaStream | null>(null);
+  const micStreamRef = useRef<MediaStream | null>(null);
   const gazeAbortRef = useRef<AbortController | null>(null);
+  const pdfFilesRef = useRef<Map<string, File>>(new Map());
+  const pinRenderTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const undoBurstTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const undoBurstActiveRef = useRef<boolean>(false);
+  const lastSignedAsrIdRef = useRef<string | null>(null);
+  const translationCacheRef = useRef<Map<string, { text: string; origin: 'live_api' | 'offline_fallback' }>>(
+    new Map(),
+  );
+  const storageWarnedRef = useRef<boolean>(false);
+
+  const exhibitsRef = useRef(exhibits);
+  exhibitsRef.current = exhibits;
+  const activeExhibitIdRef = useRef(activeExhibitId);
+  activeExhibitIdRef.current = activeExhibitId;
+  const activePinIdRef = useRef(activePinId);
+  activePinIdRef.current = activePinId;
 
   // Derived active exhibit & active pin
   const activeExhibit = useMemo(
@@ -146,16 +205,20 @@ export function useWorkspaceStore() {
     [activeExhibit, activePinId],
   );
 
-  // Deterministic EULA §5.1 / §3.5 Guardrail Check on active exhibit content
+  // Deterministic EULA §5.1 / Terms §3.5 Guardrail Check on full exhibit + uploaded PDF/SVG text
   const guardrail: GuardrailResult = useMemo(() => {
     const corpus = [
       activeExhibit.title,
       activeExhibit.subtitle,
+      activeExhibit.extractedText ?? '',
       ...activeExhibit.glossary,
       ...activeExhibit.pins.flatMap((p) => [p.title, p.summary, p.signingScript, ...p.glossaryTerms]),
     ];
     return evaluateSafetyGuardrail(corpus);
   }, [activeExhibit]);
+
+  const guardrailBlockedRef = useRef(guardrail.blocked);
+  guardrailBlockedRef.current = guardrail.blocked;
 
   const activeGlossaryHint = useMemo(() => {
     const merged = extractDomainGlossary(
@@ -170,20 +233,36 @@ export function useWorkspaceStore() {
     return formatGlossaryHint(merged, 450);
   }, [activeExhibit, activePin]);
 
+  // Cleanup debounce timers and local media streams on unmount
+  useEffect(() => {
+    return () => {
+      if (pinRenderTimerRef.current) clearTimeout(pinRenderTimerRef.current);
+      if (undoBurstTimerRef.current) clearTimeout(undoBurstTimerRef.current);
+      webcamStreamRef.current?.getTracks().forEach((t) => t.stop());
+      micStreamRef.current?.getTracks().forEach((t) => t.stop());
+    };
+  }, []);
+
   // Apply root visual preference attributes
   useEffect(() => {
     document.documentElement.dataset.contrast = contrastMode;
     document.documentElement.dataset.captionScale = String(captionScale);
   }, [contrastMode, captionScale]);
 
-  // Update document title cleanly on exhibit switch
+  // Update document title cleanly on exhibit switch (colon format matching index.html)
   useEffect(() => {
-    document.title = `${activeExhibit.shortLabel} — Sightline Spatial ASL Studio`;
+    document.title = `${activeExhibit.shortLabel}: Sightline Spatial ASL Studio`;
   }, [activeExhibit.shortLabel]);
 
   // Persist custom exhibits only (never API keys or raw biometric video)
   useEffect(() => {
-    persistCustomExhibits(exhibits);
+    const ok = persistCustomExhibits(exhibits);
+    if (!ok && !storageWarnedRef.current) {
+      storageWarnedRef.current = true;
+      setPoliteAnnouncement(
+        'Browser storage is full; large uploaded exhibits remain available for this session.',
+      );
+    }
   }, [exhibits]);
 
   // Fetch usage telemetry when BYOK opens or changes
@@ -197,9 +276,16 @@ export function useWorkspaceStore() {
     void refreshUsageSummary();
   }, [refreshUsageSummary]);
 
-  // Active caption segments: live IRIS 5 segments when present, otherwise active pin signing script / sample segments
+  // Active caption segments: live IRIS 5 segments when present, otherwise active pin signing script
+  // Sanitize synthetic built-in seg_* IDs so they never expose feedbackEligible: true to live API
   const activeSegments: TranscriptSegment[] = useMemo(() => {
-    if (engineState.segments.length > 0) return engineState.segments;
+    if (engineState.segments.length > 0) {
+      return engineState.segments.map((seg) =>
+        SYNTHETIC_SAMPLE_SEG_RE.test(seg.id) && engineState.sessionOrigin !== 'live_api'
+          ? { ...seg, feedbackEligible: false }
+          : seg,
+      );
+    }
     return [
       {
         id: `seg_pin_${activePin.id}`,
@@ -209,64 +295,107 @@ export function useWorkspaceStore() {
         feedbackEligible: false,
       },
     ];
-  }, [engineState.segments, activePin]);
+  }, [engineState.segments, engineState.sessionOrigin, activePin]);
 
   const activeCaptionText = useMemo(
     () => activeSegments.map((s) => s.text).join(' ').trim(),
     [activeSegments],
   );
 
-  // Free $0.00 multilingual translation whenever caption or language changes
+  // Free $0.00 multilingual translation whenever caption or language changes (gated by Terms §3.5 + client cache)
   useEffect(() => {
-    if (targetLanguage === 'en' || !activeCaptionText) {
+    if (targetLanguage === 'en' || !activeCaptionText || guardrail.blocked) {
       setTranslatedCaption('');
       setTranslationOrigin('idle');
       return;
     }
+
+    const cacheKey = `${targetLanguage}::${activeCaptionText}`;
+    const cached = translationCacheRef.current.get(cacheKey);
+    if (cached) {
+      setTranslatedCaption(cached.text);
+      setTranslationOrigin(cached.origin);
+      return;
+    }
+
     let cancelled = false;
     const offlineHit = OFFLINE_TRANSLATIONS[activePin.id]?.[targetLanguage];
     if (offlineHit && activeCaptionText === activePin.signingScript) {
       setTranslatedCaption(offlineHit);
       setTranslationOrigin('offline_fallback');
     }
+
     void getSightlineEngine()
       .translateText({ text: activeCaptionText, targetLanguage, byokKey })
       .then((result) => {
         if (cancelled) return;
         if (result.origin === 'live_api' && result.text) {
+          translationCacheRef.current.set(cacheKey, { text: result.text, origin: 'live_api' });
           setTranslatedCaption(result.text);
           setTranslationOrigin('live_api');
         } else if (offlineHit) {
+          translationCacheRef.current.set(cacheKey, { text: offlineHit, origin: 'offline_fallback' });
           setTranslatedCaption(offlineHit);
           setTranslationOrigin('offline_fallback');
         }
       });
+
     return () => {
       cancelled = true;
     };
-  }, [activeCaptionText, activePin.id, activePin.signingScript, targetLanguage, byokKey]);
+  }, [
+    activeCaptionText,
+    activePin.id,
+    activePin.signingScript,
+    targetLanguage,
+    byokKey,
+    guardrail.blocked,
+  ]);
 
   // Push history helper for command-pattern Undo/Redo
+  const pushCurrentSnapshot = useCallback(() => {
+    setPast((prevPast) => [
+      ...prevPast.slice(-24),
+      {
+        exhibits: cloneExhibits(exhibitsRef.current),
+        activeExhibitId: activeExhibitIdRef.current,
+        activePinId: activePinIdRef.current,
+      },
+    ]);
+    setFuture([]);
+  }, []);
+
   const commitExhibitMutation = useCallback(
     (mutator: (prev: ExhibitAsset[]) => ExhibitAsset[], nextExhibitId?: string, nextPinId?: string) => {
-      setPast((prevPast) => [
-        ...prevPast.slice(-24),
-        { exhibits: cloneExhibits(exhibits), activeExhibitId, activePinId },
-      ]);
-      setFuture([]);
+      if (undoBurstTimerRef.current) {
+        clearTimeout(undoBurstTimerRef.current);
+        undoBurstTimerRef.current = null;
+      }
+      undoBurstActiveRef.current = false;
+      pushCurrentSnapshot();
       setExhibits(mutator);
       if (nextExhibitId) setActiveExhibitId(nextExhibitId);
       if (nextPinId) setActivePinId(nextPinId);
     },
-    [exhibits, activeExhibitId, activePinId],
+    [pushCurrentSnapshot],
   );
 
   const undo = useCallback(() => {
+    if (undoBurstTimerRef.current) {
+      clearTimeout(undoBurstTimerRef.current);
+      undoBurstTimerRef.current = null;
+    }
+    undoBurstActiveRef.current = false;
+
     setPast((prevPast) => {
       const last = prevPast[prevPast.length - 1];
       if (!last) return prevPast;
       setFuture((prevFuture) => [
-        { exhibits: cloneExhibits(exhibits), activeExhibitId, activePinId },
+        {
+          exhibits: cloneExhibits(exhibitsRef.current),
+          activeExhibitId: activeExhibitIdRef.current,
+          activePinId: activePinIdRef.current,
+        },
         ...prevFuture.slice(0, 24),
       ]);
       setExhibits(last.exhibits);
@@ -275,7 +404,7 @@ export function useWorkspaceStore() {
       setPoliteAnnouncement('Undid last exhibit edit.');
       return prevPast.slice(0, -1);
     });
-  }, [exhibits, activeExhibitId, activePinId]);
+  }, []);
 
   const redo = useCallback(() => {
     setFuture((prevFuture) => {
@@ -283,7 +412,11 @@ export function useWorkspaceStore() {
       if (!next) return prevFuture;
       setPast((prevPast) => [
         ...prevPast.slice(-24),
-        { exhibits: cloneExhibits(exhibits), activeExhibitId, activePinId },
+        {
+          exhibits: cloneExhibits(exhibitsRef.current),
+          activeExhibitId: activeExhibitIdRef.current,
+          activePinId: activePinIdRef.current,
+        },
       ]);
       setExhibits(next.exhibits);
       setActiveExhibitId(next.activeExhibitId);
@@ -291,31 +424,16 @@ export function useWorkspaceStore() {
       setPoliteAnnouncement('Redid exhibit edit.');
       return prevFuture.slice(1);
     });
-  }, [exhibits, activeExhibitId, activePinId]);
-
-  // Keyboard shortcuts: Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z, Arrow pin cycling
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
-        e.preventDefault();
-        if (e.shiftKey) redo();
-        else undo();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [undo, redo]);
+  }, []);
 
   const resetActiveExhibit = useCallback(() => {
     const builtin = BUILTIN_EXHIBITS.find((b) => b.id === activeExhibit.id);
     if (!builtin) return;
+    const fresh = cloneExhibits([builtin])[0]!;
     commitExhibitMutation(
-      (prev) => prev.map((e) => (e.id === builtin.id ? structuredClone(builtin) : e)),
+      (prev) => prev.map((e) => (e.id === builtin.id ? fresh : e)),
       builtin.id,
-      builtin.pins[0]?.id,
+      fresh.pins[0]?.id,
     );
     setPoliteAnnouncement(`Reset ${builtin.shortLabel} to default spatial pins.`);
   }, [activeExhibit.id, commitExhibitMutation]);
@@ -324,6 +442,10 @@ export function useWorkspaceStore() {
     (exhibitId: string) => {
       const target = exhibits.find((e) => e.id === exhibitId);
       if (!target) return;
+      if (pinRenderTimerRef.current) {
+        clearTimeout(pinRenderTimerRef.current);
+        pinRenderTimerRef.current = null;
+      }
       setActiveExhibitId(target.id);
       setActivePinId(target.pins[1]?.id ?? target.pins[0]!.id);
       setAddPinMode(false);
@@ -333,6 +455,7 @@ export function useWorkspaceStore() {
     [exhibits],
   );
 
+  // Pin selection: allow live SLG barge-in on admitted | active with 350ms debounce & no double slg.cancel
   const selectPin = useCallback(
     (pinId: string) => {
       const target = activeExhibit.pins.find((p) => p.id === pinId);
@@ -340,10 +463,14 @@ export function useWorkspaceStore() {
       setActivePinId(target.id);
       setPoliteAnnouncement(`Pin ${target.index}: ${target.title}`);
 
-      // Instant Pin Barge-In when live avatar is active (Stage 2 §3.2)
-      if (engineState.phase === 'active') {
-        const engine = getSightlineEngine();
-        void engine.cancelAvatarSigning().then(() => engine.renderAvatarScript(target.signingScript));
+      const canRenderLive =
+        (engineState.phase === 'admitted' || engineState.phase === 'active') &&
+        !guardrail.blocked;
+
+      if (canRenderLive) {
+        if (pinRenderTimerRef.current) {
+          clearTimeout(pinRenderTimerRef.current);
+        }
         setEngineState((prev) => ({
           ...prev,
           slgState: 'signing',
@@ -357,9 +484,15 @@ export function useWorkspaceStore() {
             },
           ],
         }));
+
+        pinRenderTimerRef.current = setTimeout(() => {
+          pinRenderTimerRef.current = null;
+          if (guardrailBlockedRef.current) return;
+          void getSightlineEngine().renderAvatarScript(target.signingScript);
+        }, PIN_RENDER_DEBOUNCE_MS);
       }
     },
-    [activeExhibit.pins, engineState.phase],
+    [activeExhibit.pins, engineState.phase, guardrail.blocked],
   );
 
   const cyclePin = useCallback(
@@ -372,7 +505,39 @@ export function useWorkspaceStore() {
     [activeExhibit.pins, activePin.id, selectPin],
   );
 
-  // Pin CRUD operations
+  // Keyboard shortcuts: Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z, and ArrowLeft/ArrowRight pin cycling
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const targetEl = e.target as HTMLElement | null;
+      const tag = targetEl?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || targetEl?.isContentEditable) {
+        return;
+      }
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) redo();
+        else undo();
+        return;
+      }
+
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (pinDrawerOpen || consentOpen || byokOpen) return;
+      if (targetEl?.closest('[role="tablist"], [role="menu"], dialog[open]')) return;
+
+      if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        cyclePin(1);
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        cyclePin(-1);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [undo, redo, cyclePin, pinDrawerOpen, consentOpen, byokOpen]);
+
+  // Pin CRUD operations (with debounced Undo bursts for rapid typing)
   const createPinAt = useCallback(
     (x: number, y: number) => {
       const clampedX = Math.min(0.94, Math.max(0.06, Math.round(x * 1000) / 1000));
@@ -406,7 +571,11 @@ export function useWorkspaceStore() {
   );
 
   const updatePin = useCallback(
-    (pinId: string, patch: Partial<SpatialPin>, recordHistory = true) => {
+    (
+      pinId: string,
+      patch: Partial<SpatialPin>,
+      recordHistory: boolean | 'debounced' = true,
+    ) => {
       const apply = (prev: ExhibitAsset[]) =>
         prev.map((e) =>
           e.id === activeExhibit.id
@@ -416,10 +585,25 @@ export function useWorkspaceStore() {
               }
             : e,
         );
+
+      if (recordHistory === 'debounced') {
+        if (!undoBurstActiveRef.current) {
+          pushCurrentSnapshot();
+          undoBurstActiveRef.current = true;
+        }
+        if (undoBurstTimerRef.current) clearTimeout(undoBurstTimerRef.current);
+        undoBurstTimerRef.current = setTimeout(() => {
+          undoBurstActiveRef.current = false;
+          undoBurstTimerRef.current = null;
+        }, UNDO_BURST_DEBOUNCE_MS);
+        setExhibits(apply);
+        return;
+      }
+
       if (recordHistory) commitExhibitMutation(apply);
       else setExhibits(apply);
     },
-    [activeExhibit.id, commitExhibitMutation],
+    [activeExhibit.id, commitExhibitMutation, pushCurrentSnapshot],
   );
 
   const deletePin = useCallback(
@@ -439,8 +623,8 @@ export function useWorkspaceStore() {
   );
 
   const setPinManualAnchor = useCallback(
-    (anchor: AvatarAnchor | null) => {
-      updatePin(activePin.id, { manualAvatarAnchor: anchor }, false);
+    (anchor: AvatarAnchor | null, commit = false) => {
+      updatePin(activePin.id, { manualAvatarAnchor: anchor }, commit);
     },
     [activePin.id, updatePin],
   );
@@ -469,12 +653,26 @@ export function useWorkspaceStore() {
     [activeExhibit, commitExhibitMutation],
   );
 
-  // Custom Slide / PDF / Image Upload
+  // Custom Slide / PDF / Image Upload (stores full extractedText for §3.5 scan + PDF page metadata)
   const importCustomArtifact = useCallback(
     async (file: File) => {
       try {
-        const loaded = await loadCustomArtifactFile(file);
-        const extractedGlossary = extractDomainGlossary([loaded.title, loaded.extractedText]);
+        const loader = loadCustomArtifactFile as unknown as CustomArtifactLoaderWithPage;
+        const loaded = await loader(file, 1);
+        const fullExtractedText = (loaded.extractedText || loaded.title).slice(
+          0,
+          MAX_STORED_EXTRACTED_TEXT,
+        );
+        const extractedGlossary = extractDomainGlossary([loaded.title, fullExtractedText]);
+        const exhibitId = `custom_${Date.now()}`;
+        const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+        const pageCount = loaded.pageCount ?? 1;
+        const currentPage = loaded.currentPage ?? loaded.selectedPage ?? 1;
+
+        if (isPdf) {
+          pdfFilesRef.current.set(exhibitId, file);
+        }
+
         const newPin: SpatialPin = {
           id: `pin_upload_${Date.now()}`,
           index: 1,
@@ -483,14 +681,15 @@ export function useWorkspaceStore() {
           radius: 0.14,
           title: `${loaded.shortLabel} Overview`,
           summary:
-            loaded.extractedText.slice(0, 220) ||
+            fullExtractedText.slice(0, 220) ||
             'Click anywhere on your uploaded diagram to place spatial pins and attach ASL annotations.',
           signingScript: `${loaded.title}. Select or place spatial pins to anchor transparent ASL explanations.`,
           glossaryTerms: extractedGlossary.slice(0, 6),
           annotations: [],
         };
+
         const newExhibit: ExhibitAsset = {
-          id: `custom_${Date.now()}`,
+          id: exhibitId,
           shortLabel: loaded.shortLabel,
           title: loaded.title,
           subtitle: 'Custom uploaded artifact with spatial ASL pins and editable domain glossary.',
@@ -499,6 +698,9 @@ export function useWorkspaceStore() {
           plateAlt: `Uploaded diagram: ${loaded.title}`,
           aspectWidth: loaded.aspectWidth,
           aspectHeight: loaded.aspectHeight,
+          extractedText: fullExtractedText,
+          pageCount,
+          currentPage,
           sampleVideo: BUILTIN_EXHIBITS[0]!.sampleVideo,
           sampleLabel: 'Sample 18s PD ASL Clip',
           attribution: {
@@ -509,12 +711,13 @@ export function useWorkspaceStore() {
           glossary: extractedGlossary.length > 0 ? extractedGlossary : [loaded.shortLabel],
           pins: [newPin],
         };
-        commitExhibitMutation(
-          (prev) => [...prev, newExhibit],
-          newExhibit.id,
-          newPin.id,
+
+        commitExhibitMutation((prev) => [...prev, newExhibit], newExhibit.id, newPin.id);
+        setPoliteAnnouncement(
+          pageCount > 1
+            ? `Uploaded ${loaded.title} (${pageCount} pages, ${extractedGlossary.length} glossary terms).`
+            : `Uploaded ${loaded.title} with ${extractedGlossary.length} extracted glossary terms.`,
         );
-        setPoliteAnnouncement(`Uploaded ${loaded.title} with ${extractedGlossary.length} extracted glossary terms.`);
       } catch (err) {
         setAssertiveAnnouncement(
           err instanceof Error ? `Could not load file: ${err.message}` : 'Could not load uploaded file.',
@@ -524,7 +727,53 @@ export function useWorkspaceStore() {
     [commitExhibitMutation],
   );
 
-  // Webcam Management (always gated behind explicit ConsentSheet!)
+  // Multi-page PDF page stepper
+  const selectPdfPage = useCallback(
+    async (nextPage: number) => {
+      const total = activeExhibit.pageCount ?? 1;
+      if (total <= 1) return;
+      const clampedPage = Math.min(total, Math.max(1, Math.round(nextPage)));
+      if (clampedPage === (activeExhibit.currentPage ?? 1)) return;
+
+      const file = pdfFilesRef.current.get(activeExhibit.id);
+      if (!file) {
+        setExhibits((prev) =>
+          prev.map((e) => (e.id === activeExhibit.id ? { ...e, currentPage: clampedPage } : e)),
+        );
+        setPoliteAnnouncement(`Switched to page ${clampedPage} of ${total}.`);
+        return;
+      }
+
+      try {
+        const loader = loadCustomArtifactFile as unknown as CustomArtifactLoaderWithPage;
+        const loaded = await loader(file, clampedPage);
+        const pageText = (loaded.extractedText || '').slice(0, MAX_STORED_EXTRACTED_TEXT);
+        setExhibits((prev) =>
+          prev.map((e) =>
+            e.id === activeExhibit.id
+              ? {
+                  ...e,
+                  plateImage: loaded.dataUrl,
+                  aspectWidth: loaded.aspectWidth,
+                  aspectHeight: loaded.aspectHeight,
+                  extractedText: pageText || e.extractedText,
+                  pageCount: loaded.pageCount ?? total,
+                  currentPage: clampedPage,
+                }
+              : e,
+          ),
+        );
+        setPoliteAnnouncement(`Loaded page ${clampedPage} of ${loaded.pageCount ?? total}.`);
+      } catch (err) {
+        setAssertiveAnnouncement(
+          err instanceof Error ? `Could not render page ${clampedPage}: ${err.message}` : `Could not render page ${clampedPage}.`,
+        );
+      }
+    },
+    [activeExhibit.id, activeExhibit.pageCount, activeExhibit.currentPage],
+  );
+
+  // Webcam & Hearing Mic Management (webcam always gated behind explicit ConsentSheet!)
   const stopWebcam = useCallback(() => {
     if (webcamStreamRef.current) {
       webcamStreamRef.current.getTracks().forEach((t) => t.stop());
@@ -533,6 +782,50 @@ export function useWorkspaceStore() {
     }
   }, []);
 
+  const stopHearingMic = useCallback(async () => {
+    if (micStreamRef.current) {
+      micStreamRef.current.getTracks().forEach((t) => t.stop());
+      micStreamRef.current = null;
+    }
+    setMicActive(false);
+    const engine = getSightlineEngine();
+    await engine.attachAudioTrack?.(null);
+    engine.setAsrMuted(true);
+    setEngineState((prev) => ({ ...prev, asrMuted: true }));
+  }, []);
+
+  const toggleHearingMic = useCallback(async () => {
+    if (micActive) {
+      await stopHearingMic();
+      setPoliteAnnouncement('Hearing microphone muted.');
+      return;
+    }
+    if (guardrail.blocked) {
+      setAssertiveAnnouncement(
+        `${guardrail.title ?? 'Blocked domain'}: Live ASR microphone blocked under ${guardrail.policyClause}.`,
+      );
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      const audioTrack = stream.getAudioTracks()[0] ?? null;
+      if (!audioTrack) {
+        stream.getTracks().forEach((t) => t.stop());
+        setAssertiveAnnouncement('No audio track returned by microphone.');
+        return;
+      }
+      micStreamRef.current = stream;
+      setMicActive(true);
+      const engine = getSightlineEngine();
+      await engine.attachAudioTrack?.(audioTrack);
+      engine.setAsrMuted(false);
+      setEngineState((prev) => ({ ...prev, asrMuted: false }));
+      setPoliteAnnouncement('Hearing microphone active for Sign-Speak ASR.');
+    } catch {
+      setAssertiveAnnouncement('Microphone access unavailable. You can still type a hearing reply below.');
+    }
+  }, [micActive, stopHearingMic, guardrail]);
+
   const requestWebcamSource = useCallback(async () => {
     const startCam = async () => {
       try {
@@ -540,10 +833,15 @@ export function useWorkspaceStore() {
           video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } },
           audio: false,
         });
+        webcamStreamRef.current?.getTracks().forEach((t) => t.stop());
         webcamStreamRef.current = stream;
         setWebcamStream(stream);
         setVideoSource('webcam');
         setStageMode('bidirectional');
+        const videoTrack = stream.getVideoTracks()[0] ?? null;
+        if (engineState.sessionOrigin === 'live_api') {
+          await getSightlineEngine().replaceVideoTrack?.(videoTrack);
+        }
         setPoliteAnnouncement('Webcam ready at 640 by 480.');
       } catch {
         setAssertiveAnnouncement('Camera access unavailable. Switched to zero-biometric Public Domain 18s sample.');
@@ -558,7 +856,7 @@ export function useWorkspaceStore() {
       return;
     }
     await startCam();
-  }, [biometricConsented]);
+  }, [biometricConsented, engineState.sessionOrigin]);
 
   const confirmBiometricConsent = useCallback(() => {
     setBiometricConsented(true);
@@ -574,8 +872,27 @@ export function useWorkspaceStore() {
     stopWebcam();
     setVideoSource('sample');
     setStageMode('bidirectional');
+    if (engineState.sessionOrigin === 'live_api') {
+      void getSightlineEngine().replaceVideoTrack?.(null, activeExhibit.sampleVideo);
+    }
     setPoliteAnnouncement('Switched to zero-biometric Public Domain 18-second ASL sample.');
-  }, [stopWebcam]);
+  }, [stopWebcam, engineState.sessionOrigin, activeExhibit.sampleVideo]);
+
+  // Manual Push-to-Sign SLR controls (when SAD beta degrades or user overrides)
+  const startManualSigning = useCallback(async () => {
+    if (guardrail.blocked) return;
+    setManualSigningActive(true);
+    await getSightlineEngine().startManualSigning?.();
+    setEngineState((prev) => ({ ...prev, sadState: 'signing' }));
+    setPoliteAnnouncement('Manual ASL signing capture started.');
+  }, [guardrail.blocked]);
+
+  const stopManualSigning = useCallback(async () => {
+    setManualSigningActive(false);
+    await getSightlineEngine().stopManualSigning?.();
+    setEngineState((prev) => ({ ...prev, sadState: 'idle' }));
+    setPoliteAnnouncement('Finished manual ASL signing capture.');
+  }, []);
 
   // Live IRIS 5 Session Lifecycle
   const startLiveSession = useCallback(
@@ -596,18 +913,23 @@ export function useWorkspaceStore() {
         return;
       }
 
-      const sampleSegments: TranscriptSegment[] =
+      const localSampleSegments: TranscriptSegment[] = (
         activeExhibit.sampleSegments ?? [
           {
-            id: `seg_slr_${Date.now()}`,
+            id: `seg_local_${Date.now()}`,
             text: activeExhibit.sampleDraftText ?? activePin.signingScript,
             state: 'final',
             source: 'slr_realtime',
-            feedbackEligible: true,
+            feedbackEligible: false,
             startSec: 0,
             endSec: 4.2,
           },
-        ];
+        ]
+      ).map((seg) => ({ ...seg, feedbackEligible: false }));
+
+      const activeModalities: Array<'slr' | 'slg' | 'asr'> = micActive
+        ? ['slr', 'slg', 'asr']
+        : ['slr', 'slg'];
 
       await getSightlineEngine().startRealtimeSession(
         {
@@ -615,31 +937,58 @@ export function useWorkspaceStore() {
           slgBackground: slgBacking,
           stageBgHex: contrastMode === 'theater' ? '#000000' : '#272729',
           asrHint: activeGlossaryHint,
+          initialScript: activePin.signingScript,
           videoSource: source,
           sampleVideoUrl: activeExhibit.sampleVideo,
           sampleVideoCrop: activeExhibit.id === 'noaa-lightning' ? 'noaa' : 'center',
           webcamStream: source === 'webcam' ? webcamStreamRef.current : null,
           byokKey,
-          modalities: ['slr', 'slg', 'asr'],
+          modalities: activeModalities,
         },
         {
           onState: (patch) => {
+            // Auto-pipe finalized live asr_realtime captions into SLG.3 spatial avatar
+            if (patch.segments && patch.sessionOrigin === 'live_api' && !guardrailBlockedRef.current) {
+              const latestAsr = [...patch.segments]
+                .reverse()
+                .find((s) => s.source === 'asr_realtime' && s.state === 'final' && s.text.trim());
+              if (latestAsr && latestAsr.id !== lastSignedAsrIdRef.current) {
+                lastSignedAsrIdRef.current = latestAsr.id;
+                void getSightlineEngine().renderAvatarScript(latestAsr.text.trim());
+              }
+            }
+
             setEngineState((prev) => {
+              const nextOrigin = patch.sessionOrigin ?? prev.sessionOrigin;
               const enteringActive = patch.phase === 'active' && prev.phase !== 'active';
+              const injectLocalSample =
+                patch.segments === undefined &&
+                enteringActive &&
+                prev.segments.length === 0 &&
+                nextOrigin === 'local_preview';
+
               return {
                 ...prev,
                 ...patch,
                 segments:
                   patch.segments !== undefined
                     ? patch.segments
-                    : enteringActive && prev.segments.length === 0
-                      ? sampleSegments
+                    : injectLocalSample
+                      ? localSampleSegments
                       : prev.segments,
               };
             });
           },
         },
       );
+
+      // Attach existing live hearing mic if already enabled
+      const liveAudioTrack = micStreamRef.current?.getAudioTracks()[0] ?? null;
+      if (liveAudioTrack) {
+        await getSightlineEngine().attachAudioTrack?.(liveAudioTrack);
+        getSightlineEngine().setAsrMuted(false);
+      }
+
       setPoliteAnnouncement('Spatial ASL stage session updated.');
     },
     [
@@ -648,6 +997,7 @@ export function useWorkspaceStore() {
       biometricConsented,
       activeExhibit,
       activePin.signingScript,
+      micActive,
       avatarSubject,
       slgBacking,
       contrastMode,
@@ -657,11 +1007,17 @@ export function useWorkspaceStore() {
   );
 
   const endLiveSession = useCallback(async () => {
+    if (pinRenderTimerRef.current) {
+      clearTimeout(pinRenderTimerRef.current);
+      pinRenderTimerRef.current = null;
+    }
+    setManualSigningActive(false);
     await getSightlineEngine().stopRealtimeSession();
     stopWebcam();
+    await stopHearingMic();
     setEngineState(INITIAL_ENGINE_SNAPSHOT);
     setPoliteAnnouncement('Live session ended.');
-  }, [stopWebcam]);
+  }, [stopWebcam, stopHearingMic]);
 
   // Bidirectional Ask in ASL entry (zero-biometric sample by default, webcam optional via consent)
   const openAskInAsl = useCallback(
@@ -679,14 +1035,14 @@ export function useWorkspaceStore() {
       stopWebcam();
       setVideoSource('sample');
       setStageMode('bidirectional');
-      if (engineState.phase !== 'active') {
+      if (engineState.phase !== 'active' && engineState.phase !== 'admitted') {
         await startLiveSession('sample');
       }
     },
     [guardrail, requestWebcamSource, stopWebcam, engineState.phase, startLiveSession],
   );
 
-  // Dual-Pass Editorial Pipeline: Glance live draft -> non-blocking cancelable Gaze refinement
+  // Dual-Pass Editorial Pipeline: prefer live activeSegments over static sampleDraftText
   const triggerGazeRefinement = useCallback(async () => {
     if (guardrail.blocked) {
       setAssertiveAnnouncement('Cannot run IRIS 5 Gaze while banned-domain guardrail is active.');
@@ -697,9 +1053,16 @@ export function useWorkspaceStore() {
     const controller = new AbortController();
     gazeAbortRef.current = controller;
 
+    const liveSlrText = activeSegments
+      .filter((s) => s.source === 'slr_realtime' || s.source === 'slr_batch')
+      .map((s) => s.text)
+      .join(' ')
+      .trim();
+
     const glanceDraft =
+      (engineState.sessionOrigin === 'live_api' && liveSlrText) ||
       activeExhibit.sampleDraftText ||
-      activeSegments.map((s) => s.text).join(' ') ||
+      liveSlrText ||
       activePin.signingScript;
 
     const annotationId = `ann_${Date.now()}`;
@@ -769,8 +1132,9 @@ export function useWorkspaceStore() {
     }
   }, [
     guardrail.blocked,
-    activeExhibit,
     activeSegments,
+    engineState.sessionOrigin,
+    activeExhibit,
     activePin,
     activeGlossaryHint,
     byokKey,
@@ -844,16 +1208,18 @@ export function useWorkspaceStore() {
   );
 
   const pinCurrentAnnotation = useCallback(() => {
-    const text = activePin.annotations[0]?.gazeText ?? activeCaptionText;
+    const latest = activePin.annotations[0];
+    const text = latest?.gazeText ?? activeCaptionText;
     if (!text) return;
+    const baseDraft = latest?.glanceText ?? activeCaptionText ?? activeExhibit.sampleDraftText ?? text;
     const pinned: PinAnnotation = {
       id: `ann_pinned_${Date.now()}`,
       createdAt: new Date().toISOString(),
-      glanceText: activeExhibit.sampleDraftText ?? text,
+      glanceText: baseDraft,
       gazeText: text,
       activeText: text,
       status: 'gaze_accepted',
-      diffTokens: computeWordDiff(activeExhibit.sampleDraftText ?? text, text),
+      diffTokens: computeWordDiff(baseDraft, text),
       segments: activeSegments,
     };
     commitExhibitMutation((prev) =>
@@ -873,9 +1239,15 @@ export function useWorkspaceStore() {
     setPoliteAnnouncement(`Pinned ASL annotation to ${activePin.title}.`);
   }, [activeExhibit, activePin, activeCaptionText, activeSegments, commitExhibitMutation]);
 
-  // Karaoke TTS Confirmation Playback
+  // Karaoke TTS Confirmation Playback (gated by Terms §3.5)
   const playKaraokeTts = useCallback(
     async (textOverride?: string) => {
+      if (guardrail.blocked) {
+        setAssertiveAnnouncement(
+          `${guardrail.title ?? 'Blocked domain'}: Voice confirmation blocked under ${guardrail.policyClause}.`,
+        );
+        return;
+      }
       const text = (textOverride ?? activeCaptionText).trim();
       if (!text) return;
       setEngineState((prev) => ({ ...prev, isSpeakingTts: true, activeKaraokeWordIndex: 0 }));
@@ -898,7 +1270,7 @@ export function useWorkspaceStore() {
         },
       });
     },
-    [activeCaptionText, byokKey],
+    [guardrail, activeCaptionText, byokKey],
   );
 
   const stopKaraokeTts = useCallback(() => {
@@ -911,11 +1283,17 @@ export function useWorkspaceStore() {
     }));
   }, []);
 
-  // Hearing Reply -> Avatar Signing + Optional Voiceover
+  // Hearing Reply -> Spatial ASL Avatar Signing ONLY (never read hearing user's text backwards via TTS)
   const submitHearingReply = useCallback(
     async (replyText: string) => {
       const clean = replyText.trim();
       if (!clean) return;
+      if (guardrail.blocked) {
+        setAssertiveAnnouncement(
+          `${guardrail.title ?? 'Blocked domain'}: Blocked under ${guardrail.policyClause}.`,
+        );
+        return;
+      }
       const check = evaluateSafetyGuardrail([clean]);
       if (check.blocked) {
         setAssertiveAnnouncement(`${check.title}: Blocked under ${check.policyClause}.`);
@@ -937,26 +1315,36 @@ export function useWorkspaceStore() {
           },
         ],
       }));
-      await playKaraokeTts(clean);
+      setPoliteAnnouncement('Sent hearing reply to the spatial ASL avatar.');
     },
-    [playKaraokeTts],
+    [guardrail],
   );
 
-  // 1-Tap POST /v1/feedback repair (strictly scoped to feedbackEligible SLR seg_* IDs)
+  // 1-Tap POST /v1/feedback repair (strictly for eligible SLR seg_*; NEVER mutates exhibit activePin.signingScript)
   const submitSegmentFeedback = useCallback(
     async (segmentId: string, rating: 'good' | 'bad', correction?: string) => {
       const seg = activeSegments.find((s) => s.id === segmentId);
       if (!seg || !seg.feedbackEligible || (seg.source !== 'slr_realtime' && seg.source !== 'slr_batch')) {
         return false;
       }
+      const trimmedCorrection = correction?.trim();
+      if (trimmedCorrection) {
+        const check = evaluateSafetyGuardrail([trimmedCorrection]);
+        if (check.blocked) {
+          setAssertiveAnnouncement(`${check.title}: Blocked under ${check.policyClause}.`);
+          return false;
+        }
+      }
+
       const result = await getSightlineEngine().sendFeedback({
         segmentId: seg.id,
         source: seg.source,
         rating,
-        correction: correction?.trim() || undefined,
+        correction: trimmedCorrection || undefined,
         byokKey,
       });
-      const nextText = correction?.trim() || seg.text;
+
+      const nextText = trimmedCorrection || seg.text;
       setEngineState((prev) => ({
         ...prev,
         segments: prev.segments.map((s) =>
@@ -965,9 +1353,40 @@ export function useWorkspaceStore() {
             : s,
         ),
       }));
-      if (correction?.trim()) {
-        updatePin(activePin.id, { signingScript: correction.trim() }, true);
+
+      // Update matching annotation segment only (never overwrite docent activePin.signingScript)
+      if (trimmedCorrection) {
+        setExhibits((prev) =>
+          prev.map((e) =>
+            e.id === activeExhibit.id
+              ? {
+                  ...e,
+                  pins: e.pins.map((p) =>
+                    p.id === activePin.id
+                      ? {
+                          ...p,
+                          annotations: p.annotations.map((ann) =>
+                            ann.segments.some((s) => s.id === segmentId)
+                              ? {
+                                  ...ann,
+                                  activeText: trimmedCorrection,
+                                  segments: ann.segments.map((s) =>
+                                    s.id === segmentId
+                                      ? { ...s, text: trimmedCorrection, feedbackSent: rating, feedbackOrigin: result.origin }
+                                      : s,
+                                  ),
+                                }
+                              : ann,
+                          ),
+                        }
+                      : p,
+                  ),
+                }
+              : e,
+          ),
+        );
       }
+
       if (result.ok && result.origin === 'live_api') {
         setPoliteAnnouncement(
           rating === 'good'
@@ -981,7 +1400,7 @@ export function useWorkspaceStore() {
       }
       return result.ok;
     },
-    [activeSegments, byokKey, activePin.id, updatePin],
+    [activeSegments, byokKey, activeExhibit.id, activePin.id],
   );
 
   // BYOK Session-Only Save/Clear
@@ -1041,6 +1460,8 @@ export function useWorkspaceStore() {
     slgBacking,
     dragAnchorEnabled,
     addPinMode,
+    manualSigningActive,
+    micActive,
     pinDrawerOpen,
     consentOpen,
     biometricConsented,
@@ -1075,12 +1496,16 @@ export function useWorkspaceStore() {
     addGlossaryTerm,
     removeGlossaryTerm,
     importCustomArtifact,
+    selectPdfPage,
     undo,
     redo,
     resetActiveExhibit,
     confirmBiometricConsent,
     chooseZeroBiometricSample,
     requestWebcamSource,
+    toggleHearingMic,
+    startManualSigning,
+    stopManualSigning,
     startLiveSession,
     endLiveSession,
     openAskInAsl,

@@ -34,7 +34,11 @@ export function ConsentSheet({
     const dialog = dialogRef.current;
     if (!dialog) return;
 
-    const handleClose = () => onClose();
+    const handleClose = () => {
+      setAgreeTerms(false);
+      setAgreeNoThirdParties(false);
+      onClose();
+    };
     dialog.addEventListener('close', handleClose);
 
     const handleBackdropClick = (event: MouseEvent) => {
@@ -85,20 +89,30 @@ export function ConsentSheet({
         </p>
 
         <div className="consent-disclosure">
-          <strong>Sign-Speak Data Retention &amp; Training Notice (EULA §1.5, §4.1–§4.2)</strong>
+          <strong>
+            Sign-Speak Data Retention &amp; Training Notice (Commercial API Terms §§1.5, 3.5, 4.1–4.2; Customer EULA §§5.1, 9.5)
+          </strong>
           <span>
-            Under Sign-Speak’s legal terms, ASL video submitted through the API is retained by Sign-Speak in perpetuity and used to train and improve Sign-Speak AI models. Sightline itself never stores your camera stream.
+            Under Sign-Speak’s Commercial API Terms and Customer EULA, ASL video submitted through the API is retained by Sign-Speak in perpetuity and used to train and improve Sign-Speak AI models. Sightline itself never stores your camera stream.
           </span>
           <span>
             Review the{' '}
+            <a
+              href="https://www.sign-speak.com/legal/commercial"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Sign-Speak Commercial API Terms
+            </a>
+            ,{' '}
             <a
               href="https://www.sign-speak.com/legal/customer"
               target="_blank"
               rel="noopener noreferrer"
             >
               Sign-Speak Customer EULA
-            </a>{' '}
-            and{' '}
+            </a>
+            , and{' '}
             <a
               href="https://www.sign-speak.com/legal/privacy"
               target="_blank"
@@ -118,7 +132,7 @@ export function ConsentSheet({
             onChange={(e) => setAgreeTerms(e.target.checked)}
           />
           <span>
-            I confirm that I am at least 18 years old and consent to Sign-Speak’s EULA, Privacy Policy, perpetual retention, and AI training terms.
+            I confirm that I am at least 18 years old and consent to Sign-Speak’s Commercial API Terms, Customer EULA, Privacy Policy, perpetual retention, and AI training terms.
           </span>
         </label>
 
@@ -144,7 +158,7 @@ export function ConsentSheet({
           </button>
           <button
             type="button"
-            className="btn-dark-utility"
+            className="utility-commit"
             disabled={!canProceed}
             onClick={onConfirmBiometric}
           >
