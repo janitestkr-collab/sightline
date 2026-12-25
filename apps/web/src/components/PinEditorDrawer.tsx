@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { trapSheetFocus } from '../state/modal-slice';
 import type {
   ExhibitAsset,
   PinOrigin,
@@ -10,6 +11,7 @@ import {
   CloseIcon,
   LinkIcon,
   MessageIcon,
+  QrCodeIcon,
   RedoIcon,
   ResetIcon,
   SigningHandIcon,
@@ -53,6 +55,7 @@ export interface PinEditorDrawerProps {
   }) => Promise<boolean>;
   onSignThreadMessage?: (msg: PinThreadMessage) => void;
   onShareCloudLink?: () => Promise<{ ok: boolean; shareUrl?: string }>;
+  onOpenQrJoin?: () => void;
   onExportDeckJson?: () => void;
   onImportDeckJson?: (file: File) => void;
   onReextractAutoPins?: () => void;
@@ -110,6 +113,7 @@ export function PinEditorDrawer({
   onAddThreadMessage,
   onSignThreadMessage,
   onShareCloudLink,
+  onOpenQrJoin,
   onExportDeckJson,
   onImportDeckJson,
   onReextractAutoPins,
@@ -130,10 +134,19 @@ export function PinEditorDrawer({
   const [threadAuthor, setThreadAuthor] = useState('');
   const [threadDraft, setThreadDraft] = useState('');
   const [postingThread, setPostingThread] = useState(false);
+  const [pendingConfirmAction, setPendingConfirmAction] = useState<'delete_deck' | 'reset' | null>(
+    null,
+  );
 
   useEffect(() => {
     setActiveTab(initialTab);
+    setPendingConfirmAction(null);
   }, [initialTab, open]);
+
+  useEffect(() => {
+    if (!open || !dialogRef.current) return;
+    return trapSheetFocus(dialogRef.current);
+  }, [open]);
 
   useEffect(() => {
     setDeckRenameDraft(exhibit.title);
@@ -293,7 +306,11 @@ export function PinEditorDrawer({
                 <span>Redo</span>
               </button>
               {exhibit.sourceKind === 'builtin' ? (
-                <button type="button" className="btn-pearl" onClick={onResetExhibit}>
+                <button
+                  type="button"
+                  className="btn-pearl"
+                  onClick={() => setPendingConfirmAction('reset')}
+                >
                   <ResetIcon size={16} />
                   <span>Reset Exhibit</span>
                 </button>
@@ -302,16 +319,47 @@ export function PinEditorDrawer({
                 <button
                   type="button"
                   className="btn-quiet-danger"
-                  onClick={() => {
-                    onDeleteCustomExhibit(exhibit.id);
-                    dialogRef.current?.close();
-                  }}
+                  onClick={() => setPendingConfirmAction('delete_deck')}
                 >
                   <TrashIcon size={15} />
                   <span>Delete Deck</span>
                 </button>
               ) : null}
             </div>
+
+            {pendingConfirmAction ? (
+              <div className="confirm-inline-card" role="alert">
+                <p className="form-hint">
+                  {pendingConfirmAction === 'delete_deck'
+                    ? `Delete custom deck "${exhibit.shortLabel}" permanently?`
+                    : `Reset "${exhibit.shortLabel}" pins to default museum coordinates?`}
+                </p>
+                <div className="confirm-inline-actions">
+                  <button
+                    type="button"
+                    className="btn-pearl"
+                    onClick={() => setPendingConfirmAction(null)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-quiet-danger"
+                    onClick={() => {
+                      if (pendingConfirmAction === 'delete_deck' && onDeleteCustomExhibit) {
+                        onDeleteCustomExhibit(exhibit.id);
+                        dialogRef.current?.close();
+                      } else if (pendingConfirmAction === 'reset') {
+                        onResetExhibit();
+                      }
+                      setPendingConfirmAction(null);
+                    }}
+                  >
+                    {pendingConfirmAction === 'delete_deck' ? 'Confirm Delete' : 'Confirm Reset'}
+                  </button>
+                </div>
+              </div>
+            ) : null}
 
             {exhibit.sourceKind === 'custom' && onRenameCustomExhibit ? (
               <form
@@ -351,6 +399,16 @@ export function PinEditorDrawer({
                   >
                     <LinkIcon size={15} />
                     <span>{publishingCloud ? 'Sharing…' : 'Share Cloud Link'}</span>
+                  </button>
+                ) : null}
+                {onOpenQrJoin ? (
+                  <button
+                    type="button"
+                    className="btn-pearl"
+                    onClick={onOpenQrJoin}
+                  >
+                    <QrCodeIcon size={15} />
+                    <span>QR Join</span>
                   </button>
                 ) : null}
                 {onExportDeckJson ? (
@@ -659,7 +717,10 @@ export function PinEditorDrawer({
                       className="glossary-chip-sign"
                       disabled={guardrailBlocked}
                       aria-label={`Sign glossary term ${term} in ASL`}
-                      onClick={() => onSignGlossaryTerm(term)}
+                      onClick={() => {
+                        onSignGlossaryTerm(term);
+                        dialogRef.current?.close();
+                      }}
                     >
                       {term}
                     </button>
@@ -672,7 +733,7 @@ export function PinEditorDrawer({
                     aria-label={`Remove glossary term ${term}`}
                     onClick={() => onRemoveGlossaryTerm(term)}
                   >
-                    ×
+                    <CloseIcon size={14} />
                   </button>
                 </span>
               ))}
@@ -822,6 +883,8 @@ export function PinEditorDrawer({
                     setPostingThread(false);
                     if (ok) {
                       setThreadDraft('');
+                      // Eval-v1.2 Mandate #5 FIX: Auto-close Pin Studio after Post & Sign so avatar signs unobstructed
+                      dialogRef.current?.close();
                     }
                   }}
                 >

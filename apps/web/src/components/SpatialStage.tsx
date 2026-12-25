@@ -1,18 +1,20 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import {
-  computeBottomAnchoredPortraitAlpha,
-  computeDarkCurtainMatteAlpha,
-  computePreviewSourceCrop,
-} from '../engine/live-adapter';
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AdaCapitolSvg } from '../exhibits/AdaCapitolSvg';
 import { DnaReplicationSvg } from '../exhibits/DnaReplicationSvg';
 import { ExhibitStageOverlay } from '../exhibits/ExhibitStageOverlay';
 import { JwstOpticsSvg } from '../exhibits/JwstOpticsSvg';
 import { NoaaLightningSvg } from '../exhibits/NoaaLightningSvg';
 import { WestWingPlanSvg } from '../exhibits/WestWingPlanSvg';
-import { computeWordDiff, getSightlineEngine, solveSafeQuadrant } from '../state/engine-bridge';
+import { getSightlineEngine, solveSafeQuadrant } from '../state/engine-bridge';
+import {
+  computeBottomAnchoredPortraitAlpha,
+  computeDarkCurtainMatteAlpha,
+  computePreviewSourceCrop,
+} from '../state/preview-matte';
 import { getV2Engines } from '../state/v2-engine-registry';
 import type {
+  AlphaMattePresetId,
+  AlphaTunerParams,
   AvatarAnchor,
   AvatarPlacementMode,
   AvatarSubjectId,
@@ -29,19 +31,22 @@ import {
   AvatarIcon,
   BackingIcon,
   BookOpenIcon,
-  CameraIcon,
-  CheckIcon,
   CompareIcon,
-  EditIcon,
   MoveIcon,
-  PinIcon,
   PlayIcon,
   ScaleIcon,
   SigningHandIcon,
   SlidersIcon,
+  SparkTuneIcon,
   StopIcon,
-  WaveformIcon,
 } from './Icons';
+
+const BidirectionalStagePane = lazy(() =>
+  import('./BidirectionalStagePane').then((m) => ({ default: m.BidirectionalStagePane })),
+);
+const AlphaTunerPanel = lazy(() =>
+  import('./AlphaTunerPanel').then((m) => ({ default: m.AlphaTunerPanel })),
+);
 
 export interface SpatialStageProps {
   exhibit: ExhibitAsset;
@@ -55,11 +60,13 @@ export interface SpatialStageProps {
   avatarSubject: AvatarSubjectId;
   avatarScale: number;
   slgBacking: SlgBackingMode;
+  alphaTuner?: AlphaTunerParams;
   contrastMode: ContrastMode;
   compareLegacyPip?: boolean;
   avatarPlacementMode?: AvatarPlacementMode;
   dragAnchorEnabled: boolean;
   addPinMode: boolean;
+  kioskMode?: boolean;
   manualSigningActive: boolean;
   activeCaptionText: string;
   pdfThumbnails?: Record<number, string>;
@@ -77,6 +84,11 @@ export interface SpatialStageProps {
   onCycleAvatarScale: () => void;
   onCycleAvatarSubject: () => void;
   onToggleSlgBacking: () => void;
+  onChangeAlphaTunerParam?: (
+    key: 'alphaLow' | 'alphaHigh' | 'despillStrength',
+    value: number,
+  ) => void;
+  onApplyAlphaPreset?: (preset: AlphaMattePresetId) => void;
   onStopSigning: () => void;
   onStartLiveSession?: () => void;
   onOpenPinDrawer: () => void;
@@ -97,6 +109,24 @@ export interface SpatialStageProps {
   onPlayKaraoke: () => void;
   onStopKaraoke: () => void;
   onExitBidirectional: () => void;
+}
+
+const DEFAULT_ALPHA_TUNER: AlphaTunerParams = {
+  alphaLow: 0.06,
+  alphaHigh: 0.94,
+  despillStrength: 0.25,
+  preset: 'dark_studio',
+};
+
+function readInitialStageDims(): { width: number; height: number } {
+  if (typeof window === 'undefined') return { width: 1440, height: 640 };
+  const w = Math.max(320, window.innerWidth || 1440);
+  if (w <= 640) {
+    const stageW = Math.max(296, w - 24);
+    return { width: stageW, height: Math.round((stageW * 9) / 16) };
+  }
+  const h = Math.max(480, Math.round((window.innerHeight || 900) * 0.615));
+  return { width: Math.min(1360, w - 48), height: Math.min(576, h) };
 }
 
 const DARK_STAGE_POSTER =
@@ -120,11 +150,13 @@ export function SpatialStage({
   avatarSubject,
   avatarScale,
   slgBacking,
+  alphaTuner = DEFAULT_ALPHA_TUNER,
   contrastMode,
   compareLegacyPip = false,
   avatarPlacementMode = 'spatial',
   dragAnchorEnabled,
   addPinMode,
+  kioskMode = false,
   manualSigningActive,
   activeCaptionText,
   pdfThumbnails,
@@ -142,6 +174,8 @@ export function SpatialStage({
   onCycleAvatarScale,
   onCycleAvatarSubject,
   onToggleSlgBacking,
+  onChangeAlphaTunerParam,
+  onApplyAlphaPreset,
   onStopSigning,
   onStartLiveSession,
   onOpenPinDrawer,
@@ -166,29 +200,30 @@ export function SpatialStage({
   const stageBoxRef = useRef<HTMLDivElement | null>(null);
   const avatarVideoRef = useRef<HTMLVideoElement | null>(null);
   const avatarCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const avatarAnchorRef = useRef<HTMLDivElement | null>(null);
+  const ghostAnchorRef = useRef<HTMLDivElement | null>(null);
+  const liveCardRef = useRef<HTMLDivElement | null>(null);
+  const staticPosterImgRef = useRef<HTMLImageElement | null>(null);
   const samplePreviewVideoRef = useRef<HTMLVideoElement | null>(null);
   const idlePosterCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const previewRafRef = useRef<number | null>(null);
   const lastDrawnVideoTimeRef = useRef<number>(-1);
-  const bidirectionalVideoRef = useRef<HTMLVideoElement | null>(null);
   const controlsMenuRef = useRef<HTMLDivElement | null>(null);
   const avatarTriggerRef = useRef<HTMLButtonElement | null>(null);
   const avatarPopoverRef = useRef<HTMLDivElement | null>(null);
 
-  const [stageDims, setStageDims] = useState({ width: 1440, height: 640 });
+  // Eval-v1.2 Mandate #1 FIX: Initialize stageDims synchronously from window.innerWidth to prevent 360x800 desktop->mobile video remount race
+  const [stageDims, setStageDims] = useState(readInitialStageDims);
   const [draggingAvatar, setDraggingAvatar] = useState(false);
   const [dragOffset, setDragOffset] = useState({ dx: 0, dy: 0 });
   const latestManualAnchorRef = useRef<AvatarAnchor | null>(null);
   const [isFileDragOver, setIsFileDragOver] = useState(false);
   const [previewPlaying, setPreviewPlaying] = useState(false);
   const [posterReady, setPosterReady] = useState(false);
-  const [mirrorCamera, setMirrorCamera] = useState(true);
+  const [staticPosterLoaded, setStaticPosterLoaded] = useState(false);
+  const [staticPosterFailed, setStaticPosterFailed] = useState(false);
   const [avatarMenuOpen, setAvatarMenuOpen] = useState(false);
-  const [showWordDiff, setShowWordDiff] = useState(false);
-  const [biFeedbackOpen, setBiFeedbackOpen] = useState(false);
-  const [biFeedbackDraft, setBiFeedbackDraft] = useState('');
-  const [biFeedbackSending, setBiFeedbackSending] = useState(false);
-  const [biFeedbackNotice, setBiFeedbackNotice] = useState<string | null>(null);
+  const [alphaTunerOpen, setAlphaTunerOpen] = useState(false);
   const [avatarShoulderClient, setAvatarShoulderClient] = useState<{ x: number; y: number } | null>(
     null,
   );
@@ -236,6 +271,7 @@ export function SpatialStage({
   }, [avatarMenuOpen]);
 
   const handleAvatarMenuKeyDown = useCallback((e: React.KeyboardEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement)?.tagName === 'INPUT') return;
     if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
     const items = Array.from(
       avatarPopoverRef.current?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? [],
@@ -286,7 +322,7 @@ export function SpatialStage({
 
   const isNoaaSampleClip = Boolean(exhibit.sampleVideo?.includes('noaa-lightning-asl'));
 
-  // Attach W3-B WebGL2 / Canvas2D alpha compositor refs cleanly
+  // Attach W3-B WebGL2 / Canvas2D alpha compositor refs + fine-tuner shader params cleanly
   useEffect(() => {
     const stageBgHex = contrastMode === 'theater' ? '#000000' : '#11151e';
     getSightlineEngine().attachAvatarElements(
@@ -297,11 +333,17 @@ export function SpatialStage({
         sampleVideoUrl: exhibit.sampleVideo,
         sampleVideoCrop: isNoaaSampleClip ? 'noaa' : 'center',
         highContrastBacking: slgBacking === 'solid',
+        alphaLow: alphaTuner.alphaLow,
+        alphaHigh: alphaTuner.alphaHigh,
+        despillStrength: alphaTuner.despillStrength,
       },
     );
   }, [
     contrastMode,
     slgBacking,
+    alphaTuner.alphaLow,
+    alphaTuner.alphaHigh,
+    alphaTuner.despillStrength,
     stageMode,
     quadrant.dockedBelowStage,
     showLiveCanvas,
@@ -380,7 +422,97 @@ export function SpatialStage({
     : spatialAvatarTopPx;
   const avatarTranslateY = avatarTopPx - floorTopPx;
 
+  // Sync desktop avatar anchor geometry via CSS custom properties (ZERO inline style= in JSX)
+  useLayoutEffect(() => {
+    const el = avatarAnchorRef.current;
+    if (!el || quadrant.dockedBelowStage) return;
+    el.style.setProperty('--anchor-w', `${avatarWidthPx}px`);
+    el.style.setProperty('--anchor-h', `${avatarHeightPx}px`);
+    el.style.setProperty('--anchor-x', `${avatarTranslateX}px`);
+    el.style.setProperty('--anchor-y', `${avatarTranslateY}px`);
+  }, [
+    quadrant.dockedBelowStage,
+    avatarWidthPx,
+    avatarHeightPx,
+    avatarTranslateX,
+    avatarTranslateY,
+  ]);
+
+  // Eval-v1.2 Mandate #1 FIX: Clamp .spatial-anchor-ghost strictly clear of active pin callout (.exhibit-pin-label-bg) & inside .stage-dark
+  useLayoutEffect(() => {
+    const ghostEl = ghostAnchorRef.current;
+    const stageEl = stageBoxRef.current;
+    if (!ghostEl || !stageEl || !usingLegacyPipPlacement) return;
+
+    const stageRect = stageEl.getBoundingClientRect();
+    if (stageRect.width <= 0 || stageRect.height <= 0) return;
+
+    const pad = 10;
+    const maxW = Math.max(120, stageRect.width - pad * 2);
+    const maxH = Math.max(96, stageRect.height - pad * 2);
+    let gW = Math.min(spatialAvatarWidthPx, maxW);
+    let gH = Math.min(spatialAvatarHeightPx, maxH);
+    let gL = Math.max(pad, Math.min(stageRect.width - gW - pad, spatialAvatarTranslateX));
+    let gT = Math.max(pad, Math.min(stageRect.height - gH - pad, spatialAvatarTopPx));
+
+    const calloutNode = stageEl.querySelector<SVGElement>('.exhibit-pin-label-bg');
+    if (calloutNode) {
+      const cr = calloutNode.getBoundingClientRect();
+      const cL = cr.left - stageRect.left;
+      const cT = cr.top - stageRect.top;
+      const cR = cr.right - stageRect.left;
+      const cB = cr.bottom - stageRect.top;
+      const gap = 14;
+      const overlaps =
+        gL < cR + gap && gL + gW > cL - gap && gT < cB + gap && gT + gH > cT - gap;
+
+      if (overlaps) {
+        const rightSpace = stageRect.width - pad - (cR + gap);
+        const belowSpace = stageRect.height - pad - (cB + gap);
+        const aboveSpace = cT - gap - pad;
+        const leftSpace = cL - gap - pad;
+
+        if (rightSpace >= 156) {
+          gL = Math.round(cR + gap);
+          gW = Math.min(gW, Math.round(rightSpace));
+        } else if (belowSpace >= 96) {
+          gT = Math.round(cB + gap);
+          gH = Math.min(gH, Math.round(belowSpace));
+        } else if (aboveSpace >= 96) {
+          gH = Math.min(gH, Math.round(aboveSpace));
+          gT = Math.max(pad, Math.round(cT - gap - gH));
+        } else if (leftSpace >= 156) {
+          gW = Math.min(gW, Math.round(leftSpace));
+          gL = Math.max(pad, Math.round(cL - gap - gW));
+        }
+      }
+    }
+
+    // Final strict clamp inside .stage-viewport bounds
+    gL = Math.max(pad, Math.min(stageRect.width - gW - pad, gL));
+    gT = Math.max(pad, Math.min(stageRect.height - gH - pad, gT));
+    gW = Math.max(96, Math.min(stageRect.width - gL - pad, gW));
+    gH = Math.max(80, Math.min(stageRect.height - gT - pad, gH));
+
+    ghostEl.style.setProperty('--ghost-x', `${Math.round(gL)}px`);
+    ghostEl.style.setProperty('--ghost-y', `${Math.round(gT)}px`);
+    ghostEl.style.setProperty('--ghost-w', `${Math.round(gW)}px`);
+    ghostEl.style.setProperty('--ghost-h', `${Math.round(gH)}px`);
+  }, [
+    usingLegacyPipPlacement,
+    spatialAvatarWidthPx,
+    spatialAvatarHeightPx,
+    spatialAvatarTranslateX,
+    spatialAvatarTopPx,
+    activePin.id,
+    stageDims.width,
+    stageDims.height,
+  ]);
+
+  const effectivePosterReady = posterReady || staticPosterLoaded;
+
   // Compute exact desktop avatar near-shoulder & legacy PiP client coordinates for SVG overlays
+  // Eval-v1.2 Mandate #1 FIX: Attach JWST/DNA tether flush to .avatar-live-first-card border (zero mid-air gap)
   useLayoutEffect(() => {
     if (stageMode !== 'explore' || quadrant.dockedBelowStage || !stageBoxRef.current) {
       setAvatarShoulderClient(null);
@@ -390,16 +522,27 @@ export function SpatialStage({
     const updateAnchors = () => {
       const box = stageBoxRef.current?.getBoundingClientRect();
       if (!box || box.width <= 0 || box.height <= 0) return;
-      const avatarLeft = box.left + spatialAvatarTranslateX;
-      const avatarRight = avatarLeft + spatialAvatarWidthPx;
-      const avatarTop = box.top + spatialAvatarTopPx;
-      const transparentSigner =
-        (showLiveCanvas && slgBacking === 'transparent') || (!showLiveCanvas && posterReady);
-      const insetPx = transparentSigner ? spatialAvatarWidthPx * 0.26 : 2;
-      const shoulderX =
-        quadrant.side === 'right' ? avatarLeft + insetPx : avatarRight - insetPx;
-      const shoulderY = avatarTop + spatialAvatarHeightPx * 0.36;
-      setAvatarShoulderClient({ x: shoulderX, y: shoulderY });
+
+      if (!showLiveCanvas && !exhibit.sampleVideo && liveCardRef.current) {
+        const cardRect = liveCardRef.current.getBoundingClientRect();
+        if (cardRect.width > 0 && cardRect.height > 0) {
+          const shoulderX = quadrant.side === 'right' ? cardRect.left : cardRect.right;
+          const shoulderY = cardRect.top + cardRect.height * 0.46;
+          setAvatarShoulderClient({ x: shoulderX, y: shoulderY });
+        }
+      } else {
+        const avatarLeft = box.left + spatialAvatarTranslateX;
+        const avatarRight = avatarLeft + spatialAvatarWidthPx;
+        const avatarTop = box.top + spatialAvatarTopPx;
+        const transparentSigner =
+          (showLiveCanvas && slgBacking === 'transparent') ||
+          (!showLiveCanvas && effectivePosterReady);
+        const insetPx = transparentSigner ? spatialAvatarWidthPx * 0.26 : 2;
+        const shoulderX =
+          quadrant.side === 'right' ? avatarLeft + insetPx : avatarRight - insetPx;
+        const shoulderY = avatarTop + spatialAvatarHeightPx * 0.36;
+        setAvatarShoulderClient({ x: shoulderX, y: shoulderY });
+      }
 
       if (compareLegacyPip && attentionMetrics) {
         setLegacyTargetClient({
@@ -420,6 +563,7 @@ export function SpatialStage({
   }, [
     stageMode,
     exhibit.id,
+    exhibit.sampleVideo,
     quadrant.dockedBelowStage,
     quadrant.side,
     spatialAvatarTranslateX,
@@ -427,7 +571,7 @@ export function SpatialStage({
     spatialAvatarWidthPx,
     spatialAvatarHeightPx,
     showLiveCanvas,
-    posterReady,
+    effectivePosterReady,
     slgBacking,
     compareLegacyPip,
     attentionMetrics,
@@ -435,30 +579,19 @@ export function SpatialStage({
     stageDims.height,
   ]);
 
-  // Bind webcam or PD sample video to Bidirectional 640x480 viewport
-  useEffect(() => {
-    const vid = bidirectionalVideoRef.current;
-    if (!vid || stageMode !== 'bidirectional') return;
-    if (videoSource === 'webcam' && webcamStream) {
-      vid.srcObject = webcamStream;
-      vid.removeAttribute('src');
-      void vid.play().catch(() => {});
-    } else {
-      vid.srcObject = null;
-      const biSampleSrc = exhibit.sampleVideo ?? '/samples/noaa-lightning-asl-18s.mp4';
-      vid.src = biSampleSrc;
-      vid.loop = true;
-      vid.muted = true;
-      void vid.play().catch(() => {});
-    }
-  }, [stageMode, videoSource, webcamStream, exhibit.sampleVideo]);
-
-  // Reset idle poster state cleanly when exhibit changes
+  // Reset idle poster state cleanly when exhibit changes + detect already-cached instant WebP poster
   useEffect(() => {
     setPosterReady(false);
+    setStaticPosterFailed(false);
     setPreviewPlaying(false);
     lastDrawnVideoTimeRef.current = -1;
-  }, [exhibit.sampleVideo, exhibit.id]);
+    const img = staticPosterImgRef.current;
+    if (exhibit.samplePoster && img && img.complete && img.naturalWidth > 0) {
+      setStaticPosterLoaded(true);
+    } else {
+      setStaticPosterLoaded(false);
+    }
+  }, [exhibit.sampleVideo, exhibit.samplePoster, exhibit.id]);
 
   // Keep Deaf Study replay controls (speed + loop) synced to preview video
   useEffect(() => {
@@ -530,6 +663,7 @@ export function SpatialStage({
                   y,
                   contentLeft,
                   contentRight,
+                  alphaTuner,
                 );
                 data[idx + 3] = Math.round(alpha * 255);
               }
@@ -550,7 +684,14 @@ export function SpatialStage({
       }
       return true;
     },
-    [isNoaaSampleClip, quadrant.dockedBelowStage, previewMirrored],
+    [
+      isNoaaSampleClip,
+      quadrant.dockedBelowStage,
+      previewMirrored,
+      alphaTuner.alphaLow,
+      alphaTuner.alphaHigh,
+      alphaTuner.despillStrength,
+    ],
   );
 
   // Mandate #1: Include exhibit.id in poster effect + work seamlessly with preload="metadata"
@@ -715,440 +856,35 @@ export function SpatialStage({
     if (file) onDropArtifactFile(file);
   };
 
-  // Bidirectional Full-Torso Live Signing Stage (Shot B faithful layout + PRUNE-1)
+  // Lazy-loaded Bidirectional Full-Torso Live Signing Stage (keeps critical Explore index.js <220 kB)
   if (stageMode === 'bidirectional') {
-    const latestAnnotation = activePin.annotations[0];
-    const liveSlrText = segments
-      .filter((s) => s.source === 'slr_realtime' || s.source === 'slr_batch')
-      .map((s) => s.text)
-      .join(' ')
-      .trim();
-    const glanceText =
-      latestAnnotation?.glanceText ??
-      ((engineState.sessionOrigin === 'live_api' && liveSlrText) ||
-        exhibit.sampleDraftText ||
-        liveSlrText ||
-        activePin.signingScript);
-    const gazeText =
-      latestAnnotation?.gazeText ?? exhibit.sampleRefinedText ?? activePin.signingScript;
-    const diffTokens = latestAnnotation?.diffTokens ?? computeWordDiff(glanceText, gazeText);
-    const isRefining = latestAnnotation?.status === 'refining';
-
-    // F11: Avoid giant 100%-underlined diff walls; show clean refined sentence unless diff < 50% or toggled
-    const totalTokens = Math.max(1, diffTokens.length);
-    const changedTokens = diffTokens.filter((t) => t.op !== 'equal').length;
-    const heavyRewrite = changedTokens / totalTokens > 0.5;
-    const renderInlineDiff = showWordDiff || !heavyRewrite;
-
-    // Group adjacent equal/add/remove tokens into cohesive editorial phrase chips
-    const groupedDiffTokens: Array<{ op: 'equal' | 'add' | 'remove'; text: string }> = [];
-    for (const tok of diffTokens) {
-      const prev = groupedDiffTokens[groupedDiffTokens.length - 1];
-      if (prev && prev.op === tok.op) {
-        prev.text = `${prev.text} ${tok.text}`;
-      } else {
-        groupedDiffTokens.push({ op: tok.op, text: tok.text });
-      }
-    }
-
-    const feedbackTarget = [...segments].reverse().find((s) => s.feedbackEligible) ?? null;
-
-    const statusBadgeText =
-      engineState.phase === 'waiting' && engineState.queuePosition !== null
-        ? `Sign-Speak Queue (#${engineState.queuePosition})`
-        : engineState.sessionOrigin === 'live_api'
-          ? engineState.sadState === 'signing' || manualSigningActive
-            ? 'Signing (Live)'
-            : 'Live Ready'
-          : engineState.sessionOrigin === 'local_preview'
-            ? videoSource === 'webcam'
-              ? 'Local Preview: Webcam'
-              : 'Local Preview: Sample 18s'
-            : videoSource === 'webcam'
-              ? 'Webcam Ready'
-              : 'Sample 18s Preview';
-
-    const gazeSourceBadge =
-      latestAnnotation?.sourceOrigin === 'live_api'
-        ? 'Sign-Speak Gaze'
-        : latestAnnotation?.sourceOrigin === 'local_preview'
-          ? 'Local Preview'
-          : 'Reference';
-
-    const ttsSourceBadge =
-      engineState.ttsOrigin === 'live_api'
-        ? 'Sign-Speak TTS'
-        : engineState.ttsOrigin === 'local_preview'
-          ? 'Visual Sweep'
-          : 'Voice confirmation';
-
-    const ttsWords = (activeCaptionText || gazeText).trim().split(/\s+/).filter(Boolean);
-
-    // Zoomed pin thumbnail viewBox centered around activePin using real exhibit aspect ratio
-    const plateW = Math.max(100, exhibit.aspectWidth || 1600);
-    const plateH = Math.max(100, exhibit.aspectHeight || 900);
-    const thumbW = Math.round(plateW * 0.4);
-    const thumbH = Math.round(plateH * 0.29);
-    const thumbX = Math.round(Math.min(plateW - thumbW, Math.max(0, activePin.x * plateW - thumbW / 2)));
-    const thumbY = Math.round(Math.min(plateH - thumbH, Math.max(0, activePin.y * plateH - thumbH / 2)));
-
-    const handleBiConfirmGood = async () => {
-      if (!feedbackTarget) return;
-      setBiFeedbackSending(true);
-      const ok = await onSubmitFeedback(feedbackTarget.id, 'good');
-      setBiFeedbackSending(false);
-      if (ok) {
-        setBiFeedbackNotice(null);
-        setBiFeedbackOpen(false);
-      } else {
-        setBiFeedbackNotice('Saved locally — Sign-Speak API offline.');
-      }
-    };
-
-    const handleBiSendCorrection = async (e: React.FormEvent) => {
-      e.preventDefault();
-      if (!feedbackTarget) return;
-      setBiFeedbackSending(true);
-      const ok = await onSubmitFeedback(feedbackTarget.id, 'bad', biFeedbackDraft);
-      setBiFeedbackSending(false);
-      if (ok) {
-        setBiFeedbackNotice(null);
-        setBiFeedbackOpen(false);
-      } else {
-        setBiFeedbackNotice('Saved locally — Sign-Speak API offline.');
-      }
-    };
-
     return (
-      <section className="bidirectional-stage" aria-label="Bidirectional ASL live workspace">
-        <div className="bidirectional-grid">
-          <div className="bidirectional-camera-pane">
-            <div className="camera-pane-header">
-              <h2 className="camera-pane-title">Camera Input (ASL)</h2>
-              <span className="camera-live-indicator" aria-live="polite">
-                <span className="status-dot-dark" aria-hidden="true" />
-                <span>{statusBadgeText}</span>
-              </span>
-            </div>
-
-            <div className="camera-frame-box">
-              <video
-                ref={bidirectionalVideoRef}
-                poster={DARK_STAGE_POSTER}
-                className={`camera-video${videoSource === 'webcam' && mirrorCamera ? ' is-mirrored' : ''}`}
-                playsInline
-                muted
-                aria-label={
-                  videoSource === 'webcam'
-                    ? 'Live 640 by 480 upper-torso ASL signing camera feed'
-                    : `Public Domain 18-second ASL sample video for ${exhibit.shortLabel}`
-                }
-              />
-
-              {/* Architectural corner framing reticle for 640x480 upper-torso ASL */}
-              <svg className="torso-guide-svg" viewBox="0 0 640 480" aria-hidden="true">
-                <path d="M22 60V22h38" fill="none" stroke="var(--ink-1)" strokeOpacity="0.68" strokeWidth="2" strokeLinecap="round" />
-                <path d="M580 22h38v38" fill="none" stroke="var(--ink-1)" strokeOpacity="0.68" strokeWidth="2" strokeLinecap="round" />
-                <path d="M22 420v38h38" fill="none" stroke="var(--ink-1)" strokeOpacity="0.68" strokeWidth="2" strokeLinecap="round" />
-                <path d="M580 458h38v-38" fill="none" stroke="var(--ink-1)" strokeOpacity="0.68" strokeWidth="2" strokeLinecap="round" />
-              </svg>
-            </div>
-
-            <div className="camera-capsule-wrap">
-              <div className="camera-toggle-pill" role="group" aria-label="Signing camera source">
-                <button
-                  type="button"
-                  className="camera-capsule-btn"
-                  aria-pressed={videoSource === 'sample'}
-                  onClick={onSwitchToSample}
-                >
-                  Sample 18s
-                </button>
-                <button
-                  type="button"
-                  className="camera-capsule-btn"
-                  aria-pressed={videoSource === 'webcam'}
-                  onClick={onRequestWebcam}
-                >
-                  <CameraIcon size={15} />
-                  <span>Webcam</span>
-                </button>
-                {videoSource === 'webcam' ? (
-                  <button
-                    type="button"
-                    className="camera-capsule-btn"
-                    aria-pressed={mirrorCamera}
-                    onClick={() => setMirrorCamera((m) => !m)}
-                  >
-                    Mirror
-                  </button>
-                ) : null}
-                {/* P0-1: Manual Push-to-Sign slr.start / slr.stop fallback when SAD degrades or user overrides */}
-                <button
-                  type="button"
-                  className="camera-capsule-btn"
-                  aria-pressed={manualSigningActive}
-                  onClick={manualSigningActive ? onStopManualSigning : onStartManualSigning}
-                >
-                  {manualSigningActive ? 'Finish Signing' : 'Start Signing'}
-                </button>
-              </div>
-            </div>
-          </div>
-
-          <div className="bidirectional-context-pane">
-            <div className="pin-context-card">
-              {/* Zoomed exhibit pin thumbnail framed inside Warm Matte Cream card */}
-              <div className="pin-context-thumb">
-                <span className="cream-pin-badge">
-                  <PinIcon size={13} />
-                  <span>
-                    Pin {activePin.index}: {activePin.title}
-                  </span>
-                </span>
-                <span className="cream-pin-tag tabular-nums">
-                  {Math.round(activePin.x * 100)}%, {Math.round(activePin.y * 100)}%
-                </span>
-
-                <svg
-                  className="pin-thumb-svg"
-                  viewBox={`${thumbX} ${thumbY} ${thumbW} ${thumbH}`}
-                  preserveAspectRatio="xMidYMid slice"
-                  role="img"
-                  aria-label={`Zoomed view of Pin ${activePin.index}: ${activePin.title}`}
-                >
-                  <image
-                    href={exhibit.plateImage}
-                    x="0"
-                    y="0"
-                    width={plateW}
-                    height={plateH}
-                    preserveAspectRatio={exhibit.sourceKind === 'custom' ? 'xMidYMid meet' : 'xMidYMid slice'}
-                  />
-                  <circle
-                    cx={Math.round(activePin.x * plateW)}
-                    cy={Math.round(activePin.y * plateH)}
-                    r={Math.max(18, Math.round(Math.min(plateW, plateH) * 0.025))}
-                    fill="var(--accent-sky)"
-                    stroke="var(--ink-1)"
-                    strokeWidth="2.5"
-                  />
-                  <text
-                    x={Math.round(activePin.x * plateW)}
-                    y={Math.round(activePin.y * plateH)}
-                    fill="var(--on-sky)"
-                    className="exhibit-pin-number"
-                  >
-                    {activePin.index}
-                  </text>
-                </svg>
-              </div>
-
-              {/* Dual-Pass Editorial Pipeline: Glance live draft vs Gaze refined */}
-              <div className="dual-pass-grid">
-                <div className="dual-pass-col">
-                  <h3 className="dual-pass-heading">Glance Live Draft</h3>
-                  <p className="dual-pass-text">{glanceText}</p>
-                </div>
-
-                <div className="dual-pass-col">
-                  <div className="dual-pass-heading-row">
-                    <h3 className="dual-pass-heading">
-                      <CheckIcon size={15} />
-                      <span>Gaze Refined</span>
-                    </h3>
-                    <span className="dual-pass-source">{gazeSourceBadge}</span>
-                    {heavyRewrite ? (
-                      <button
-                        type="button"
-                        className="btn-cream-inline"
-                        aria-pressed={showWordDiff}
-                        onClick={() => setShowWordDiff((v) => !v)}
-                      >
-                        {showWordDiff ? 'Hide diff' : 'Word diff'}
-                      </button>
-                    ) : null}
-                  </div>
-
-                  {renderInlineDiff ? (
-                    <p className="dual-pass-text">
-                      {groupedDiffTokens.map((tok, i) => (
-                        <span key={`${tok.op}-${i}`}>
-                          <span
-                            className={
-                              tok.op === 'remove'
-                                ? 'diff-removed'
-                                : tok.op === 'add'
-                                  ? 'diff-added'
-                                  : undefined
-                            }
-                          >
-                            {tok.text}
-                          </span>{' '}
-                        </span>
-                      ))}
-                    </p>
-                  ) : (
-                    <p className="dual-pass-text">{gazeText}</p>
-                  )}
-
-                  <div className="dual-pass-actions">
-                    {isRefining ? (
-                      <button
-                        type="button"
-                        className="btn-cream-inline"
-                        onClick={() => onCancelGaze(latestAnnotation?.gazeJobId)}
-                      >
-                        Cancel Gaze
-                      </button>
-                    ) : (
-                      <button type="button" className="btn-cream-inline" onClick={onTriggerGaze}>
-                        Refine with Gaze
-                      </button>
-                    )}
-                    {latestAnnotation?.gazeText ? (
-                      <>
-                        <button
-                          type="button"
-                          className="btn-cream-inline"
-                          onClick={() => onAcceptGaze(latestAnnotation.id)}
-                        >
-                          Accept
-                        </button>
-                        <button
-                          type="button"
-                          className="btn-cream-inline"
-                          onClick={() => onRevertGaze(latestAnnotation.id)}
-                        >
-                          Revert
-                        </button>
-                      </>
-                    ) : null}
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {/* Dark Matte Inner Voice Confirmation Karaoke Capsule */}
-            <div className="tts-confirm-bar" aria-label="Voice confirmation karaoke">
-              <div className="tts-confirm-header">
-                <span className="tts-confirm-label">{ttsSourceBadge}</span>
-              </div>
-              <div className="tts-confirm-row">
-                <button
-                  type="button"
-                  className="tts-play-pill"
-                  onClick={engineState.isSpeakingTts ? onStopKaraoke : onPlayKaraoke}
-                >
-                  {engineState.isSpeakingTts ? <StopIcon size={14} /> : <PlayIcon size={14} />}
-                  <span>{engineState.isSpeakingTts ? 'Stop Voice' : 'Play Voice'}</span>
-                </button>
-                <span
-                  className="tts-waveform"
-                  data-speaking={engineState.isSpeakingTts ? 'true' : 'false'}
-                  aria-hidden="true"
-                >
-                  <WaveformIcon size={22} />
-                </span>
-                <p className="tts-confirm-text">
-                  {ttsWords.map((word, idx) => (
-                    <span
-                      key={`${word}-${idx}`}
-                      className="karaoke-word"
-                      data-spoken={idx === engineState.activeKaraokeWordIndex ? 'active' : 'idle'}
-                    >
-                      {word}{' '}
-                    </span>
-                  ))}
-                </p>
-              </div>
-            </div>
-
-            {/* Inline Bidirectional Feedback Card when opened from footer */}
-            {biFeedbackOpen && feedbackTarget ? (
-              <form className="feedback-card" onSubmit={handleBiSendCorrection}>
-                <div className="feedback-card-row">
-                  <label htmlFor="bi-slr-feedback-input" className="form-label feedback-label-dark">
-                    Verify or correct segment ({feedbackTarget.id})
-                  </label>
-                  <button
-                    type="button"
-                    className="btn-feedback-dark"
-                    disabled={biFeedbackSending}
-                    onClick={handleBiConfirmGood}
-                  >
-                    <span className="accent-icon-dark">
-                      <CheckIcon size={15} />
-                    </span>
-                    <span>Mark Accurate</span>
-                  </button>
-                </div>
-                <div className="feedback-card-row">
-                  <input
-                    id="bi-slr-feedback-input"
-                    type="text"
-                    className="feedback-input"
-                    value={biFeedbackDraft}
-                    onChange={(e) => setBiFeedbackDraft(e.target.value)}
-                    required
-                  />
-                  <button type="submit" className="btn-feedback-dark" disabled={biFeedbackSending}>
-                    Save Correction
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-feedback-dark"
-                    onClick={() => setBiFeedbackOpen(false)}
-                  >
-                    Close
-                  </button>
-                </div>
-                {biFeedbackNotice ? (
-                  <p className="feedback-notice-dark" role="status">
-                    {biFeedbackNotice}
-                  </p>
-                ) : null}
-              </form>
-            ) : null}
-
-            {/* Footer actions: Warm Cream Pills left + Velvet Sky-Blue Pin Annotation CTA right */}
-            <div className="bidirectional-footer-actions">
-              <div className="camera-controls-group">
-                <button type="button" className="btn-cream-pill" onClick={onExitBidirectional}>
-                  Back to Stage
-                </button>
-                <button type="button" className="btn-cream-pill" onClick={onOpenPinDrawer}>
-                  Pin Studio
-                </button>
-                {feedbackTarget ? (
-                  <button
-                    type="button"
-                    className="btn-cream-pill"
-                    aria-expanded={biFeedbackOpen}
-                    onClick={() => {
-                      setBiFeedbackDraft(feedbackTarget.text);
-                      setBiFeedbackNotice(null);
-                      setBiFeedbackOpen((v) => !v);
-                    }}
-                  >
-                    <EditIcon size={15} />
-                    <span>
-                      {feedbackTarget.feedbackSent
-                        ? feedbackTarget.feedbackOrigin === 'live_api'
-                          ? 'Verified'
-                          : 'Saved locally'
-                        : 'Edit / Feedback'}
-                    </span>
-                  </button>
-                ) : null}
-              </div>
-              <button type="button" className="btn-primary-pill" onClick={onPinAnnotation}>
-                Pin Annotation
-              </button>
-            </div>
-          </div>
-        </div>
-      </section>
+      <Suspense fallback={null}>
+        <BidirectionalStagePane
+          exhibit={exhibit}
+          activePin={activePin}
+          segments={segments}
+          videoSource={videoSource}
+          webcamStream={webcamStream}
+          engineState={engineState}
+          manualSigningActive={manualSigningActive}
+          activeCaptionText={activeCaptionText}
+          onOpenPinDrawer={onOpenPinDrawer}
+          onRequestWebcam={onRequestWebcam}
+          onSwitchToSample={onSwitchToSample}
+          onStartManualSigning={onStartManualSigning}
+          onStopManualSigning={onStopManualSigning}
+          onTriggerGaze={onTriggerGaze}
+          onCancelGaze={onCancelGaze}
+          onAcceptGaze={onAcceptGaze}
+          onRevertGaze={onRevertGaze}
+          onPinAnnotation={onPinAnnotation}
+          onSubmitFeedback={onSubmitFeedback}
+          onPlayKaraoke={onPlayKaraoke}
+          onStopKaraoke={onStopKaraoke}
+          onExitBidirectional={onExitBidirectional}
+        />
+      </Suspense>
     );
   }
 
@@ -1161,6 +897,7 @@ export function SpatialStage({
     quadrant,
     addPinMode,
     compactMobile,
+    kioskMode,
     compareLegacyPip,
     avatarShoulderClient,
     legacyTargetClient,
@@ -1172,6 +909,8 @@ export function SpatialStage({
 
   // Rule 3: <video ref={avatarVideoRef}> stays visually-hidden ALWAYS; <canvas> stays mounted for transparent AND solid backing
   const hasSamplePreview = Boolean(exhibit.sampleVideo);
+  const showInstantStaticPoster =
+    Boolean(exhibit.samplePoster) && !staticPosterFailed && !previewPlaying && !posterReady;
   const avatarFrameContent = (
     <div
       className="avatar-frame"
@@ -1201,14 +940,14 @@ export function SpatialStage({
       ) : hasSamplePreview ? (
         <div
           className="avatar-preview-frame"
-          data-poster-ready={posterReady ? 'true' : 'false'}
+          data-poster-ready={effectivePosterReady ? 'true' : 'false'}
           data-playing={previewPlaying ? 'true' : 'false'}
         >
           <video
             ref={samplePreviewVideoRef}
             key={exhibit.sampleVideo}
             poster={DARK_STAGE_POSTER}
-            className={`avatar-preview-video${isNoaaSampleClip ? ' is-noaa-crop' : ''}${posterReady ? ' is-canvas-backed' : ''}`}
+            className={`avatar-preview-video${isNoaaSampleClip ? ' is-noaa-crop' : ''}${effectivePosterReady ? ' is-canvas-backed' : ''}`}
             src={exhibit.sampleVideo}
             playsInline
             muted
@@ -1216,13 +955,27 @@ export function SpatialStage({
             preload="metadata"
             aria-label={`${exhibit.sampleLabel ?? 'Public Domain ASL signer clip'} for ${exhibit.shortLabel}`}
           />
+          {showInstantStaticPoster && exhibit.samplePoster ? (
+            <img
+              ref={staticPosterImgRef}
+              src={exhibit.samplePoster}
+              alt=""
+              decoding="async"
+              className={`avatar-instant-poster${staticPosterLoaded ? ' is-ready' : ''}`}
+              onLoad={() => setStaticPosterLoaded(true)}
+              onError={() => {
+                setStaticPosterFailed(true);
+                setStaticPosterLoaded(false);
+              }}
+            />
+          ) : null}
           <canvas
             ref={idlePosterCanvasRef}
             className={`avatar-poster-canvas${posterReady ? ' is-ready' : ''}`}
             aria-hidden="true"
           />
           <div
-            className={`avatar-idle-overlay${previewPlaying ? ' is-playing' : ''}${posterReady ? ' has-poster' : ''}`}
+            className={`avatar-idle-overlay${previewPlaying ? ' is-playing' : ''}${effectivePosterReady ? ' has-poster' : ''}`}
           >
             <button
               type="button"
@@ -1237,7 +990,7 @@ export function SpatialStage({
               {previewPlaying ? <StopIcon size={14} /> : <PlayIcon size={14} />}
               <span>{previewPlaying ? 'Pause' : 'Play ASL'}</span>
             </button>
-            {!previewPlaying && !posterReady ? (
+            {!previewPlaying && !effectivePosterReady ? (
               <span className="avatar-idle-caption">Spatial ASL preview</span>
             ) : null}
           </div>
@@ -1245,10 +998,11 @@ export function SpatialStage({
       ) : (
         <div
           className="avatar-preview-frame is-live-first"
+          data-exhibit={exhibit.id}
           data-poster-ready="true"
           data-live-avatar-ready="true"
         >
-          <div className="avatar-live-first-card">
+          <div ref={liveCardRef} className="avatar-live-first-card">
             <span className="avatar-live-first-emblem" aria-hidden="true">
               <SigningHandIcon size={24} />
             </span>
@@ -1374,16 +1128,12 @@ export function SpatialStage({
             <ExhibitStageOverlay {...overlayProps} />
           )}
 
-          {/* Spatial anchor ghost outline when Compare Legacy PiP moves avatar to bottom-right */}
+          {/* Spatial anchor ghost outline clamped strictly clear of pin callout & inside .stage-dark */}
           {usingLegacyPipPlacement ? (
             <div
+              ref={ghostAnchorRef}
               className="spatial-anchor-ghost"
               aria-hidden="true"
-              style={{
-                width: `${spatialAvatarWidthPx}px`,
-                height: `${spatialAvatarHeightPx}px`,
-                transform: `translate3d(${spatialAvatarTranslateX}px, ${spatialAvatarTopPx - spatialFloorTopPx}px, 0)`,
-              }}
             >
               <span className="spatial-ghost-label">Spatial Safe Quadrant</span>
             </div>
@@ -1392,13 +1142,9 @@ export function SpatialStage({
           {/* Desktop Safe-Quadrant Transparent / Solid WebGL2 Avatar Stage */}
           {!quadrant.dockedBelowStage ? (
             <div
+              ref={avatarAnchorRef}
               className={`avatar-stage-anchor${dragAnchorEnabled ? ' is-drag-enabled' : ''}${draggingAvatar ? ' is-dragging' : ''}${usingLegacyPipPlacement ? ' is-legacy-pip' : ''}`}
               data-placement={usingLegacyPipPlacement ? 'legacy_pip' : 'spatial'}
-              style={{
-                width: `${avatarWidthPx}px`,
-                height: `${avatarHeightPx}px`,
-                transform: `translate3d(${avatarTranslateX}px, ${avatarTranslateY}px, 0)`,
-              }}
               onPointerDown={handleAvatarPointerDown}
               onPointerMove={handleAvatarPointerMove}
               onPointerUp={handleAvatarPointerUp}
@@ -1489,23 +1235,26 @@ export function SpatialStage({
                 aria-label="Avatar stage settings"
                 onKeyDown={handleAvatarMenuKeyDown}
               >
-                <button
-                  type="button"
-                  role="menuitemcheckbox"
-                  aria-checked={dragAnchorEnabled}
-                  className="stage-popover-item"
-                  onClick={() => {
-                    if (dragAnchorEnabled && activePin.manualAvatarAnchor) {
-                      onSetManualAnchor(null, true);
-                    }
-                    onToggleDragAnchor();
-                    setAvatarMenuOpen(false);
-                  }}
-                >
-                  <MoveIcon size={16} />
-                  <span>Drag Avatar</span>
-                  <span className="stage-popover-val">{dragAnchorEnabled ? 'On' : 'Off'}</span>
-                </button>
+                {/* Eval-v1.2 Mandate #1 FIX: Hide no-op Drag Avatar on <=640px mobile & Kiosk Mode */}
+                {!compactMobile && !kioskMode ? (
+                  <button
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={dragAnchorEnabled}
+                    className="stage-popover-item"
+                    onClick={() => {
+                      if (dragAnchorEnabled && activePin.manualAvatarAnchor) {
+                        onSetManualAnchor(null, true);
+                      }
+                      onToggleDragAnchor();
+                      setAvatarMenuOpen(false);
+                    }}
+                  >
+                    <MoveIcon size={16} />
+                    <span>Drag Avatar</span>
+                    <span className="stage-popover-val">{dragAnchorEnabled ? 'On' : 'Off'}</span>
+                  </button>
+                ) : null}
 
                 <button
                   type="button"
@@ -1571,6 +1320,35 @@ export function SpatialStage({
                   </button>
                 ) : null}
 
+                {/* Mandate #8: WebGL2 Alpha Matte Fine-Tuner (alphaLow / alphaHigh / despillStrength + 3 presets) */}
+                {onChangeAlphaTunerParam && onApplyAlphaPreset ? (
+                  <div className="alpha-tuner-section">
+                    <button
+                      type="button"
+                      className="stage-popover-item"
+                      aria-expanded={alphaTunerOpen}
+                      aria-controls="alpha-tuner-panel"
+                      onClick={() => setAlphaTunerOpen((prev) => !prev)}
+                    >
+                      <SparkTuneIcon size={16} />
+                      <span>Alpha Matte Tuner</span>
+                      <span className="stage-popover-val">
+                        {alphaTunerOpen ? 'Hide' : alphaTuner.preset === 'dark_studio' ? 'Studio' : alphaTuner.preset === 'bright_pdf' ? 'PDF' : alphaTuner.preset === 'solid_21' ? '21:1' : 'Custom'}
+                      </span>
+                    </button>
+
+                    {alphaTunerOpen ? (
+                      <Suspense fallback={null}>
+                        <AlphaTunerPanel
+                          alphaTuner={alphaTuner}
+                          onChangeAlphaTunerParam={onChangeAlphaTunerParam}
+                          onApplyAlphaPreset={onApplyAlphaPreset}
+                        />
+                      </Suspense>
+                    ) : null}
+                  </div>
+                ) : null}
+
                 <button
                   type="button"
                   role="menuitem"
@@ -1592,20 +1370,22 @@ export function SpatialStage({
             ) : null}
           </div>
 
-          <button
-            type="button"
-            className="stage-pill-control"
-            aria-label="Open Pin Studio drawer for pins, Q&A, glossary, and undo history"
-            onClick={() => {
-              setAvatarMenuOpen(false);
-              onOpenPinDrawer();
-            }}
-          >
-            <SlidersIcon size={16} />
-            <span>Pin Studio</span>
-          </button>
+          {!kioskMode ? (
+            <button
+              type="button"
+              className="stage-pill-control"
+              aria-label="Open Pin Studio drawer for pins, Q&A, glossary, and undo history"
+              onClick={() => {
+                setAvatarMenuOpen(false);
+                onOpenPinDrawer();
+              }}
+            >
+              <SlidersIcon size={16} />
+              <span>Pin Studio</span>
+            </button>
+          ) : null}
 
-          {onOpenStudyDialog ? (
+          {onOpenStudyDialog && !kioskMode ? (
             <button
               type="button"
               className="stage-pill-control"

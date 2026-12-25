@@ -1,4 +1,3 @@
-import { generateStandaloneHtmlBundle } from '../engine/bundle-exporter';
 import type { BundleExportPayload } from '../engine/types';
 import type {
   AttentionComparatorMetrics,
@@ -8,6 +7,7 @@ import type {
   PinThreadMessage,
   SpatialPin,
   StudyFlashcard,
+  StudyProgressSnapshot,
   StudyQuizQuestion,
   ThreadAuthorRole,
   ThreadSourceModality,
@@ -278,15 +278,23 @@ export interface DeckStoreLike {
     exhibit: ExhibitAsset,
     threads?: readonly PinThreadMessage[],
   ) => string;
+  serializeDeckFileV2Async?: (
+    exhibit: ExhibitAsset,
+    threads?: readonly PinThreadMessage[],
+  ) => Promise<string>;
   parseAndValidateDeckFileV2?: (rawJson: string) => ParsedDeckFileResultLike;
+  parseAndValidateDeckFileV2Async?: (rawJson: string) => Promise<ParsedDeckFileResultLike>;
 }
 
 export interface StudyEngineLike {
   buildPinQuizQuestions?: (exhibit: ExhibitAsset) => readonly StudyQuizQuestion[];
   buildGlossaryFlashcards?: (exhibit: ExhibitAsset) => readonly StudyFlashcard[];
+  buildGlossaryFlashcardsAsync?: (exhibit: ExhibitAsset) => Promise<readonly StudyFlashcard[]>;
   evaluatePinAttempt?: (expectedPinId: string, chosenPinId: string) => {
     readonly correct: boolean;
   };
+  loadProgress?: (exhibitId: string) => Promise<StudyProgressSnapshot>;
+  saveProgress?: (snapshot: StudyProgressSnapshot) => Promise<void>;
 }
 
 export interface SightlineV2Engines {
@@ -297,17 +305,20 @@ export interface SightlineV2Engines {
   readonly extractAutoPinsFromSvg: (
     sanitizedSvg: string,
     title?: string,
-  ) => AutoPinExtractionResult;
+  ) => AutoPinExtractionResult | Promise<AutoPinExtractionResult>;
   readonly extractAutoPinsFromCanvas: (
     canvas: HTMLCanvasElement,
     title?: string,
-  ) => AutoPinExtractionResult;
+  ) => AutoPinExtractionResult | Promise<AutoPinExtractionResult>;
   readonly createTourController: (hooks: TourControllerHooks) => TourControllerLike;
   readonly deckStore: DeckStoreLike;
   readonly computeAttentionSplitMetrics: (
     input: AttentionComparatorInput,
   ) => AttentionComparatorMetrics;
   readonly generateInteractiveHtmlBundle: (payload: InteractiveBundleExportPayload) => string;
+  readonly generateInteractiveHtmlBundleAsync?: (
+    payload: InteractiveBundleExportPayload,
+  ) => Promise<string>;
   readonly studyEngine?: StudyEngineLike;
 }
 
@@ -375,6 +386,70 @@ export function exhibitToCloudPayload(exhibit: ExhibitAsset): CloudDeckPayloadLi
       })),
     })),
   };
+}
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+let cachedFullHtmlGenerator: ((payload: InteractiveBundleExportPayload) => string) | null = null;
+
+/**
+ * Dynamically loads bundle-exporter.ts only when HTML export is invoked, keeping the
+ * 32 KB exporter completely out of the initial index.js critical bundle.
+ */
+export async function loadInteractiveHtmlBundleGenerator(): Promise<
+  (payload: InteractiveBundleExportPayload) => string
+> {
+  if (cachedFullHtmlGenerator) return cachedFullHtmlGenerator;
+  const mod = await import('../engine/bundle-exporter');
+  cachedFullHtmlGenerator = mod.generateStandaloneHtmlBundle;
+  return cachedFullHtmlGenerator;
+}
+
+function generateLightweightFallbackHtmlBundle(payload: InteractiveBundleExportPayload): string {
+  if (cachedFullHtmlGenerator) {
+    return cachedFullHtmlGenerator(payload);
+  }
+  const safeImg =
+    payload.diagramDataUrl && /^data:image\//i.test(payload.diagramDataUrl)
+      ? `<img src="${escapeHtml(payload.diagramDataUrl)}" alt="${escapeHtml(payload.exhibitAlt ?? payload.exhibitTitle)}" />`
+      : '';
+  const pinItems = payload.pins
+    .map(
+      (pin) =>
+        `<li><h3>${escapeHtml(pin.title)}</h3><p>${escapeHtml(pin.explanation)}</p></li>`,
+    )
+    .join('');
+  const translationSections = (payload.translations ?? [])
+    .map((tr) => {
+      const items = tr.pinSummaries
+        .map(
+          (item) =>
+            `<li><strong>${escapeHtml(item.title)}:</strong> ${escapeHtml(item.text)}</li>`,
+        )
+        .join('');
+      return `<section lang="${escapeHtml(tr.languageCode)}"><h2>${escapeHtml(tr.languageLabel)}</h2><ol>${items}</ol></section>`;
+    })
+    .join('');
+
+  return [
+    '<!DOCTYPE html>',
+    `<html lang="${escapeHtml(payload.languageCode || 'en')}">`,
+    `<head><meta charset="utf-8" /><title>${escapeHtml(payload.exhibitTitle)}</title></head>`,
+    '<body>',
+    '<a href="#main">Skip to main content</a>',
+    `<main id="main"><h1>${escapeHtml(payload.exhibitTitle)}</h1>`,
+    safeImg,
+    `<ol>${pinItems}</ol>`,
+    translationSections,
+    `<p>${escapeHtml(payload.attribution ?? '')}</p>`,
+    '</main></body></html>',
+  ].join('');
 }
 
 function createNoopAutoPinResult(strategy: AutoPinSourceKind): AutoPinExtractionResult {
@@ -536,7 +611,11 @@ const defaultV2Engines: SightlineV2Engines = {
   createTourController: createNoopTourController,
   deckStore: {},
   computeAttentionSplitMetrics: computeMinimalAttentionMetrics,
-  generateInteractiveHtmlBundle: (payload) => generateStandaloneHtmlBundle(payload),
+  generateInteractiveHtmlBundle: generateLightweightFallbackHtmlBundle,
+  generateInteractiveHtmlBundleAsync: async (payload) => {
+    const gen = await loadInteractiveHtmlBundleGenerator();
+    return gen(payload);
+  },
   studyEngine: undefined,
 };
 

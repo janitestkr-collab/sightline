@@ -14,6 +14,9 @@ import {
   triggerFileDownload,
   writeSessionByokKey,
 } from './engine-bridge';
+import { useKioskSlice } from './kiosk-slice';
+import { useModalSlice } from './modal-slice';
+import { useStudySlice } from './study-slice';
 import {
   getV2Engines,
   type AutoPinnedSpot,
@@ -22,6 +25,8 @@ import {
   type TourProgressTick,
 } from './v2-engine-registry';
 import type {
+  AlphaMattePresetId,
+  AlphaTunerParams,
   AvatarAnchor,
   AvatarPlacementMode,
   AvatarSubjectId,
@@ -31,7 +36,6 @@ import type {
   ExhibitAsset,
   GuardrailResult,
   NoticeBannerState,
-  PendingAutoPinReview,
   PinAnnotation,
   PinThreadMessage,
   SlgBackingMode,
@@ -46,6 +50,15 @@ import type {
   UsageSummary,
   VideoSourceMode,
 } from './types';
+
+export const ALPHA_MATTE_PRESETS: Record<
+  AlphaMattePresetId,
+  { alphaLow: number; alphaHigh: number; despillStrength: number; backing: SlgBackingMode }
+> = {
+  dark_studio: { alphaLow: 0.06, alphaHigh: 0.94, despillStrength: 0.25, backing: 'transparent' },
+  bright_pdf: { alphaLow: 0.14, alphaHigh: 0.88, despillStrength: 0.48, backing: 'transparent' },
+  solid_21: { alphaLow: 0.08, alphaHigh: 0.92, despillStrength: 0.15, backing: 'solid' },
+};
 
 const CUSTOM_EXHIBITS_STORAGE_KEY = 'sightline.customExhibits.v1';
 const DECK_ID_QUERY_RE = /^deck_[a-z0-9]{10,24}$/;
@@ -342,6 +355,12 @@ export function useWorkspaceStore() {
   const [avatarSubject, setAvatarSubject] = useState<AvatarSubjectId>('v2-subject-1');
   const [avatarScale, setAvatarScale] = useState<number>(1.0);
   const [slgBacking, setSlgBacking] = useState<SlgBackingMode>('transparent');
+  const [alphaTuner, setAlphaTuner] = useState<AlphaTunerParams>({
+    alphaLow: ALPHA_MATTE_PRESETS.dark_studio.alphaLow,
+    alphaHigh: ALPHA_MATTE_PRESETS.dark_studio.alphaHigh,
+    despillStrength: ALPHA_MATTE_PRESETS.dark_studio.despillStrength,
+    preset: 'dark_studio',
+  });
   const [compareLegacyPip, setCompareLegacyPip] = useState<boolean>(false);
   const [avatarPlacementMode, setAvatarPlacementMode] = useState<AvatarPlacementMode>('spatial');
   const [dragAnchorEnabled, setDragAnchorEnabled] = useState<boolean>(false);
@@ -353,22 +372,43 @@ export function useWorkspaceStore() {
   const [publishingCloud, setPublishingCloud] = useState<boolean>(false);
   const [lastShareUrl, setLastShareUrl] = useState<string | null>(null);
 
-  // Drawers, Dialogs & Deaf Study / Review Surfaces
-  const [pinDrawerOpen, setPinDrawerOpen] = useState<boolean>(false);
-  const [pinDrawerTab, setPinDrawerTab] = useState<'edit' | 'qa'>('edit');
-  const [studyDialogOpen, setStudyDialogOpen] = useState<boolean>(false);
-  const [pendingAutoPinReview, setPendingAutoPinReview] = useState<PendingAutoPinReview | null>(null);
+  // Extracted Modular Slices (Mandate #4: single-open modal exclusivity, persisted Study Mode, Kiosk Mode)
+  const modal = useModalSlice();
+  const study = useStudySlice(activeExhibitId);
+  const {
+    activeModal,
+    pinDrawerOpen,
+    pinDrawerTab,
+    studyDialogOpen,
+    byokOpen,
+    consentOpen,
+    qrModalOpen,
+    commandPaletteOpen,
+    receiptModalOpen,
+    pendingAutoPinReview,
+    sessionReceipt,
+    timerRegistry,
+    clearTransientTimers,
+    openModal,
+    closeModal,
+    openPinDrawer,
+    setPinDrawerOpen,
+    setPinDrawerTab,
+    setStudyDialogOpen,
+    setByokOpen,
+    setConsentOpen,
+    openQrModal,
+    openCommandPalette,
+    openAutoPinReview,
+    openSessionReceipt,
+  } = modal;
+
   const [pdfThumbnailsByExhibit, setPdfThumbnailsByExhibit] = useState<
     Record<string, Record<number, string>>
   >({});
-  const [previewPlaybackRate, setPreviewPlaybackRate] = useState<number>(1);
-  const [previewMirrored, setPreviewMirrored] = useState<boolean>(false);
-  const [previewLoop, setPreviewLoop] = useState<boolean>(true);
   const [noticeBanner, setNoticeBanner] = useState<NoticeBannerState | null>(null);
-  const [consentOpen, setConsentOpen] = useState<boolean>(false);
   const [biometricConsented, setBiometricConsented] = useState<boolean>(false);
   const [pendingConsentAction, setPendingConsentAction] = useState<(() => void) | null>(null);
-  const [byokOpen, setByokOpen] = useState<boolean>(false);
   const [byokKey, setByokKeyState] = useState<string | null>(() => readSessionByokKey());
   const [replyTrayOpen, setReplyTrayOpen] = useState<boolean>(false);
   const [hearingReplyDraft, setHearingReplyDraft] = useState<string>('');
@@ -425,11 +465,6 @@ export function useWorkspaceStore() {
 
   const dismissNoticeBanner = useCallback(() => {
     setNoticeBanner(null);
-  }, []);
-
-  const openPinDrawer = useCallback((tab: 'edit' | 'qa' = 'edit') => {
-    setPinDrawerTab(tab);
-    setPinDrawerOpen(true);
   }, []);
 
   const exhibitsRef = useRef(exhibits);
@@ -500,19 +535,20 @@ export function useWorkspaceStore() {
     return formatGlossaryHint(merged, 450);
   }, [activeExhibit, activePin]);
 
-  // Cleanup debounce timers and local media streams on unmount
+  // Cleanup centralized transient timers and local media streams on unmount
   useEffect(() => {
     return () => {
       if (pinRenderTimerRef.current) clearTimeout(pinRenderTimerRef.current);
       if (undoBurstTimerRef.current) clearTimeout(undoBurstTimerRef.current);
       if (glossaryClearTimerRef.current) clearTimeout(glossaryClearTimerRef.current);
       if (idbPersistTimerRef.current) clearTimeout(idbPersistTimerRef.current);
+      clearTransientTimers();
       tourControllerRef.current?.dispose();
       tourControllerRef.current = null;
       webcamStreamRef.current?.getTracks().forEach((t) => t.stop());
       micStreamRef.current?.getTracks().forEach((t) => t.stop());
     };
-  }, []);
+  }, [clearTransientTimers]);
 
   // Hydrate IndexedDB autosaved custom exhibits, built-in patches, and optional /?deck=<id> cloud link on mount
   useEffect(() => {
@@ -886,6 +922,11 @@ export function useWorkspaceStore() {
         clearTimeout(pinRenderTimerRef.current);
         pinRenderTimerRef.current = null;
       }
+      if (glossaryClearTimerRef.current) {
+        clearTimeout(glossaryClearTimerRef.current);
+        glossaryClearTimerRef.current = null;
+      }
+      clearTransientTimers();
       tourControllerRef.current?.stop();
       setActiveGlossaryTerm(null);
       setActiveExhibitId(target.id);
@@ -899,7 +940,7 @@ export function useWorkspaceStore() {
       setEngineState((prev) => ({ ...prev, segments: [], activeKaraokeWordIndex: -1 }));
       setPoliteAnnouncement(`Switched to ${target.title}.`);
     },
-    [exhibits],
+    [exhibits, clearTransientTimers],
   );
 
   // Pin selection: allow live SLG barge-in on admitted | active with 350ms debounce & no double slg.cancel
@@ -953,9 +994,19 @@ export function useWorkspaceStore() {
     [activeExhibit.pins, activePin.id, selectPin],
   );
 
-  // Keyboard shortcuts: Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z, P (play/pause Guided Tour), and ArrowLeft/ArrowRight pin cycling
+  // Keyboard shortcuts: Ctrl/Cmd+K (Command Palette), Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z, P (Guided Tour), ArrowLeft/Right pin cycling
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        if (activeModal === 'command') {
+          closeModal('command');
+        } else {
+          openCommandPalette();
+        }
+        return;
+      }
+
       const targetEl = e.target as HTMLElement | null;
       const tag = targetEl?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || targetEl?.isContentEditable) {
@@ -970,7 +1021,7 @@ export function useWorkspaceStore() {
       }
 
       if (e.metaKey || e.ctrlKey || e.altKey) return;
-      if (pinDrawerOpen || consentOpen || byokOpen || studyDialogOpen || Boolean(pendingAutoPinReview)) return;
+      if (activeModal !== 'none') return;
       if (targetEl?.closest('[role="tablist"], [role="menu"], dialog[open]')) return;
 
       if (e.key.toLowerCase() === 'p' && stageModeRef.current === 'explore') {
@@ -990,7 +1041,7 @@ export function useWorkspaceStore() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [undo, redo, cyclePin, pinDrawerOpen, consentOpen, byokOpen, studyDialogOpen, pendingAutoPinReview]);
+  }, [undo, redo, cyclePin, activeModal, openCommandPalette, closeModal]);
 
   // Pin CRUD operations (with debounced Undo bursts for rapid typing)
   const createPinAt = useCallback(
@@ -1205,7 +1256,7 @@ export function useWorkspaceStore() {
             }
           } else if (loaded.kind === 'svg' && loaded.sanitizedSvg) {
             strategy = 'auto_svg';
-            const auto = v2.extractAutoPinsFromSvg(loaded.sanitizedSvg, loaded.title);
+            const auto = await v2.extractAutoPinsFromSvg(loaded.sanitizedSvg, loaded.title);
             autoPins = autoSpotsToSpatialPins(auto.pins);
             autoGlossaryTerms = [...auto.glossaryTerms];
             if (auto.extractedText) {
@@ -1215,7 +1266,7 @@ export function useWorkspaceStore() {
             strategy = 'auto_raster';
             const canvas = await renderDataUrlToOffscreenCanvas(loaded.dataUrl);
             if (canvas) {
-              const auto = v2.extractAutoPinsFromCanvas(canvas, loaded.title);
+              const auto = await v2.extractAutoPinsFromCanvas(canvas, loaded.title);
               autoPins = autoSpotsToSpatialPins(auto.pins);
               autoGlossaryTerms = [...auto.glossaryTerms];
             }
@@ -1275,7 +1326,7 @@ export function useWorkspaceStore() {
 
         commitExhibitMutation((prev) => [...prev, newExhibit], newExhibit.id, finalPins[0]!.id);
         if (autoPins.length > 0) {
-          setPendingAutoPinReview({
+          openAutoPinReview({
             exhibitId: newExhibit.id,
             exhibitTitle: newExhibit.title,
             strategy,
@@ -1313,15 +1364,15 @@ export function useWorkspaceStore() {
         targetId,
         nextPins[0]!.id,
       );
-      setPendingAutoPinReview(null);
+      openAutoPinReview(null);
       setPoliteAnnouncement(`Applied ${nextPins.length} reviewed spatial pins.`);
     },
-    [pendingAutoPinReview, commitExhibitMutation],
+    [pendingAutoPinReview, commitExhibitMutation, openAutoPinReview],
   );
 
   const dismissAutoPinReview = useCallback(() => {
-    setPendingAutoPinReview(null);
-  }, []);
+    openAutoPinReview(null);
+  }, [openAutoPinReview]);
 
   const reextractAutoPins = useCallback(async () => {
     if (activeExhibit.sourceKind !== 'custom') return;
@@ -1343,12 +1394,12 @@ export function useWorkspaceStore() {
       } else {
         const svg = sanitizedSvgRef.current.get(activeExhibit.id);
         if (svg) {
-          const auto = v2.extractAutoPinsFromSvg(svg, activeExhibit.title);
+          const auto = await v2.extractAutoPinsFromSvg(svg, activeExhibit.title);
           autoPins = autoSpotsToSpatialPins(auto.pins);
         } else {
           const canvas = await renderDataUrlToOffscreenCanvas(activeExhibit.plateImage);
           if (canvas) {
-            const auto = v2.extractAutoPinsFromCanvas(canvas, activeExhibit.title);
+            const auto = await v2.extractAutoPinsFromCanvas(canvas, activeExhibit.title);
             autoPins = autoSpotsToSpatialPins(auto.pins);
           }
         }
@@ -1525,9 +1576,8 @@ export function useWorkspaceStore() {
           asrHint: activeGlossaryHint,
           initialScript: activePin.signingScript,
           videoSource: source,
-          sampleVideoUrl:
-            activeExhibit.sampleVideo ??
-            (targetMode === 'bidirectional' ? BUILTIN_EXHIBITS[0]!.sampleVideo : undefined),
+          // Eval-v1.2 Mandate #1 FIX: NEVER fall back to NOAA lightning clip on JWST/DNA/custom exhibits
+          sampleVideoUrl: activeExhibit.sampleVideo,
           sampleVideoCrop: activeExhibit.sampleVideo?.includes('noaa-lightning-asl') ? 'noaa' : 'center',
           webcamStream:
             targetMode === 'bidirectional' && source === 'webcam' ? webcamStreamRef.current : null,
@@ -2324,9 +2374,11 @@ export function useWorkspaceStore() {
     }
   }, [guardrail, activeExhibit, showNoticeBanner]);
 
-  const exportActiveDeckJson = useCallback(() => {
+  const exportActiveDeckJson = useCallback(async () => {
     const deckStore = getV2Engines().deckStore;
-    const raw = deckStore.serializeDeckFileV2?.(activeExhibit, activeExhibit.threads ?? []);
+    const raw = deckStore.serializeDeckFileV2Async
+      ? await deckStore.serializeDeckFileV2Async(activeExhibit, activeExhibit.threads ?? [])
+      : deckStore.serializeDeckFileV2?.(activeExhibit, activeExhibit.threads ?? []);
     if (!raw) return;
     const slug = activeExhibit.id.replace(/[^a-z0-9-]+/gi, '-').toLowerCase();
     triggerFileDownload(
@@ -2340,7 +2392,10 @@ export function useWorkspaceStore() {
     async (file: File): Promise<boolean> => {
       try {
         const raw = await file.text();
-        const parsed = getV2Engines().deckStore.parseAndValidateDeckFileV2?.(raw);
+        const deckStore = getV2Engines().deckStore;
+        const parsed = deckStore.parseAndValidateDeckFileV2Async
+          ? await deckStore.parseAndValidateDeckFileV2Async(raw)
+          : deckStore.parseAndValidateDeckFileV2?.(raw);
         if (!parsed || !parsed.ok || !parsed.deck) {
           const msg = parsed?.error ?? 'Could not import deck JSON file.';
           setAssertiveAnnouncement(msg);
@@ -2486,6 +2541,68 @@ export function useWorkspaceStore() {
 
   const setTourHoverFocusPaused = useCallback((paused: boolean) => {
     tourControllerRef.current?.setHoverFocusPaused(paused);
+  }, []);
+
+  const startKioskTourLoop = useCallback(() => {
+    const ctrl = tourControllerRef.current;
+    if (!ctrl || activeExhibit.pins.length === 0) return;
+    ctrl.play(0);
+  }, [activeExhibit.pins.length]);
+
+  const stopKioskTour = useCallback(() => {
+    tourControllerRef.current?.stop();
+  }, []);
+
+  const closeAllModals = useCallback(() => {
+    closeModal();
+  }, [closeModal]);
+
+  const kiosk = useKioskSlice({
+    activeModal,
+    guardrailBlocked: guardrail.blocked,
+    tourSnapshot,
+    onStartTourLoop: startKioskTourLoop,
+    onStopTour: stopKioskTour,
+    onCloseModals: closeAllModals,
+    onAnnounce: setPoliteAnnouncement,
+  });
+
+  // WebGL2 Alpha Fine-Tuner controls (Mandate #8)
+  const setAlphaTunerParam = useCallback(
+    (key: 'alphaLow' | 'alphaHigh' | 'despillStrength', value: number) => {
+      setAlphaTuner((prev) => {
+        const clamped =
+          key === 'alphaLow'
+            ? Math.max(0, Math.min(0.4, Number(value.toFixed(2))))
+            : key === 'alphaHigh'
+              ? Math.max(0.55, Math.min(1, Number(value.toFixed(2))))
+              : Math.max(0, Math.min(1, Number(value.toFixed(2))));
+        return {
+          ...prev,
+          [key]: clamped,
+          preset: 'custom',
+        };
+      });
+    },
+    [],
+  );
+
+  const applyAlphaPreset = useCallback((presetId: AlphaMattePresetId) => {
+    const preset = ALPHA_MATTE_PRESETS[presetId];
+    setAlphaTuner({
+      alphaLow: preset.alphaLow,
+      alphaHigh: preset.alphaHigh,
+      despillStrength: preset.despillStrength,
+      preset: presetId,
+    });
+    setSlgBacking(preset.backing);
+    setPoliteAnnouncement(
+      presetId === 'dark_studio'
+        ? 'Applied Dark Studio alpha matte preset.'
+        : presetId === 'bright_pdf'
+          ? 'Applied Bright PDF edge-suppression alpha preset.'
+          : 'Applied 21 to 1 Solid Backing preset.',
+    );
   }, []);
 
   // Visual Attention Split Comparator toggle (Avatar popover Compare Legacy PiP)
@@ -2648,18 +2765,26 @@ export function useWorkspaceStore() {
     avatarSubject,
     avatarScale,
     slgBacking,
+    alphaTuner,
     dragAnchorEnabled,
     addPinMode,
     manualSigningActive,
     micActive,
+    activeModal,
     pinDrawerOpen,
     pinDrawerTab,
     studyDialogOpen,
+    qrModalOpen,
+    commandPaletteOpen,
+    receiptModalOpen,
+    sessionReceipt,
     pendingAutoPinReview,
     activePdfThumbnails: pdfThumbnailsByExhibit[activeExhibit.id] ?? {},
-    previewPlaybackRate,
-    previewMirrored,
-    previewLoop,
+    previewPlaybackRate: study.previewPlaybackRate,
+    previewMirrored: study.previewMirrored,
+    previewLoop: study.previewLoop,
+    studyProgress: study.studyProgress,
+    kioskMode: kiosk.kioskMode,
     noticeBanner,
     consentOpen,
     biometricConsented,
@@ -2678,13 +2803,28 @@ export function useWorkspaceStore() {
     setAvatarPlacementMode,
     setDragAnchorEnabled,
     setAddPinMode,
+    openModal,
+    closeModal,
+    clearTransientTimers,
+    timerRegistry,
     setPinDrawerOpen,
     setPinDrawerTab,
     openPinDrawer,
     setStudyDialogOpen,
-    setPreviewPlaybackRate,
-    setPreviewMirrored,
-    setPreviewLoop,
+    openQrModal,
+    openCommandPalette,
+    openSessionReceipt,
+    setPreviewPlaybackRate: study.setPreviewPlaybackRate,
+    setPreviewMirrored: study.setPreviewMirrored,
+    setPreviewLoop: study.setPreviewLoop,
+    recordQuizPinResult: study.recordQuizPinResult,
+    setFlashcardMastered: study.setFlashcardMastered,
+    resetStudyProgress: study.resetStudyProgress,
+    enterKioskMode: kiosk.enterKioskMode,
+    exitKioskMode: kiosk.exitKioskMode,
+    toggleKioskMode: kiosk.toggleKioskMode,
+    setAlphaTunerParam,
+    applyAlphaPreset,
     showNoticeBanner,
     dismissNoticeBanner,
     setConsentOpen,

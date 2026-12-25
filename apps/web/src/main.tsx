@@ -3,10 +3,15 @@ import { createRoot } from 'react-dom/client';
 import './styles/tokens.css';
 import './styles/app.css';
 import { App } from './App';
-import { createSightlineLiveAdapter } from './engine/live-adapter';
-import { createV2EngineBundle } from './engine/v2-bundle';
-import { registerSightlineEngine } from './state/engine-bridge';
+import { computeAttentionSplitMetrics } from './engine/attention-metrics';
+import { createTourController } from './engine/tour-controller';
 import {
+  buildRichGlossaryFlashcards,
+  loadPersistedStudyProgress,
+  savePersistedStudyProgress,
+} from './state/study-slice';
+import {
+  loadInteractiveHtmlBundleGenerator,
   registerV2Engines,
   type CloudDeckPayloadLike,
   type CompactionResultLike,
@@ -19,27 +24,43 @@ import {
   type TourControllerLike,
 } from './state/v2-engine-registry';
 
-// Wire real W3-B live engine suite (WebGL2 AlphaCompositor, WhipClient, SessionFsm,
-// SampleStream, GazeRefiner, KaraokeTts, BundleExporter) into the UI bridge.
-registerSightlineEngine(createSightlineLiveAdapter());
+// Mandate #4: Keep initial index.js < 220 kB raw by dynamically importing heavy optional
+// browser engines (auto-pinner, bundle-exporter, study-engine, deck-store) on demand.
+let deckStoreModulePromise: Promise<typeof import('./engine/deck-store')> | null = null;
+let autoPinnerModulePromise: Promise<typeof import('./engine/auto-pinner')> | null = null;
 
-// Wire real Sightline v1.2 browser-side engines (PDF/SVG/Raster Auto-Pinner,
-// Zero-Rerender Guided Tour FSM, IndexedDB + Cryptographic editToken Cloud Deck Store,
-// Tight Pin-Adjacent Saccade Comparator, Zero-JS Interactive HTML Player, and Deaf Study Engine).
-const v2 = createV2EngineBundle();
+function loadDeckStoreMod() {
+  if (!deckStoreModulePromise) {
+    deckStoreModulePromise = import('./engine/deck-store');
+  }
+  return deckStoreModulePromise;
+}
+
+function loadAutoPinnerMod() {
+  if (!autoPinnerModulePromise) {
+    autoPinnerModulePromise = import('./engine/auto-pinner');
+  }
+  return autoPinnerModulePromise;
+}
 
 registerV2Engines({
-  extractAutoPinsFromPdfDocument: (doc, title) =>
-    v2.extractAutoPinsFromPdfDocument(
-      doc as Parameters<typeof v2.extractAutoPinsFromPdfDocument>[0],
+  extractAutoPinsFromPdfDocument: async (doc, title) => {
+    const mod = await loadAutoPinnerMod();
+    return mod.extractAutoPinsFromPdfDocument(
+      doc as Parameters<typeof mod.extractAutoPinsFromPdfDocument>[0],
       title ? { title } : undefined,
-    ),
-  extractAutoPinsFromSvg: (sanitizedSvg, title) =>
-    v2.extractAutoPinsFromSvg(sanitizedSvg, title),
-  extractAutoPinsFromCanvas: (canvas, title) =>
-    v2.extractAutoPinsFromCanvas(canvas, title),
+    );
+  },
+  extractAutoPinsFromSvg: async (sanitizedSvg, title) => {
+    const mod = await loadAutoPinnerMod();
+    return mod.extractAutoPinsFromSvg(sanitizedSvg, title);
+  },
+  extractAutoPinsFromCanvas: async (canvas, title) => {
+    const mod = await loadAutoPinnerMod();
+    return mod.extractAutoPinsFromCanvas(canvas, title);
+  },
   createTourController: (hooks): TourControllerLike => {
-    const ctrl = v2.createTourController(hooks);
+    const ctrl = createTourController(hooks);
     return {
       setSteps: (steps) => ctrl.setSteps(steps),
       play: (startIndex) => ctrl.play(startIndex),
@@ -60,60 +81,71 @@ registerV2Engines({
       dispose: () => ctrl.dispose(),
     };
   },
-  computeAttentionSplitMetrics: (input) => v2.computeAttentionSplitMetrics(input),
-  generateInteractiveHtmlBundle: (payload) => v2.generateInteractiveHtmlBundle(payload),
+  computeAttentionSplitMetrics: (input) => computeAttentionSplitMetrics(input),
+  generateInteractiveHtmlBundleAsync: async (payload) => {
+    const gen = await loadInteractiveHtmlBundleGenerator();
+    return gen(payload);
+  },
   studyEngine: {
-    buildPinQuizQuestions: (exhibit) => {
-      const quiz = v2.createSpatialPinQuiz(exhibit);
-      const snap = quiz.getSnapshot();
-      return snap.questions.map((q) => ({
-        id: q.questionId,
-        pinId: q.targetPinId,
-        pinIndex: q.targetPinIndex,
-        promptScript: q.promptScript,
-        hintTitle: q.targetPinTitle,
-        metricsLabel: q.metricsLabel,
-      }));
-    },
-    buildGlossaryFlashcards: (exhibit) => {
-      const cards = v2.buildGlossaryFlashcards(exhibit);
-      return cards.map((c) => ({
-        id: c.id,
-        term: c.term,
-        aslGloss: c.aslContext,
-        definition: c.definition,
-        relatedPinId: c.relatedPinId ?? undefined,
-        relatedPinTitle: c.relatedPinTitle ?? undefined,
-      }));
-    },
+    buildPinQuizQuestions: (exhibit) =>
+      exhibit.pins.map((pin) => ({
+        id: `quiz_${pin.id}`,
+        pinId: pin.id,
+        pinIndex: pin.index,
+        promptScript: pin.signingScript,
+        hintTitle: pin.title,
+        metricsLabel: pin.metricsLabel,
+      })),
+    buildGlossaryFlashcardsAsync: (exhibit) => buildRichGlossaryFlashcards(exhibit),
     evaluatePinAttempt: (expectedPinId, chosenPinId) => ({
       correct: expectedPinId === chosenPinId,
     }),
+    loadProgress: loadPersistedStudyProgress,
+    saveProgress: savePersistedStudyProgress,
   },
   deckStore: {
-    loadCustomExhibits: async () =>
-      (await v2.deckStore.listCustomExhibits()) as unknown as StoredCustomExhibitRecord[],
-    saveCustomExhibit: async (record) =>
-      v2.deckStore.saveCustomExhibit(
-        record as Parameters<typeof v2.deckStore.saveCustomExhibit>[0],
-      ),
-    deleteCustomExhibit: async (id) => v2.deckStore.deleteCustomExhibit(id),
-    loadExhibitPatches: async () =>
-      (await v2.deckStore.listExhibitPatches()) as unknown as StoredExhibitPatchRecord[],
-    saveExhibitPatch: async (patch) =>
-      v2.deckStore.saveExhibitPatch(
-        patch as Parameters<typeof v2.deckStore.saveExhibitPatch>[0],
-      ),
+    loadCustomExhibits: async () => {
+      const mod = await loadDeckStoreMod();
+      return (await mod.deckStore.listCustomExhibits()) as unknown as StoredCustomExhibitRecord[];
+    },
+    saveCustomExhibit: async (record) => {
+      const mod = await loadDeckStoreMod();
+      return mod.deckStore.saveCustomExhibit(
+        record as Parameters<typeof mod.deckStore.saveCustomExhibit>[0],
+      );
+    },
+    deleteCustomExhibit: async (id) => {
+      const mod = await loadDeckStoreMod();
+      return mod.deckStore.deleteCustomExhibit(id);
+    },
+    loadExhibitPatches: async () => {
+      const mod = await loadDeckStoreMod();
+      return (await mod.deckStore.listExhibitPatches()) as unknown as StoredExhibitPatchRecord[];
+    },
+    saveExhibitPatch: async (patch) => {
+      const mod = await loadDeckStoreMod();
+      return mod.deckStore.saveExhibitPatch(
+        patch as Parameters<typeof mod.deckStore.saveExhibitPatch>[0],
+      );
+    },
     loadPdfBuffer: async (exhibitId) => {
-      const rec = await v2.deckStore.getCustomExhibit(exhibitId);
+      const mod = await loadDeckStoreMod();
+      const rec = await mod.deckStore.getCustomExhibit(exhibitId);
       return rec?.pdfBuffer ?? null;
     },
-    loadEditToken: async (deckId) => v2.deckStore.getEditToken(deckId),
-    saveEditToken: async (deckId, editToken) => v2.deckStore.setEditToken(deckId, editToken),
+    loadEditToken: async (deckId) => {
+      const mod = await loadDeckStoreMod();
+      return mod.deckStore.getEditToken(deckId);
+    },
+    saveEditToken: async (deckId, editToken) => {
+      const mod = await loadDeckStoreMod();
+      return mod.deckStore.setEditToken(deckId, editToken);
+    },
     compactDeckForCloud: async (exhibit, threads) => {
-      const res = await v2.compactDeckForCloud(
+      const mod = await loadDeckStoreMod();
+      const res = await mod.compactDeckForCloud(
         exhibit,
-        threads as Parameters<typeof v2.compactDeckForCloud>[1],
+        threads as Parameters<typeof mod.compactDeckForCloud>[1],
       );
       return {
         deck: res.deck as unknown as CloudDeckPayloadLike,
@@ -123,9 +155,10 @@ registerV2Engines({
       } satisfies CompactionResultLike;
     },
     publishCloudDeck: async (params) => {
-      const res = await v2.publishCloudDeck({
+      const mod = await loadDeckStoreMod();
+      const res = await mod.publishCloudDeck({
         apiBaseUrl: params.apiBaseUrl,
-        deck: params.deck as Parameters<typeof v2.publishCloudDeck>[0]['deck'],
+        deck: params.deck as Parameters<typeof mod.publishCloudDeck>[0]['deck'],
         deckId: params.deckId,
         editToken: params.editToken,
         initialThreads: params.initialThreads,
@@ -134,8 +167,9 @@ registerV2Engines({
       return res as unknown as PublishCloudDeckResultLike;
     },
     fetchCloudDeck: async (params) => {
+      const mod = await loadDeckStoreMod();
       try {
-        const res = await v2.fetchCloudDeck(params);
+        const res = await mod.fetchCloudDeck(params);
         return res as unknown as FetchCloudDeckResultLike;
       } catch (err) {
         const status = (err as { status?: number })?.status;
@@ -144,16 +178,20 @@ registerV2Engines({
       }
     },
     postPinThread: async (params) => {
-      const res = await v2.postPinThread(params);
+      const mod = await loadDeckStoreMod();
+      const res = await mod.postPinThread(params);
       return res as unknown as PostPinThreadResultLike;
     },
-    serializeDeckFileV2: (exhibit, threads) =>
-      v2.serializeDeckFileV2(
+    serializeDeckFileV2Async: async (exhibit, threads) => {
+      const mod = await loadDeckStoreMod();
+      return mod.serializeDeckFileV2(
         exhibit,
-        threads as Parameters<typeof v2.serializeDeckFileV2>[1],
-      ),
-    parseAndValidateDeckFileV2: (rawJson): ParsedDeckFileResultLike => {
-      const parsed = v2.parseAndValidateDeckFileV2(rawJson);
+        threads as Parameters<typeof mod.serializeDeckFileV2>[1],
+      );
+    },
+    parseAndValidateDeckFileV2Async: async (rawJson): Promise<ParsedDeckFileResultLike> => {
+      const mod = await loadDeckStoreMod();
+      const parsed = mod.parseAndValidateDeckFileV2(rawJson);
       if (!parsed.ok) {
         return {
           ok: false,

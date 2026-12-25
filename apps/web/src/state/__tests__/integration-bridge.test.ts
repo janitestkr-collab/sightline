@@ -226,12 +226,15 @@ describe('Sightline integrated bridge (@sightline/shared + W3-B engine + UI stat
     expect(noaa?.sampleRefinedText).toContain('Can you see lightning from 10 miles away?');
   });
 
-  it('fetches and base64-inlines /exhibits/*.jpg plates into standalone HTML bundles and caches for sync export', async () => {
+  it('fetches and base64-inlines /exhibits/*.webp (with .jpg fallback) plates into standalone HTML bundles and caches for sync export', async () => {
     clearInlineExhibitImageCache();
     const exhibit = BUILTIN_EXHIBITS[0]!;
     const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]);
     const mockFetch = vi.fn(async (input: string | URL | Request) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === '/exhibits/noaa-lightning.webp') {
+        return new Response('not found', { status: 404 });
+      }
       expect(url).toBe('/exhibits/noaa-lightning.jpg');
       return new Response(jpegBytes, {
         status: 200,
@@ -249,11 +252,12 @@ describe('Sightline integrated bridge (@sightline/shared + W3-B engine + UI stat
       mockFetch as unknown as typeof fetch,
     );
 
-    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
     expect(htmlAsync).toContain('<img src="data:image/jpeg;base64,/9j/4AAQSkY="');
     expect(htmlAsync).toContain('lang="es"');
-    // Multi-pin offline translations also embedded for Spanish edition
+    // Multi-pin offline translations also embedded for Spanish edition without bogus duplicate 5th item
     expect(htmlAsync).toContain('Charge Separation');
+    expect(htmlAsync).not.toContain('Active Spatial Caption');
 
     // Subsequent sync buildStandaloneHtmlBundle hits the populated base64 cache too!
     const htmlSync = buildStandaloneHtmlBundle({

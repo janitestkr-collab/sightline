@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { useCallback, useId, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { ExhibitAsset, SafeQuadrantLayout, SpatialPin } from '../state/types';
 
 export interface ExhibitStageOverlayProps {
@@ -9,6 +9,7 @@ export interface ExhibitStageOverlayProps {
   quadrant: SafeQuadrantLayout;
   addPinMode: boolean;
   compactMobile?: boolean;
+  kioskMode?: boolean;
   compareLegacyPip?: boolean;
   avatarShoulderClient?: { x: number; y: number } | null;
   legacyTargetClient?: { x: number; y: number } | null;
@@ -80,6 +81,7 @@ export function ExhibitStageOverlay({
   quadrant,
   addPinMode,
   compactMobile = false,
+  kioskMode = false,
   compareLegacyPip = false,
   avatarShoulderClient = null,
   legacyTargetClient = null,
@@ -100,10 +102,15 @@ export function ExhibitStageOverlay({
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [draggingPinId, setDraggingPinId] = useState<string | null>(null);
   const dragMovedRef = useRef<boolean>(false);
+  const [plateFallbackActive, setPlateFallbackActive] = useState(false);
   const [projectedShoulder, setProjectedShoulder] = useState<{ x: number; y: number } | null>(null);
   const [projectedLegacyTarget, setProjectedLegacyTarget] = useState<{ x: number; y: number } | null>(
     null,
   );
+
+  useEffect(() => {
+    setPlateFallbackActive(false);
+  }, [exhibit.id, exhibit.plateImage]);
 
   // Exact pointer-to-normalized conversion using SVG CTM inverse across meet/mobile viewBoxes
   const clientToNormalized = useCallback((clientX: number, clientY: number) => {
@@ -179,6 +186,7 @@ export function ExhibitStageOverlay({
   };
 
   const handleStageDoubleClick = (e: React.MouseEvent<SVGSVGElement>) => {
+    if (kioskMode) return;
     if ((e.target as Element).closest('[data-pin-group]')) return;
     const pos = clientToNormalized(e.clientX, e.clientY);
     if (pos) onCreatePinAt(pos.x, pos.y);
@@ -186,10 +194,11 @@ export function ExhibitStageOverlay({
 
   const startPinDrag = (e: React.PointerEvent<SVGGElement>, pinId: string) => {
     e.stopPropagation();
+    onSelectPin(pinId);
+    if (kioskMode) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     setDraggingPinId(pinId);
     dragMovedRef.current = false;
-    onSelectPin(pinId);
   };
 
   const movePinDrag = (e: React.PointerEvent<SVGGElement>, pinId: string) => {
@@ -346,15 +355,24 @@ export function ExhibitStageOverlay({
         ) : null}
       </defs>
 
-      {/* High-resolution museum exhibit plate or uploaded slide/PDF (meet for custom uploads so portrait PDFs never crop) */}
+      {/* High-resolution museum exhibit plate (.webp with seamless .jpg fallback onError) */}
       <image
-        href={exhibit.plateImage}
+        href={
+          plateFallbackActive && exhibit.plateFallbackImage
+            ? exhibit.plateFallbackImage
+            : exhibit.plateImage
+        }
         x="0"
         y="0"
         width={VIEW_W}
         height={VIEW_H}
         preserveAspectRatio={exhibit.sourceKind === 'custom' ? 'xMidYMid meet' : 'xMidYMid slice'}
         mask={exhibit.sourceKind === 'builtin' && !compactMobile ? `url(#${plateMaskId})` : undefined}
+        onError={() => {
+          if (!plateFallbackActive && exhibit.plateFallbackImage) {
+            setPlateFallbackActive(true);
+          }
+        }}
       />
 
       {/* Smooth 35% spotlight dimming veil extending edge-to-edge across dark stage (zero letterbox seam) */}

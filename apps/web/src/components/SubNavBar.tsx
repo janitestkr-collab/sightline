@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import type {
   CaptionScale,
   ContrastMode,
@@ -8,7 +8,6 @@ import type {
   StageMode,
   TargetLanguage,
 } from '../state/types';
-import { ExhibitLibraryPopover } from './ExhibitLibraryPopover';
 import {
   ChevronDownIcon,
   LibraryIcon,
@@ -17,6 +16,10 @@ import {
   SightlineMarkIcon,
   UploadIcon,
 } from './Icons';
+
+const ExhibitLibraryPopover = lazy(() =>
+  import('./ExhibitLibraryPopover').then((m) => ({ default: m.ExhibitLibraryPopover })),
+);
 
 export interface SubNavBarProps {
   exhibits: ExhibitAsset[];
@@ -30,6 +33,7 @@ export interface SubNavBarProps {
   sessionPhase: SessionPhase;
   sessionOrigin: SessionOrigin;
   guardrailBlocked: boolean;
+  kioskMode?: boolean;
   onSelectExhibit: (id: string) => void;
   onDeleteCustomExhibit?: (id: string) => void;
   onRenameCustomExhibit?: (id: string, title: string) => void;
@@ -39,6 +43,9 @@ export interface SubNavBarProps {
   onToggleContrast: () => void;
   onChangeLanguage: (lang: TargetLanguage) => void;
   onOpenByok: () => void;
+  onToggleKioskMode?: () => void;
+  onOpenQrJoin?: () => void;
+  onOpenCommandPalette?: () => void;
   onToggleLiveSession: () => void;
 }
 
@@ -62,6 +69,7 @@ export function SubNavBar({
   sessionPhase,
   sessionOrigin,
   guardrailBlocked,
+  kioskMode = false,
   onSelectExhibit,
   onDeleteCustomExhibit,
   onRenameCustomExhibit,
@@ -71,6 +79,9 @@ export function SubNavBar({
   onToggleContrast,
   onChangeLanguage,
   onOpenByok,
+  onToggleKioskMode,
+  onOpenQrJoin,
+  onOpenCommandPalette,
   onToggleLiveSession,
 }: SubNavBarProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -170,6 +181,7 @@ export function SubNavBar({
           </span>
           <h1 className="brand-heading" id="sightline-main-heading" tabIndex={-1}>
             <span className="brand-title">Sightline</span>
+            <span className="visually-hidden">: </span>
             <span className="brand-subtitle">Spatial ASL for visual exhibits</span>
           </h1>
         </div>
@@ -195,17 +207,21 @@ export function SubNavBar({
                 <ChevronDownIcon size={14} />
               </button>
 
-              <ExhibitLibraryPopover
-                open={libraryOpen}
-                exhibits={exhibits}
-                activeExhibitId={activeExhibitId}
-                triggerRef={libraryTriggerRef}
-                onSelectExhibit={onSelectExhibit}
-                onDeleteCustomExhibit={onDeleteCustomExhibit}
-                onRenameCustomExhibit={onRenameCustomExhibit}
-                onImportDeckClick={() => deckImportInputRef.current?.click()}
-                onClose={() => setLibraryOpen(false)}
-              />
+              {libraryOpen ? (
+                <Suspense fallback={null}>
+                  <ExhibitLibraryPopover
+                    open={libraryOpen}
+                    exhibits={exhibits}
+                    activeExhibitId={activeExhibitId}
+                    triggerRef={libraryTriggerRef}
+                    onSelectExhibit={onSelectExhibit}
+                    onDeleteCustomExhibit={onDeleteCustomExhibit}
+                    onRenameCustomExhibit={onRenameCustomExhibit}
+                    onImportDeckClick={() => deckImportInputRef.current?.click()}
+                    onClose={() => setLibraryOpen(false)}
+                  />
+                </Suspense>
+              ) : null}
             </div>
 
             <span className="capsule-divider" aria-hidden="true" />
@@ -355,6 +371,52 @@ export function SubNavBar({
                     {byokActive ? 'BYOK Active' : apiAvailable ? 'Demo Pool' : 'Offline'}
                   </span>
                 </button>
+
+                {onToggleKioskMode ? (
+                  <button
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={kioskMode}
+                    className="settings-menu-row"
+                    onClick={() => {
+                      setSettingsOpen(false);
+                      onToggleKioskMode();
+                    }}
+                  >
+                    <span>Kiosk / Presenter Mode</span>
+                    <span className="settings-row-value">{kioskMode ? 'On' : 'Off'}</span>
+                  </button>
+                ) : null}
+
+                {onOpenQrJoin ? (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="settings-menu-row"
+                    onClick={() => {
+                      setSettingsOpen(false);
+                      onOpenQrJoin();
+                    }}
+                  >
+                    <span>Mobile QR Join</span>
+                    <span className="settings-row-value">Placard</span>
+                  </button>
+                ) : null}
+
+                {onOpenCommandPalette ? (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="settings-menu-row"
+                    onClick={() => {
+                      setSettingsOpen(false);
+                      onOpenCommandPalette();
+                    }}
+                  >
+                    <span>Command Palette</span>
+                    <span className="settings-row-value">Ctrl+K</span>
+                  </button>
+                ) : null}
               </div>
             ) : null}
           </div>
@@ -447,6 +509,31 @@ export function SubNavBar({
           >
             {byokActive ? 'API Key (Active)' : 'API Key & Budget'}
           </button>
+          {onToggleKioskMode ? (
+            <button
+              type="button"
+              className="btn-matte-pill"
+              aria-pressed={kioskMode}
+              onClick={() => {
+                setMobileMenuOpen(false);
+                onToggleKioskMode();
+              }}
+            >
+              Kiosk Mode
+            </button>
+          ) : null}
+          {onOpenQrJoin ? (
+            <button
+              type="button"
+              className="btn-matte-pill"
+              onClick={() => {
+                setMobileMenuOpen(false);
+                onOpenQrJoin();
+              }}
+            >
+              QR Join
+            </button>
+          ) : null}
           <button
             type="button"
             className="btn-outline-pill"
