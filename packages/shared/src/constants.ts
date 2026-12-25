@@ -147,6 +147,8 @@ export const DECK_STORAGE_POLICY = {
   DECK_WRITE_RPM_LIMIT: 15,
   DECK_READ_RPM_LIMIT: 60,
   THREAD_WRITE_RPM_LIMIT: 20,
+  /** Opportunistic retention window (minutes) for deck_rate_limits rows. */
+  DECK_RATE_LIMIT_RETENTION_MINUTES: 5,
   /** Maximum deck title / text field lengths. */
   MAX_TITLE_CHARS: 140,
   MAX_SUBTITLE_CHARS: 300,
@@ -161,6 +163,8 @@ export const DECK_STORAGE_POLICY = {
 
 export const DECK_ID_REGEX = /^deck_[a-z0-9]{10,24}$/;
 export const THREAD_ID_REGEX = /^thr_[a-z0-9]{10,24}$/;
+export const DECK_EDIT_TOKEN_HEADER_NAME = "X-Sightline-Edit-Token" as const;
+export const DECK_EDIT_TOKEN_REGEX = /^edt_[A-Za-z0-9_-]{32,128}$/;
 export const BUILTIN_PLATE_PATH_REGEX =
   /^\/exhibits\/[a-z0-9-]+\.(?:jpg|jpeg|png|webp|svg)$/i;
 export const SAFE_DATA_IMAGE_PREFIX_REGEX =

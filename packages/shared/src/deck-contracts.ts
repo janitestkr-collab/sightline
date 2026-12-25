@@ -1,6 +1,7 @@
 import { z } from "zod";
 import {
   BUILTIN_PLATE_PATH_REGEX,
+  DECK_EDIT_TOKEN_REGEX,
   DECK_ID_REGEX,
   DECK_STORAGE_POLICY,
   LANGUAGE_TAG_REGEX,
@@ -178,6 +179,7 @@ export type InitialThreadSeed = z.infer<typeof InitialThreadSeedSchema>;
 // POST /api/decks
 export const CreateDeckRequestSchema = z.object({
   deckId: z.string().regex(DECK_ID_REGEX).optional(),
+  editToken: z.string().max(200).optional(),
   deck: CloudDeckPayloadSchema,
   initialThreads: z.array(InitialThreadSeedSchema).max(50).optional(),
 });
@@ -189,6 +191,7 @@ export const CreateDeckResponseSchema = z.object({
   payloadBytes: z.number().int().positive(),
   threadCount: z.number().int().nonnegative(),
   forked: z.boolean(),
+  editToken: z.string().regex(DECK_EDIT_TOKEN_REGEX).optional(),
   createdAtMs: z.number().int().positive(),
   updatedAtMs: z.number().int().positive(),
 });
