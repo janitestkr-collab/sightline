@@ -626,7 +626,7 @@ export async function loadPdfArtifact(
   const fallback = parsePdfFallbackMetadata(bytes);
   const selectedPage = Math.min(fallback.pageCount, Math.max(1, options.pageNumber ?? 1));
   const glossary = extractArtifactGlossary(title, [fallback.extractedText]);
-  const fallbackSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 900" role="img" aria-label="${escapeXmlAttr(title)}"><rect width="1200" height="900" fill="#272729" /><text x="60" y="96" fill="#ffffff" font-family="system-ui, sans-serif" font-size="36" font-weight="600">${escapeXmlAttr(title)} (Page ${selectedPage}/${fallback.pageCount})</text></svg>`;
+  const fallbackSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 900" role="img" aria-label="${escapeXmlAttr(title)}"><rect width="1200" height="900" fill="#11151e" /><text x="60" y="96" fill="#ffffff" font-family="system-ui, sans-serif" font-size="36" font-weight="600">${escapeXmlAttr(title)} (Page ${selectedPage}/${fallback.pageCount})</text></svg>`;
   const encodedSvg = encodeURIComponent(fallbackSvg);
 
   return {

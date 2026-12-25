@@ -1,13 +1,20 @@
 import { describe, expect, it } from "vitest";
 import { createDeckStore } from "../deck-store";
 import {
+  STUDY_PROGRESS_DB_NAME,
+  STUDY_PROGRESS_LS_PREFIX,
   STUDY_PROGRESS_META_KEY,
+  STUDY_PROGRESS_STORE_NAME,
   buildGlossaryFlashcards,
+  clearMemoryStudyProgressFallback,
   createAslFlashcardDeck,
   createSpatialPinQuiz,
   createStudyEngine,
   describeSpatialRegion,
+  loadStudyProgress,
+  saveStudyProgress,
   type StudyExhibitInput,
+  type StudyProgressSnapshot,
 } from "../study-engine";
 
 const SAMPLE_EXHIBIT: StudyExhibitInput = {
@@ -291,5 +298,215 @@ describe("study-engine: deckStore meta persistence", () => {
     await store.setMeta(STUDY_PROGRESS_META_KEY, "corrupted-payload");
     const safeRecovered = await engineReloaded.loadAllProgress();
     expect(safeRecovered).toEqual({ schemaVersion: 1, exhibits: {} });
+  });
+});
+
+describe("study-engine: v1.3 gloss-aware flashcards & direct IDB/localStorage persistence", () => {
+  it("builds real ASL gloss flashcards from minimal exhibit + glossaryLookup without leaking pin coordinates into aslGloss", () => {
+    const minimalExhibit = {
+      id: "noaa-lightning",
+      title: "NOAA Lightning Physics",
+      pins: [
+        {
+          id: "noaa-p1",
+          index: 1,
+          title: "Charge Separation",
+          script: "Updrafts lift positive ice crystals while negative charge collects at the base.",
+        },
+        {
+          id: "noaa-p2",
+          index: 2,
+          title: "Stepped Leader",
+          script: "A stepped leader branches downward in fifty-meter bursts toward the ground.",
+        },
+      ],
+    };
+
+    const lookup = {
+      "Charge Separation": {
+        term: "Charge Separation",
+        gloss: "ELECTRIC PLUS TOP-CLOUD / MINUS BOTTOM-CLOUD SEPARATE",
+        definition: "Updrafts separate positive ice crystals aloft from negative charge at the cloud base.",
+      },
+      "Stepped Leader": {
+        term: "Stepped Leader",
+        gloss: "LIGHTNING BRANCH STEP-DOWN FAST TO-GROUND",
+        definition: "Branching negative channel stepping downward in 50-meter bursts.",
+      },
+    };
+
+    const cards = buildGlossaryFlashcards(minimalExhibit, lookup);
+    expect(cards).toHaveLength(2);
+    expect(cards[0]!.aslGloss).toBe("ELECTRIC PLUS TOP-CLOUD / MINUS BOTTOM-CLOUD SEPARATE");
+    expect(cards[0]!.aslGloss).not.toContain("Pin 1:");
+    expect(cards[0]!.definition).toContain("positive ice crystals");
+    expect(cards[0]!.relatedPinId).toBe("noaa-p1");
+    expect(cards[0]!.relatedPinTitle).toBe("Charge Separation");
+    expect(cards[0]!.aslContext).toBe("Pin 1: Charge Separation");
+
+    expect(cards[1]!.aslGloss).toBe("LIGHTNING BRANCH STEP-DOWN FAST TO-GROUND");
+    expect(cards[1]!.relatedPinId).toBe("noaa-p2");
+
+    // Also supports GLOSSARY_TERM_NOTES shape ({ aslGloss, definition }) with full StudyExhibitInput
+    const enriched = buildGlossaryFlashcards(SAMPLE_EXHIBIT, {
+      "Primary Mirror": {
+        aslGloss: "18 GOLD HEXAGON MAIN MIRROR",
+        definition: "Eighteen gold-coated hexagonal beryllium mirror segments.",
+      },
+    });
+    const pm = enriched.find((c) => c.term === "Primary Mirror");
+    expect(pm?.aslGloss).toBe("18 GOLD HEXAGON MAIN MIRROR");
+    expect(pm?.definition).toBe("Eighteen gold-coated hexagonal beryllium mirror segments.");
+  });
+
+  it("persists and reloads StudyProgressSnapshot via IndexedDB sightline-study-v1 and falls back seamlessly to localStorage", async () => {
+    clearMemoryStudyProgressFallback();
+
+    // 1. Mock IndexedDB path
+    const idbRecords = new Map<string, StudyProgressSnapshot>();
+    let openedDbName = "";
+    let createdStoreName = "";
+
+    const fakeIdb = {
+      open: (name: string) => {
+        openedDbName = name;
+        const req: Record<string, unknown> = {};
+        const db = {
+          objectStoreNames: { contains: () => false },
+          createObjectStore: (storeName: string) => {
+            createdStoreName = storeName;
+            return {};
+          },
+          transaction: (_storeName: string, _mode: string) => {
+            const tx: Record<string, unknown> = {};
+            return {
+              objectStore: () => ({
+                get: (key: string) => {
+                  const getReq: Record<string, unknown> = { result: idbRecords.get(key) };
+                  queueMicrotask(() => {
+                    (getReq["onsuccess"] as (() => void) | undefined)?.();
+                  });
+                  return getReq;
+                },
+                put: (val: StudyProgressSnapshot) => {
+                  idbRecords.set(val.exhibitId, { ...val, masteredCardIds: [...val.masteredCardIds] });
+                  const putReq: Record<string, unknown> = {};
+                  queueMicrotask(() => {
+                    (tx["oncomplete"] as (() => void) | undefined)?.();
+                  });
+                  return putReq;
+                },
+              }),
+              set oncomplete(fn: () => void) {
+                tx["oncomplete"] = fn;
+              },
+              set onerror(fn: () => void) {
+                tx["onerror"] = fn;
+              },
+              set onabort(fn: () => void) {
+                tx["onabort"] = fn;
+              },
+            };
+          },
+          close: () => {},
+        };
+        queueMicrotask(() => {
+          req["result"] = db;
+          (req["onupgradeneeded"] as (() => void) | undefined)?.();
+          (req["onsuccess"] as (() => void) | undefined)?.();
+        });
+        return req as unknown as IDBOpenDBRequest;
+      },
+    } as unknown as IDBFactory;
+
+    const snap: StudyProgressSnapshot = {
+      exhibitId: "jwst-optics",
+      bestQuizScore: 3,
+      quizTotal: 4,
+      masteredCardIds: ["fc:jwst-optics:jwst", "fc:jwst-optics:primary-mirror", "fc:jwst-optics:jwst"],
+      updatedAt: 1735100000000,
+    };
+
+    await saveStudyProgress(snap, { indexedDB: fakeIdb, localStorage: null });
+    expect(openedDbName).toBe(STUDY_PROGRESS_DB_NAME);
+    expect(createdStoreName).toBe(STUDY_PROGRESS_STORE_NAME);
+
+    const loadedIdb = await loadStudyProgress("jwst-optics", { indexedDB: fakeIdb, localStorage: null });
+    expect(loadedIdb).toEqual({
+      exhibitId: "jwst-optics",
+      bestQuizScore: 3,
+      quizTotal: 4,
+      masteredCardIds: ["fc:jwst-optics:jwst", "fc:jwst-optics:primary-mirror"],
+      updatedAt: 1735100000000,
+    });
+    expect(await loadStudyProgress("missing-exhibit", { indexedDB: fakeIdb, localStorage: null })).toBeNull();
+
+    // 2. localStorage fallback when IndexedDB is unavailable or fails
+    const lsMap = new Map<string, string>();
+    const fakeLs = {
+      getItem: (k: string) => lsMap.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        lsMap.set(k, v);
+      },
+      removeItem: (k: string) => {
+        lsMap.delete(k);
+      },
+      clear: () => lsMap.clear(),
+      key: () => null,
+      length: 0,
+    } as unknown as Storage;
+
+    const failingIdb = {
+      open: () => {
+        throw new Error("IDB blocked in private mode");
+      },
+    } as unknown as IDBFactory;
+
+    await saveStudyProgress(
+      {
+        exhibitId: "noaa-lightning",
+        bestQuizScore: 4,
+        quizTotal: 4,
+        masteredCardIds: ["fc:noaa-lightning:noaa"],
+        updatedAt: 1735200000000,
+      },
+      { indexedDB: failingIdb, localStorage: fakeLs },
+    );
+
+    expect(lsMap.has(`${STUDY_PROGRESS_LS_PREFIX}noaa-lightning`)).toBe(true);
+    const loadedLs = await loadStudyProgress("noaa-lightning", {
+      indexedDB: null,
+      localStorage: fakeLs,
+    });
+    expect(loadedLs).toEqual({
+      exhibitId: "noaa-lightning",
+      bestQuizScore: 4,
+      quizTotal: 4,
+      masteredCardIds: ["fc:noaa-lightning:noaa"],
+      updatedAt: 1735200000000,
+    });
+
+    // Corrupted JSON in localStorage safely returns null
+    lsMap.set(`${STUDY_PROGRESS_LS_PREFIX}corrupt`, "{bad-json");
+    expect(await loadStudyProgress("corrupt", { indexedDB: null, localStorage: fakeLs })).toBeNull();
+
+    // 3. In-memory fallback when both IDB and localStorage are unavailable
+    await saveStudyProgress(
+      {
+        exhibitId: "dna-replication",
+        bestQuizScore: 2,
+        quizTotal: 4,
+        masteredCardIds: ["fc:dna-replication:helicase"],
+        updatedAt: 1735300000000,
+      },
+      { indexedDB: null, localStorage: null },
+    );
+    const loadedMem = await loadStudyProgress("dna-replication", {
+      indexedDB: null,
+      localStorage: null,
+    });
+    expect(loadedMem?.bestQuizScore).toBe(2);
+    expect(loadedMem?.masteredCardIds).toEqual(["fc:dna-replication:helicase"]);
+    clearMemoryStudyProgressFallback();
   });
 });

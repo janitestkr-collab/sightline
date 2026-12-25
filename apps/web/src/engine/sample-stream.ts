@@ -1,7 +1,7 @@
 export const SAMPLE_STREAM_WIDTH = 640;
 export const SAMPLE_STREAM_HEIGHT = 480;
 export const SAMPLE_STREAM_FPS = 30;
-export const SAMPLE_MATTE_FILL = "#272729";
+export const SAMPLE_MATTE_FILL = "#11151e";
 
 export interface SampleCanvasContext2dLike {
   fillStyle: string;

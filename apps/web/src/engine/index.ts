@@ -14,4 +14,5 @@ export * from "./attention-metrics";
 export * from "./bundle-exporter";
 export * from "./live-adapter";
 export * from "./study-engine";
+export * from "./qr-svg";
 export * from "./v2-bundle";

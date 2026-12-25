@@ -238,4 +238,11 @@ describe("artifact-loader SVG sanitizer & glossary extractor", () => {
     expect(artifact.extractedText).toBe("JWST Primary Mirror");
     expect(artifact.glossaryTerms).toContain("JWST");
   });
+
+  it("uses obsidian-slate #11151e backdrop in fallback PDF SVG preview", async () => {
+    const rawPdf = new TextEncoder().encode("%PDF-1.4\n/Type /Page\n(NOAA Storm Guide) Tj");
+    const artifact = await loadPdfArtifact(rawPdf, { filename: "storm-guide.pdf" });
+    expect(artifact.sanitizedSvg).toContain('fill="#11151e"');
+    expect(artifact.sanitizedSvg).not.toContain("#272729");
+  });
 });

@@ -70,6 +70,8 @@ describe("Sign-Speak & Sightline constants", () => {
     expect(DEMO_BUDGET_POLICY.SESSION_MAX_DURATION_SEC).toBe(120);
     expect(DEMO_BUDGET_POLICY.SESSION_IDLE_TIMEOUT_SEC).toBe(60);
     expect(DEMO_BUDGET_POLICY.SERVER_KILL_ALARM_DELAY_SEC).toBe(125);
+    expect(DEMO_BUDGET_POLICY.SLG_SOLID_BACKDROP_HEX).toBe("#11151e");
+    expect(DEMO_BUDGET_POLICY.SLG_THEATER_BACKDROP_HEX).toBe("#000000");
   });
 
   it("validates BYOK keys and language tags accurately", () => {

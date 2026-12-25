@@ -1,6 +1,69 @@
 import { deckStore } from "./deck-store";
 
 export const STUDY_PROGRESS_META_KEY = "studyProgress.v1";
+export const STUDY_PROGRESS_DB_NAME = "sightline-study-v1";
+export const STUDY_PROGRESS_DB_VERSION = 1;
+export const STUDY_PROGRESS_STORE_NAME = "progress";
+export const STUDY_PROGRESS_LS_PREFIX = "sightline-study-v1:";
+
+export interface StudyProgressSnapshot {
+  exhibitId: string;
+  bestQuizScore: number;
+  quizTotal: number;
+  masteredCardIds: string[];
+  updatedAt: number;
+}
+
+export interface StudyProgressIoOptions {
+  readonly indexedDB?: IDBFactory | null;
+  readonly localStorage?: Storage | null;
+}
+
+export interface GlossaryLookupEntry {
+  readonly term?: string;
+  readonly gloss?: string;
+  readonly aslGloss?: string;
+  readonly definition: string;
+}
+
+export type GlossaryLookupRecord = Readonly<Record<string, GlossaryLookupEntry>>;
+
+export interface MinimalStudyPinInput {
+  readonly id: string;
+  readonly index: number;
+  readonly title: string;
+  readonly script?: string;
+  readonly signingScript?: string;
+  readonly summary?: string;
+  readonly x?: number;
+  readonly y?: number;
+  readonly metricsLabel?: string;
+  readonly glossaryTerms?: readonly string[];
+}
+
+export interface MinimalStudyExhibitInput {
+  readonly id: string;
+  readonly title: string;
+  readonly shortLabel?: string;
+  readonly subtitle?: string;
+  readonly glossary?: readonly string[];
+  readonly pins: readonly MinimalStudyPinInput[];
+}
+
+export interface GlossaryFlashcardItem {
+  readonly id: string;
+  readonly exhibitId: string;
+  readonly term: string;
+  readonly aslGloss: string;
+  readonly definition: string;
+  readonly aslContext: string;
+  readonly aslSignPrompt: string;
+  readonly relatedPinId: string;
+  readonly relatedPinIndex: number | null;
+  readonly relatedPinTitle: string;
+  readonly metricsLabel?: string;
+  readonly mastered: boolean;
+}
 
 export interface StudyMetaStorageLike {
   getMeta<T = unknown>(key: string): Promise<T | null>;
@@ -148,6 +211,7 @@ export interface AslFlashcard {
   readonly id: string;
   readonly exhibitId: string;
   readonly term: string;
+  readonly aslGloss: string;
   readonly definition: string;
   readonly aslContext: string;
   readonly aslSignPrompt: string;
@@ -177,6 +241,7 @@ export interface CreateFlashcardDeckOptions {
   readonly seed?: number;
   readonly filterMode?: FlashcardFilterMode;
   readonly masteredCardIds?: readonly string[];
+  readonly glossaryLookup?: GlossaryLookupRecord;
   readonly onMasteryChange?: (masteredCardIds: readonly string[]) => void;
   readonly flushFn?: () => Promise<void>;
 }
@@ -751,8 +816,8 @@ export function createSpatialPinQuiz(
 
 function findRelatedPinForTerm(
   term: string,
-  pins: readonly StudyPinInput[],
-): StudyPinInput | null {
+  pins: readonly MinimalStudyPinInput[],
+): MinimalStudyPinInput | null {
   const lower = term.toLowerCase();
 
   // Priority 1: explicit match in pin.glossaryTerms
@@ -762,9 +827,9 @@ function findRelatedPinForTerm(
     }
   }
 
-  // Priority 2: substring match in title, summary, or signingScript
+  // Priority 2: substring match in title, summary, or signingScript/script
   for (const pin of pins) {
-    const haystack = `${pin.title} ${pin.summary} ${pin.signingScript}`.toLowerCase();
+    const haystack = `${pin.title} ${pin.summary ?? ""} ${pin.signingScript ?? ""} ${pin.script ?? ""}`.toLowerCase();
     if (haystack.includes(lower)) {
       return pin;
     }
@@ -773,14 +838,63 @@ function findRelatedPinForTerm(
   return null;
 }
 
+function deriveFallbackAslGloss(term: string): string {
+  const cleanWords = term
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9\s-]/g, "")
+    .trim();
+  if (!cleanWords) {
+    return "TERM · EXHIBIT CONCEPT";
+  }
+  if (cleanWords.length <= 6 && !cleanWords.includes(" ") && !cleanWords.includes("-")) {
+    return `fs-${cleanWords.split("").join("-")} · DOMAIN TERM`;
+  }
+  return `${cleanWords} · EXHIBIT CONCEPT`;
+}
+
+function findGlossaryLookupEntry(
+  term: string,
+  lookup: GlossaryLookupRecord | undefined,
+): GlossaryLookupEntry | null {
+  if (!lookup) return null;
+  const direct = lookup[term];
+  if (direct) return direct;
+  const lower = term.trim().toLowerCase();
+  for (const [key, entry] of Object.entries(lookup)) {
+    if (key.trim().toLowerCase() === lower) return entry;
+    if (entry.term && entry.term.trim().toLowerCase() === lower) return entry;
+  }
+  return null;
+}
+
+function isMasteredListArg(
+  arg: unknown,
+): arg is ReadonlySet<string> | readonly string[] {
+  return arg instanceof Set || Array.isArray(arg);
+}
+
 export function buildGlossaryFlashcards(
   exhibit: StudyExhibitInput,
   masteredCardIds?: ReadonlySet<string> | readonly string[],
-): AslFlashcard[] {
+): AslFlashcard[];
+export function buildGlossaryFlashcards(
+  exhibit: MinimalStudyExhibitInput,
+  glossaryLookup: GlossaryLookupRecord,
+  masteredCardIds?: ReadonlySet<string> | readonly string[],
+): GlossaryFlashcardItem[];
+export function buildGlossaryFlashcards(
+  exhibit: StudyExhibitInput | MinimalStudyExhibitInput,
+  secondArg?: ReadonlySet<string> | readonly string[] | GlossaryLookupRecord,
+  thirdArg?: ReadonlySet<string> | readonly string[],
+): Array<AslFlashcard | GlossaryFlashcardItem> {
+  const hasLookup = secondArg !== undefined && !isMasteredListArg(secondArg);
+  const glossaryLookup: GlossaryLookupRecord | undefined = hasLookup
+    ? (secondArg as GlossaryLookupRecord)
+    : undefined;
+  const rawMastered = hasLookup ? thirdArg : (secondArg as ReadonlySet<string> | readonly string[] | undefined);
   const masteredSet =
-    masteredCardIds instanceof Set
-      ? masteredCardIds
-      : new Set<string>(masteredCardIds ?? []);
+    rawMastered instanceof Set ? rawMastered : new Set<string>(rawMastered ?? []);
 
   const seenLower = new Set<string>();
   const orderedTerms: string[] = [];
@@ -794,7 +908,7 @@ export function buildGlossaryFlashcards(
     orderedTerms.push(trimmed);
   };
 
-  for (const term of exhibit.glossary) {
+  for (const term of exhibit.glossary ?? []) {
     addTerm(term);
   }
   for (const pin of exhibit.pins) {
@@ -803,24 +917,79 @@ export function buildGlossaryFlashcards(
     }
   }
 
-  return orderedTerms.map((term) => {
+  // When a caller provides a minimal exhibit (without explicit glossary arrays) alongside glossaryLookup,
+  // derive relevant terms from the lookup matched against the exhibit/pins (or all entries for exhibit-scoped maps).
+  if (orderedTerms.length === 0 && glossaryLookup) {
+    const entries = Object.entries(glossaryLookup);
+    const exhibitHaystack = [
+      exhibit.title,
+      exhibit.subtitle ?? "",
+      ...exhibit.pins.map(
+        (p) =>
+          `${p.title} ${p.summary ?? ""} ${p.signingScript ?? ""} ${"script" in p && typeof p.script === "string" ? p.script : ""}`,
+      ),
+    ]
+      .join(" ")
+      .toLowerCase();
+
+    const matched: string[] = [];
+    const unmatched: string[] = [];
+    for (const [key, entry] of entries) {
+      const displayTerm = (entry.term?.trim() || key.trim());
+      if (!displayTerm) continue;
+      if (
+        exhibitHaystack.includes(displayTerm.toLowerCase()) ||
+        exhibitHaystack.includes(key.trim().toLowerCase())
+      ) {
+        matched.push(displayTerm);
+      } else {
+        unmatched.push(displayTerm);
+      }
+    }
+
+    for (const t of matched) addTerm(t);
+    // Include remaining entries if the lookup is exhibit-scoped (<=20 entries) or if none matched textually
+    if (entries.length <= 20 || matched.length === 0) {
+      for (const t of unmatched.slice(0, entries.length <= 20 ? unmatched.length : 8)) {
+        addTerm(t);
+      }
+    }
+  }
+
+  const fallbackPin = exhibit.pins[0] ?? null;
+
+  return orderedTerms.map((rawTerm) => {
+    const lookupEntry = findGlossaryLookupEntry(rawTerm, glossaryLookup);
+    const term = lookupEntry?.term?.trim() || rawTerm;
     const cardId = `fc:${exhibit.id}:${slugifyToken(term)}`;
-    const relatedPin = findRelatedPinForTerm(term, exhibit.pins);
+    const relatedPin = findRelatedPinForTerm(term, exhibit.pins) ?? findRelatedPinForTerm(rawTerm, exhibit.pins);
+    const resolvedGloss =
+      (lookupEntry?.gloss ?? lookupEntry?.aslGloss)?.trim() || deriveFallbackAslGloss(term);
 
     if (relatedPin) {
-      const region = describeSpatialRegion(relatedPin.x, relatedPin.y);
+      const hasCoords =
+        typeof relatedPin.x === "number" &&
+        Number.isFinite(relatedPin.x) &&
+        typeof relatedPin.y === "number" &&
+        Number.isFinite(relatedPin.y);
       const contextBits = [
         `Pin ${relatedPin.index}: ${relatedPin.title}`,
-        `${region} region`,
+        ...(hasCoords ? [`${describeSpatialRegion(relatedPin.x!, relatedPin.y!)} region`] : []),
         ...(relatedPin.metricsLabel ? [relatedPin.metricsLabel] : []),
       ];
+      const pinScript = (relatedPin.signingScript ?? relatedPin.script ?? "").trim();
+      const pinSummary = (relatedPin.summary ?? "").trim();
+      const definition =
+        lookupEntry?.definition.trim() || pinSummary || pinScript || `Key visual concept for ${relatedPin.title}.`;
+
       return {
         id: cardId,
         exhibitId: exhibit.id,
         term,
-        definition: relatedPin.summary.trim() || relatedPin.signingScript.trim(),
+        aslGloss: resolvedGloss,
+        definition,
         aslContext: contextBits.join(" · "),
-        aslSignPrompt: relatedPin.signingScript.trim() || relatedPin.summary.trim(),
+        aslSignPrompt: pinScript || pinSummary || `${term}. ${definition}`,
         relatedPinId: relatedPin.id,
         relatedPinIndex: relatedPin.index,
         relatedPinTitle: relatedPin.title,
@@ -830,18 +999,21 @@ export function buildGlossaryFlashcards(
     }
 
     const fallbackDef =
+      lookupEntry?.definition.trim() ||
       exhibit.subtitle?.trim() ||
       `Key domain vocabulary term from ${exhibit.title}.`;
+
     return {
       id: cardId,
       exhibitId: exhibit.id,
       term,
+      aslGloss: resolvedGloss,
       definition: fallbackDef,
       aslContext: `${exhibit.shortLabel?.trim() || exhibit.title} · Exhibit glossary term`,
       aslSignPrompt: `${term}. ${fallbackDef}`,
-      relatedPinId: null,
-      relatedPinIndex: null,
-      relatedPinTitle: null,
+      relatedPinId: hasLookup ? (fallbackPin?.id ?? "") : null,
+      relatedPinIndex: hasLookup ? (fallbackPin?.index ?? null) : null,
+      relatedPinTitle: hasLookup ? (fallbackPin?.title ?? "") : null,
       mastered: masteredSet.has(cardId),
     };
   });
@@ -852,7 +1024,9 @@ export function createAslFlashcardDeck(
   options: CreateFlashcardDeckOptions = {},
 ): AslFlashcardDeckController {
   const masteredSet = new Set<string>(options.masteredCardIds ?? []);
-  let cards: AslFlashcard[] = buildGlossaryFlashcards(exhibit, masteredSet);
+  let cards: AslFlashcard[] = options.glossaryLookup
+    ? buildGlossaryFlashcards(exhibit, options.glossaryLookup, masteredSet)
+    : buildGlossaryFlashcards(exhibit, masteredSet);
   const validCardIds = new Set(cards.map((c) => c.id));
   for (const id of Array.from(masteredSet)) {
     if (!validCardIds.has(id)) {
@@ -1159,4 +1333,254 @@ export function createStudyEngine(
       });
     },
   };
+}
+
+// ---------------------------------------------------------------------------
+// Direct Exhibit Progress Persistence (IndexedDB "sightline-study-v1" + localStorage fallback)
+// ---------------------------------------------------------------------------
+
+const memoryStudyProgressFallback = new Map<string, StudyProgressSnapshot>();
+
+function normalizeStudyProgressSnapshot(raw: unknown): StudyProgressSnapshot | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const exhibitId = typeof obj["exhibitId"] === "string" ? obj["exhibitId"].trim() : "";
+  if (!exhibitId) return null;
+  const updatedRaw = obj["updatedAt"];
+  const updatedAt =
+    typeof updatedRaw === "number" && Number.isFinite(updatedRaw) && updatedRaw > 0
+      ? Math.floor(updatedRaw)
+      : Date.now();
+  return {
+    exhibitId,
+    bestQuizScore: normalizeNonNegInt(obj["bestQuizScore"]),
+    quizTotal: normalizeNonNegInt(obj["quizTotal"]),
+    masteredCardIds: normalizeStringArray(obj["masteredCardIds"]),
+    updatedAt,
+  };
+}
+
+function resolveIdbFactory(options?: StudyProgressIoOptions): IDBFactory | null {
+  if (options && "indexedDB" in options) {
+    return options.indexedDB ?? null;
+  }
+  try {
+    return typeof globalThis !== "undefined" && globalThis.indexedDB
+      ? globalThis.indexedDB
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveLocalStorage(options?: StudyProgressIoOptions): Storage | null {
+  if (options && "localStorage" in options) {
+    return options.localStorage ?? null;
+  }
+  try {
+    return typeof globalThis !== "undefined" && globalThis.localStorage
+      ? globalThis.localStorage
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function openStudyProgressDb(idb: IDBFactory): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    let req: IDBOpenDBRequest;
+    try {
+      req = idb.open(STUDY_PROGRESS_DB_NAME, STUDY_PROGRESS_DB_VERSION);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(STUDY_PROGRESS_STORE_NAME)) {
+        db.createObjectStore(STUDY_PROGRESS_STORE_NAME, { keyPath: "exhibitId" });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error ?? new Error("Failed to open sightline-study-v1 IndexedDB"));
+    req.onblocked = () => reject(new Error("sightline-study-v1 IndexedDB open blocked"));
+  });
+}
+
+function readFromStudyIdb(
+  idb: IDBFactory,
+  exhibitId: string,
+): Promise<StudyProgressSnapshot | null> {
+  return openStudyProgressDb(idb).then(
+    (db) =>
+      new Promise<StudyProgressSnapshot | null>((resolve, reject) => {
+        try {
+          const tx = db.transaction(STUDY_PROGRESS_STORE_NAME, "readonly");
+          const store = tx.objectStore(STUDY_PROGRESS_STORE_NAME);
+          const req = store.get(exhibitId);
+          req.onsuccess = () => {
+            const parsed = normalizeStudyProgressSnapshot(req.result);
+            try {
+              db.close();
+            } catch {
+              // Ignore close errors
+            }
+            resolve(parsed);
+          };
+          req.onerror = () => {
+            try {
+              db.close();
+            } catch {
+              // Ignore close errors
+            }
+            reject(req.error ?? new Error("IndexedDB read error"));
+          };
+        } catch (err) {
+          try {
+            db.close();
+          } catch {
+            // Ignore close errors
+          }
+          reject(err);
+        }
+      }),
+  );
+}
+
+function writeToStudyIdb(
+  idb: IDBFactory,
+  snapshot: StudyProgressSnapshot,
+): Promise<void> {
+  return openStudyProgressDb(idb).then(
+    (db) =>
+      new Promise<void>((resolve, reject) => {
+        try {
+          const tx = db.transaction(STUDY_PROGRESS_STORE_NAME, "readwrite");
+          const store = tx.objectStore(STUDY_PROGRESS_STORE_NAME);
+          const req = store.put(snapshot);
+          tx.oncomplete = () => {
+            try {
+              db.close();
+            } catch {
+              // Ignore close errors
+            }
+            resolve();
+          };
+          tx.onerror = () => {
+            try {
+              db.close();
+            } catch {
+              // Ignore close errors
+            }
+            reject(tx.error ?? req.error ?? new Error("IndexedDB write error"));
+          };
+          tx.onabort = () => {
+            try {
+              db.close();
+            } catch {
+              // Ignore close errors
+            }
+            reject(tx.error ?? new Error("IndexedDB write aborted"));
+          };
+        } catch (err) {
+          try {
+            db.close();
+          } catch {
+            // Ignore close errors
+          }
+          reject(err);
+        }
+      }),
+  );
+}
+
+/**
+ * Loads persisted study progress for an exhibit from IndexedDB (`sightline-study-v1`),
+ * automatically falling back to `localStorage` (and safe in-memory store when headless).
+ */
+export async function loadStudyProgress(
+  exhibitId: string,
+  options?: StudyProgressIoOptions,
+): Promise<StudyProgressSnapshot | null> {
+  const cleanId = exhibitId.trim();
+  if (!cleanId) return null;
+
+  const idb = resolveIdbFactory(options);
+  if (idb) {
+    try {
+      const fromIdb = await readFromStudyIdb(idb, cleanId);
+      if (fromIdb) return fromIdb;
+    } catch {
+      // Fall through cleanly to localStorage fallback
+    }
+  }
+
+  const ls = resolveLocalStorage(options);
+  if (ls) {
+    try {
+      const raw = ls.getItem(`${STUDY_PROGRESS_LS_PREFIX}${cleanId}`);
+      if (raw) {
+        const parsed = normalizeStudyProgressSnapshot(JSON.parse(raw));
+        if (parsed) return parsed;
+      }
+    } catch {
+      // Corrupted JSON or blocked localStorage returns null / falls back cleanly
+    }
+  }
+
+  if (!idb && !ls) {
+    const cached = memoryStudyProgressFallback.get(cleanId);
+    if (cached) {
+      return {
+        ...cached,
+        masteredCardIds: [...cached.masteredCardIds],
+      };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Saves study progress for an exhibit to IndexedDB (`sightline-study-v1`),
+ * automatically falling back to `localStorage` (and safe in-memory store when headless).
+ */
+export async function saveStudyProgress(
+  snapshot: StudyProgressSnapshot,
+  options?: StudyProgressIoOptions,
+): Promise<void> {
+  const normalized = normalizeStudyProgressSnapshot(snapshot);
+  if (!normalized) return;
+
+  const idb = resolveIdbFactory(options);
+  if (idb) {
+    try {
+      await writeToStudyIdb(idb, normalized);
+      return;
+    } catch {
+      // Fall through cleanly to localStorage fallback
+    }
+  }
+
+  const ls = resolveLocalStorage(options);
+  if (ls) {
+    try {
+      ls.setItem(
+        `${STUDY_PROGRESS_LS_PREFIX}${normalized.exhibitId}`,
+        JSON.stringify(normalized),
+      );
+      return;
+    } catch {
+      // Fall through to in-memory fallback if storage quota or privacy mode rejects writes
+    }
+  }
+
+  memoryStudyProgressFallback.set(normalized.exhibitId, {
+    ...normalized,
+    masteredCardIds: [...normalized.masteredCardIds],
+  });
+}
+
+export function clearMemoryStudyProgressFallback(): void {
+  memoryStudyProgressFallback.clear();
 }

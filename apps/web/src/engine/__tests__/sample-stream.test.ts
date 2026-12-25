@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import {
+  SAMPLE_MATTE_FILL,
   SAMPLE_STREAM_FPS,
   SAMPLE_STREAM_HEIGHT,
   SAMPLE_STREAM_WIDTH,
@@ -48,7 +49,7 @@ describe("sample-stream same-origin untainted 640x480 WebRTC parity", () => {
       width: 0,
       height: 0,
       getContext: vi.fn(() => ({
-        fillStyle: "#272729",
+        fillStyle: "#11151e",
         fillRect,
         drawImage,
       })),
@@ -93,6 +94,7 @@ describe("sample-stream same-origin untainted 640x480 WebRTC parity", () => {
     });
 
     const handle = await controller.prepare("/samples/noaa-lightning-asl-18s.mp4");
+    expect(SAMPLE_MATTE_FILL).toBe("#11151e");
     expect(fakeCanvas.width).toBe(SAMPLE_STREAM_WIDTH);
     expect(fakeCanvas.height).toBe(SAMPLE_STREAM_HEIGHT);
     expect(captureStream).toHaveBeenCalledWith(SAMPLE_STREAM_FPS);
