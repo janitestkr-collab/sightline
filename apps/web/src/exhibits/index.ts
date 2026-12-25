@@ -307,8 +307,6 @@ export const BUILTIN_EXHIBITS: ExhibitAsset[] = [
     plateAlt: 'Dark-studio cutaway plate of the James Webb Space Telescope showing the 18-segment gold hexagonal primary mirror, tripod secondary mirror, aft optics assembly, and five-layer Kapton sunshield.',
     aspectWidth: 1600,
     aspectHeight: 900,
-    sampleVideo: '/samples/noaa-lightning-asl-18s.mp4',
-    sampleLabel: 'US Gov PD ASL Reference Clip (18s)',
     attribution: {
       author: 'NASA/STScI Optical Design Inspiration',
       license: 'PD-USGov-NASA reference; custom dark-studio cutaway plate',
@@ -416,8 +414,6 @@ export const BUILTIN_EXHIBITS: ExhibitAsset[] = [
     plateAlt: 'Dark-studio molecular cutaway plate of a DNA replication fork showing helicase unwinding the double helix, continuous leading strand synthesis by DNA polymerase, lagging strand Okazaki fragments, and DNA ligase sealing.',
     aspectWidth: 1600,
     aspectHeight: 900,
-    sampleVideo: '/samples/noaa-lightning-asl-18s.mp4',
-    sampleLabel: 'US Gov PD ASL Reference Clip (18s)',
     attribution: {
       author: 'OpenStax Biology 2e Fig. 14.12 Reference',
       license: 'CC BY 4.0 reference; custom dark-studio cutaway plate',

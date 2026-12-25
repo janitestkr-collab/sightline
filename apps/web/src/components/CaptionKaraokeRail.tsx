@@ -1,12 +1,13 @@
-import type { CSSProperties } from 'react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type { GlossaryTermNote } from '../exhibits/glossary-notes';
 import type {
   EngineSessionSnapshot,
+  ExhibitAsset,
   StageMode,
   TargetLanguage,
   TranscriptSegment,
 } from '../state/types';
-import { CheckIcon, EditIcon } from './Icons';
+import { CheckIcon, CloseIcon, EditIcon, SigningHandIcon } from './Icons';
 
 export interface CaptionKaraokeRailProps {
   segments: TranscriptSegment[];
@@ -15,11 +16,12 @@ export interface CaptionKaraokeRailProps {
   targetLanguage: TargetLanguage;
   engineState: EngineSessionSnapshot;
   apiAvailable: boolean;
+  exhibit?: ExhibitAsset;
   stageMode?: StageMode;
   glossaryTerms?: string[];
   activeGlossaryTerm?: string | null;
   guardrailBlocked?: boolean;
-  onSignGlossaryTerm?: (term: string) => void;
+  onSignGlossaryTerm?: (term: string, options?: { startSessionIfIdle?: boolean }) => void;
   onSubmitFeedback: (segmentId: string, rating: 'good' | 'bad', correction?: string) => Promise<boolean>;
   onOpenByok: () => void;
 }
@@ -31,6 +33,7 @@ export function CaptionKaraokeRail({
   targetLanguage,
   engineState,
   apiAvailable,
+  exhibit,
   stageMode = 'explore',
   glossaryTerms = [],
   activeGlossaryTerm = null,
@@ -39,10 +42,16 @@ export function CaptionKaraokeRail({
   onSubmitFeedback,
   onOpenByok,
 }: CaptionKaraokeRailProps) {
+  const glossaryStripRef = useRef<HTMLDivElement | null>(null);
+  const lastChipRef = useRef<HTMLButtonElement | null>(null);
   const [feedbackOpen, setFeedbackOpen] = useState(false);
   const [correctionDraft, setCorrectionDraft] = useState('');
   const [sending, setSending] = useState(false);
   const [feedbackNotice, setFeedbackNotice] = useState<string | null>(null);
+  const [selectedTermPopover, setSelectedTermPopover] = useState<string | null>(null);
+  const [popoverNote, setPopoverNote] = useState<GlossaryTermNote | null>(null);
+  const [fadeLeft, setFadeLeft] = useState(false);
+  const [fadeRight, setFadeRight] = useState(false);
 
   // Defense-in-depth Explore isolation: never let background SLR deltas overwrite pin captions
   const visibleSegments = useMemo(() => {
@@ -58,6 +67,8 @@ export function CaptionKaraokeRail({
       ? null
       : ([...visibleSegments].reverse().find((s) => s.feedbackEligible) ?? null);
 
+  const isLiveSession = engineState.sessionOrigin === 'live_api';
+
   const statusLabel = (() => {
     if (engineState.phase === 'error') return 'Session Paused';
     if (engineState.phase === 'waiting' && engineState.queuePosition !== null) {
@@ -66,7 +77,7 @@ export function CaptionKaraokeRail({
     if (engineState.isSpeakingTts) {
       return engineState.ttsOrigin === 'live_api' ? 'Voice Playing' : 'Visual Sweep';
     }
-    if (engineState.sessionOrigin === 'live_api') {
+    if (isLiveSession) {
       if (engineState.slgState === 'signing') return 'Avatar Signing';
       if (stageMode !== 'explore' && engineState.sadState === 'signing') return 'Live Signing';
       return 'Live Ready';
@@ -81,6 +92,61 @@ export function CaptionKaraokeRail({
     () => Array.from(new Set(glossaryTerms.filter(Boolean))).slice(0, 5),
     [glossaryTerms],
   );
+
+  // Close inline ASL Term Popover cleanly when exhibit changes or Escape is pressed
+  useEffect(() => {
+    setSelectedTermPopover(null);
+    setPopoverNote(null);
+  }, [exhibit?.id]);
+
+  // Lazy-load glossary term definitions only when a chip is opened (keeps initial bundle lean)
+  useEffect(() => {
+    if (!selectedTermPopover) {
+      setPopoverNote(null);
+      return;
+    }
+    let cancelled = false;
+    void import('../exhibits/glossary-notes').then((mod) => {
+      if (!cancelled) {
+        setPopoverNote(mod.lookupGlossaryTermNote(selectedTermPopover, exhibit));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedTermPopover, exhibit]);
+
+  useEffect(() => {
+    if (!selectedTermPopover) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setSelectedTermPopover(null);
+        lastChipRef.current?.focus();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectedTermPopover]);
+
+  // Mandate #3: Mobile horizontal scroll-fade cues on glossary chip strip
+  useEffect(() => {
+    const scroller = glossaryStripRef.current;
+    if (!scroller) return;
+    const syncFades = () => {
+      const maxScroll = scroller.scrollWidth - scroller.clientWidth;
+      setFadeLeft(scroller.scrollLeft > 4);
+      setFadeRight(maxScroll - scroller.scrollLeft > 4);
+    };
+    syncFades();
+    scroller.addEventListener('scroll', syncFades, { passive: true });
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(syncFades) : null;
+    ro?.observe(scroller);
+    return () => {
+      scroller.removeEventListener('scroll', syncFades);
+      ro?.disconnect();
+    };
+  }, [visibleGlossaryTerms]);
 
   const fullText = visibleSegments.map((s) => s.text).join(' ').trim();
   const words = fullText.split(/\s+/).filter(Boolean);
@@ -129,6 +195,7 @@ export function CaptionKaraokeRail({
     <section className="caption-rail" aria-label="Live captions and status">
       <div className="caption-rail-inner">
         <div className="caption-copy-stack" aria-live="polite" aria-atomic="false">
+          {/* Mandate #8: Single stable <p> node inside aria-live (no key={fullText} remounting) */}
           {engineState.errorMessage ? (
             <p className="caption-live-line">
               {engineState.errorMessage}{' '}
@@ -142,7 +209,7 @@ export function CaptionKaraokeRail({
             <p className="caption-live-line">
               {words.map((word, idx) => (
                 <span
-                  key={`${word}-${idx}`}
+                  key={`${idx}-${word}`}
                   className="karaoke-word"
                   data-spoken={idx === engineState.activeKaraokeWordIndex ? 'active' : 'idle'}
                 >
@@ -151,34 +218,21 @@ export function CaptionKaraokeRail({
               ))}
             </p>
           ) : (
-            <p className="caption-live-line" key={fullText}>
-              {visibleSegments.map((seg) => {
-                const segWords = seg.text.trim().split(/\s+/).filter(Boolean);
-                return (
-                  <span
-                    key={seg.id}
-                    className={
-                      seg.state === 'tentative'
-                        ? 'caption-segment-tentative'
-                        : seg.state === 'finalizing'
-                          ? 'caption-segment-finalizing'
-                          : 'caption-segment-final'
-                    }
-                  >
-                    {segWords.map((word, wordIdx) => (
-                      <span
-                        key={`${seg.id}-${wordIdx}`}
-                        className="caption-word-tok"
-                        data-tok-reveal="true"
-                        style={{ '--tok-i': Math.min(wordIdx, 7) } as CSSProperties}
-                      >
-                        {word}
-                        {'\u00A0'}
-                      </span>
-                    ))}
-                  </span>
-                );
-              })}
+            <p className="caption-live-line">
+              {visibleSegments.map((seg) => (
+                <span
+                  key={seg.id}
+                  className={
+                    seg.state === 'tentative'
+                      ? 'caption-segment-tentative'
+                      : seg.state === 'finalizing'
+                        ? 'caption-segment-finalizing'
+                        : 'caption-segment-final'
+                  }
+                >
+                  {seg.text}{' '}
+                </span>
+              ))}
             </p>
           )}
 
@@ -192,23 +246,85 @@ export function CaptionKaraokeRail({
           ) : null}
 
           {visibleGlossaryTerms.length > 0 && onSignGlossaryTerm ? (
-            <div className="caption-glossary-strip" role="group" aria-label="Sign glossary terms in ASL">
-              {visibleGlossaryTerms.map((term) => {
-                const pressed = activeGlossaryTerm === term;
-                return (
-                  <button
-                    key={term}
-                    type="button"
-                    className="glossary-sign-chip"
-                    aria-pressed={pressed}
-                    aria-label={`Sign glossary term ${term} on ASL avatar`}
-                    disabled={guardrailBlocked}
-                    onClick={() => onSignGlossaryTerm(term)}
-                  >
-                    {term}
-                  </button>
-                );
-              })}
+            <div className="caption-glossary-wrap">
+              <div
+                ref={glossaryStripRef}
+                className="caption-glossary-strip"
+                data-fade-left={fadeLeft ? 'true' : 'false'}
+                data-fade-right={fadeRight ? 'true' : 'false'}
+                role="group"
+                aria-label="Inspect or sign glossary terms in ASL"
+              >
+                {visibleGlossaryTerms.map((term) => {
+                  const pressed = activeGlossaryTerm === term || selectedTermPopover === term;
+                  return (
+                    <button
+                      key={term}
+                      type="button"
+                      className="glossary-sign-chip"
+                      aria-pressed={pressed}
+                      aria-expanded={selectedTermPopover === term}
+                      aria-label={`Inspect or sign glossary term ${term} in ASL`}
+                      disabled={guardrailBlocked}
+                      onClick={(e) => {
+                        lastChipRef.current = e.currentTarget;
+                        setSelectedTermPopover((prev) => (prev === term ? null : term));
+                        if (isLiveSession) {
+                          onSignGlossaryTerm(term);
+                        }
+                      }}
+                    >
+                      {term}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Mandate #5: Inline ASL Term Popover (zero silent no-ops when idle) */}
+              {selectedTermPopover && popoverNote ? (
+                <div
+                  className="glossary-term-popover"
+                  role="region"
+                  aria-label={`ASL term details for ${selectedTermPopover}`}
+                >
+                  <div className="glossary-popover-header">
+                    <div className="glossary-popover-title-group">
+                      <strong className="glossary-popover-title">{selectedTermPopover}</strong>
+                      <span className="glossary-gloss-badge">{popoverNote.aslGloss}</span>
+                    </div>
+                    <button
+                      type="button"
+                      className="glossary-popover-close"
+                      aria-label={`Close ${selectedTermPopover} term details`}
+                      onClick={() => {
+                        setSelectedTermPopover(null);
+                        lastChipRef.current?.focus();
+                      }}
+                    >
+                      <CloseIcon size={15} />
+                    </button>
+                  </div>
+                  <p className="glossary-popover-def">{popoverNote.definition}</p>
+                  <div className="glossary-popover-actions">
+                    <button
+                      type="button"
+                      className="btn-matte-pill"
+                      disabled={guardrailBlocked}
+                      onClick={() => {
+                        onSignGlossaryTerm(selectedTermPopover, { startSessionIfIdle: true });
+                      }}
+                    >
+                      <SigningHandIcon size={15} />
+                      <span>{isLiveSession ? 'Sign Again' : 'Sign Live'}</span>
+                    </button>
+                    <span className="form-hint">
+                      {isLiveSession
+                        ? 'Sending directly to Sign-Speak slg.3 avatar.'
+                        : 'Starts a live Sign-Speak slg.3 session to sign this term.'}
+                    </span>
+                  </div>
+                </div>
+              ) : null}
             </div>
           ) : null}
         </div>

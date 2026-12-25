@@ -19,6 +19,7 @@ import {
   type AutoPinnedSpot,
   type CloudDeckPayloadLike,
   type TourControllerLike,
+  type TourProgressTick,
 } from './v2-engine-registry';
 import type {
   AvatarAnchor,
@@ -29,6 +30,8 @@ import type {
   EngineSessionSnapshot,
   ExhibitAsset,
   GuardrailResult,
+  NoticeBannerState,
+  PendingAutoPinReview,
   PinAnnotation,
   PinThreadMessage,
   SlgBackingMode,
@@ -100,8 +103,6 @@ function cloudPayloadToExhibitAsset(
     extractedText: deck.extractedText,
     pageCount: deck.pageCount,
     currentPage: deck.currentPage,
-    sampleVideo: BUILTIN_EXHIBITS[0]!.sampleVideo,
-    sampleLabel: 'US Gov PD ASL Reference Clip (18s)',
     cloudDeckId,
     threads: threads.map((t) => ({ ...t })),
     attribution: { ...deck.attribution },
@@ -201,8 +202,9 @@ function cloneExhibits(list: ExhibitAsset[]): ExhibitAsset[] {
   }));
 }
 
-function loadStoredCustomExhibits(): ExhibitAsset[] {
+function loadLegacyCustomExhibitsOnce(): ExhibitAsset[] {
   try {
+    if (typeof window === 'undefined') return [];
     const raw = window.localStorage.getItem(CUSTOM_EXHIBITS_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw) as ExhibitAsset[];
@@ -213,14 +215,16 @@ function loadStoredCustomExhibits(): ExhibitAsset[] {
   }
 }
 
-function persistCustomExhibits(exhibits: ExhibitAsset[]): boolean {
-  try {
-    const customs = exhibits.filter((e) => e.sourceKind === 'custom');
-    window.localStorage.setItem(CUSTOM_EXHIBITS_STORAGE_KEY, JSON.stringify(customs));
-    return true;
-  } catch {
-    return false;
-  }
+function tourStructureChanged(prev: TourSnapshot | null, next: TourSnapshot): boolean {
+  if (!prev) return true;
+  return (
+    prev.status !== next.status ||
+    prev.pauseReason !== next.pauseReason ||
+    prev.currentIndex !== next.currentIndex ||
+    prev.totalSteps !== next.totalSteps ||
+    prev.currentStep?.pinId !== next.currentStep?.pinId ||
+    prev.awaitingSlgDone !== next.awaitingSlgDone
+  );
 }
 
 const INITIAL_ENGINE_SNAPSHOT: EngineSessionSnapshot = {
@@ -318,7 +322,7 @@ export async function enableHearingMicWithUpgrade(
 export function useWorkspaceStore() {
   const [exhibits, setExhibits] = useState<ExhibitAsset[]>(() => [
     ...cloneExhibits(BUILTIN_EXHIBITS),
-    ...loadStoredCustomExhibits(),
+    ...loadLegacyCustomExhibitsOnce(),
   ]);
   const [activeExhibitId, setActiveExhibitId] = useState<string>(BUILTIN_EXHIBITS[0]!.id);
   const [activePinId, setActivePinId] = useState<string>(BUILTIN_EXHIBITS[0]!.pins[1]!.id);
@@ -349,8 +353,18 @@ export function useWorkspaceStore() {
   const [publishingCloud, setPublishingCloud] = useState<boolean>(false);
   const [lastShareUrl, setLastShareUrl] = useState<string | null>(null);
 
-  // Drawers & Modals
+  // Drawers, Dialogs & Deaf Study / Review Surfaces
   const [pinDrawerOpen, setPinDrawerOpen] = useState<boolean>(false);
+  const [pinDrawerTab, setPinDrawerTab] = useState<'edit' | 'qa'>('edit');
+  const [studyDialogOpen, setStudyDialogOpen] = useState<boolean>(false);
+  const [pendingAutoPinReview, setPendingAutoPinReview] = useState<PendingAutoPinReview | null>(null);
+  const [pdfThumbnailsByExhibit, setPdfThumbnailsByExhibit] = useState<
+    Record<string, Record<number, string>>
+  >({});
+  const [previewPlaybackRate, setPreviewPlaybackRate] = useState<number>(1);
+  const [previewMirrored, setPreviewMirrored] = useState<boolean>(false);
+  const [previewLoop, setPreviewLoop] = useState<boolean>(true);
+  const [noticeBanner, setNoticeBanner] = useState<NoticeBannerState | null>(null);
   const [consentOpen, setConsentOpen] = useState<boolean>(false);
   const [biometricConsented, setBiometricConsented] = useState<boolean>(false);
   const [pendingConsentAction, setPendingConsentAction] = useState<(() => void) | null>(null);
@@ -382,7 +396,12 @@ export function useWorkspaceStore() {
   const pdfFilesRef = useRef<Map<string, File>>(new Map());
   const pdfBuffersRef = useRef<Map<string, ArrayBuffer>>(new Map());
   const sanitizedSvgRef = useRef<Map<string, string>>(new Map());
+  const editTokensRef = useRef<Map<string, string>>(new Map());
+  const lastPersistedExhibitsRef = useRef<Map<string, ExhibitAsset>>(new Map());
+  const idbPersistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const tourControllerRef = useRef<TourControllerLike | null>(null);
+  const tourProgressListenersRef = useRef<Set<(tick: TourProgressTick) => void>>(new Set());
+  const lastTourStructureRef = useRef<TourSnapshot | null>(INITIAL_TOUR_SNAPSHOT);
   const glossaryClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const idbHydratedRef = useRef<boolean>(false);
   const pinRenderTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -391,7 +410,27 @@ export function useWorkspaceStore() {
   const translationCacheRef = useRef<Map<string, { text: string; origin: 'live_api' | 'offline_fallback' }>>(
     new Map(),
   );
-  const storageWarnedRef = useRef<boolean>(false);
+
+  const showNoticeBanner = useCallback(
+    (message: string, tone: 'error' | 'info' = 'error', allowByokRecovery = false) => {
+      setNoticeBanner({
+        id: `notice_${Date.now()}`,
+        tone,
+        message,
+        allowByokRecovery,
+      });
+    },
+    [],
+  );
+
+  const dismissNoticeBanner = useCallback(() => {
+    setNoticeBanner(null);
+  }, []);
+
+  const openPinDrawer = useCallback((tab: 'edit' | 'qa' = 'edit') => {
+    setPinDrawerTab(tab);
+    setPinDrawerOpen(true);
+  }, []);
 
   const exhibitsRef = useRef(exhibits);
   exhibitsRef.current = exhibits;
@@ -467,6 +506,7 @@ export function useWorkspaceStore() {
       if (pinRenderTimerRef.current) clearTimeout(pinRenderTimerRef.current);
       if (undoBurstTimerRef.current) clearTimeout(undoBurstTimerRef.current);
       if (glossaryClearTimerRef.current) clearTimeout(glossaryClearTimerRef.current);
+      if (idbPersistTimerRef.current) clearTimeout(idbPersistTimerRef.current);
       tourControllerRef.current?.dispose();
       tourControllerRef.current = null;
       webcamStreamRef.current?.getTracks().forEach((t) => t.stop());
@@ -491,6 +531,14 @@ export function useWorkspaceStore() {
           if (rec.pdfBuffer && rec.pdfBuffer.byteLength > 0) {
             pdfBuffersRef.current.set(rec.id, rec.pdfBuffer.slice(0));
           }
+          if (rec.cloudDeckId && rec.editToken) {
+            editTokensRef.current.set(rec.cloudDeckId, rec.editToken);
+          }
+        }
+        for (const patch of storedPatches) {
+          if (patch.cloudDeckId && patch.editToken) {
+            editTokensRef.current.set(patch.cloudDeckId, patch.editToken);
+          }
         }
 
         if (storedCustoms.length > 0 || storedPatches.length > 0) {
@@ -499,23 +547,33 @@ export function useWorkspaceStore() {
             const merged = prev.map((ex) => {
               const patch = patchMap.get(ex.id);
               if (!patch) return ex;
-              return {
+              const updated: ExhibitAsset = {
                 ...ex,
                 pins: patch.pins.length > 0 ? patch.pins : ex.pins,
                 glossary: patch.glossary.length > 0 ? patch.glossary : ex.glossary,
                 threads: patch.threads ?? ex.threads ?? [],
                 cloudDeckId: patch.cloudDeckId ?? ex.cloudDeckId,
               };
+              lastPersistedExhibitsRef.current.set(updated.id, updated);
+              return updated;
             });
             const existingIds = new Set(merged.map((e) => e.id));
             const extraCustoms = storedCustoms
-              .map((r) => ({
-                ...r.exhibit,
-                cloudDeckId: r.cloudDeckId ?? r.exhibit.cloudDeckId,
-              }))
+              .map((r) => {
+                const hydrated: ExhibitAsset = {
+                  ...r.exhibit,
+                  cloudDeckId: r.cloudDeckId ?? r.exhibit.cloudDeckId,
+                };
+                lastPersistedExhibitsRef.current.set(hydrated.id, hydrated);
+                return hydrated;
+              })
               .filter((e) => !existingIds.has(e.id));
             return [...merged, ...extraCustoms];
           });
+        } else {
+          for (const ex of exhibitsRef.current) {
+            lastPersistedExhibitsRef.current.set(ex.id, ex);
+          }
         }
       } catch {
         // Ignore IndexedDB unavailability
@@ -533,7 +591,9 @@ export function useWorkspaceStore() {
         const fetched = await deckStore.fetchCloudDeck?.({ deckId });
         if (cancelled) return;
         if (!fetched) {
-          setAssertiveAnnouncement(`Shared deck ${deckId} was not found.`);
+          const msg = `Shared deck "${deckId}" was not found or has expired. Showing default exhibit.`;
+          setAssertiveAnnouncement(msg);
+          showNoticeBanner(msg, 'error');
           return;
         }
         const hydratedExhibit = cloudPayloadToExhibitAsset(
@@ -553,9 +613,12 @@ export function useWorkspaceStore() {
         setPoliteAnnouncement(`Loaded shared deck ${hydratedExhibit.title}.`);
       } catch (err) {
         if (!cancelled) {
-          setAssertiveAnnouncement(
-            err instanceof Error ? err.message : `Could not load shared deck ${deckId}.`,
-          );
+          const msg =
+            err instanceof Error
+              ? `Could not load shared deck "${deckId}": ${err.message}`
+              : `Could not load shared deck "${deckId}".`;
+          setAssertiveAnnouncement(msg);
+          showNoticeBanner(msg, 'error');
         }
       }
     };
@@ -564,7 +627,7 @@ export function useWorkspaceStore() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [showNoticeBanner]);
 
   // Apply root visual preference attributes
   useEffect(() => {
@@ -577,43 +640,49 @@ export function useWorkspaceStore() {
     document.title = `${activeExhibit.shortLabel}: Sightline Spatial ASL Studio`;
   }, [activeExhibit.shortLabel]);
 
-  // Persist custom exhibits & built-in patches to IndexedDB (and localStorage fallback)
+  // Mandate #4: Dirty-only asynchronous IndexedDB persistence (ZERO sync localStorage base64 writes)
   useEffect(() => {
-    const ok = persistCustomExhibits(exhibits);
-    if (!ok && !storageWarnedRef.current) {
-      storageWarnedRef.current = true;
-      setPoliteAnnouncement(
-        'Browser storage is full; large uploaded exhibits remain available for this session.',
-      );
+    if (!idbHydratedRef.current) return;
+    const dirtyExhibits = exhibits.filter((ex) => lastPersistedExhibitsRef.current.get(ex.id) !== ex);
+    if (dirtyExhibits.length === 0) return;
+
+    if (idbPersistTimerRef.current) {
+      clearTimeout(idbPersistTimerRef.current);
     }
 
-    if (!idbHydratedRef.current) return;
-    const deckStore = getV2Engines().deckStore;
-    const now = Date.now();
-    for (const ex of exhibits) {
-      if (ex.sourceKind === 'custom') {
-        void deckStore.saveCustomExhibit?.({
-          id: ex.id,
-          exhibit: ex,
-          pdfBuffer: pdfBuffersRef.current.get(ex.id),
-          cloudDeckId: ex.cloudDeckId,
-          updatedAtMs: now,
-        });
-      } else if (
-        (ex.threads && ex.threads.length > 0) ||
-        ex.cloudDeckId ||
-        ex.pins.some((p) => p.annotations.length > 0 || p.manualAvatarAnchor)
-      ) {
-        void deckStore.saveExhibitPatch?.({
-          exhibitId: ex.id,
-          pins: ex.pins,
-          glossary: ex.glossary,
-          threads: ex.threads,
-          cloudDeckId: ex.cloudDeckId,
-          updatedAtMs: now,
-        });
+    idbPersistTimerRef.current = setTimeout(() => {
+      idbPersistTimerRef.current = null;
+      const deckStore = getV2Engines().deckStore;
+      const now = Date.now();
+      for (const ex of dirtyExhibits) {
+        lastPersistedExhibitsRef.current.set(ex.id, ex);
+        const editToken = ex.cloudDeckId ? editTokensRef.current.get(ex.cloudDeckId) : undefined;
+        if (ex.sourceKind === 'custom') {
+          void deckStore.saveCustomExhibit?.({
+            id: ex.id,
+            exhibit: ex,
+            pdfBuffer: pdfBuffersRef.current.get(ex.id),
+            cloudDeckId: ex.cloudDeckId,
+            editToken,
+            updatedAtMs: now,
+          });
+        } else if (
+          (ex.threads && ex.threads.length > 0) ||
+          ex.cloudDeckId ||
+          ex.pins.some((p) => p.annotations.length > 0 || p.manualAvatarAnchor)
+        ) {
+          void deckStore.saveExhibitPatch?.({
+            exhibitId: ex.id,
+            pins: ex.pins,
+            glossary: ex.glossary,
+            threads: ex.threads,
+            cloudDeckId: ex.cloudDeckId,
+            editToken,
+            updatedAtMs: now,
+          });
+        }
       }
-    }
+    }, 240);
   }, [exhibits]);
 
   // Fetch usage telemetry when BYOK opens or changes
@@ -901,7 +970,7 @@ export function useWorkspaceStore() {
       }
 
       if (e.metaKey || e.ctrlKey || e.altKey) return;
-      if (pinDrawerOpen || consentOpen || byokOpen) return;
+      if (pinDrawerOpen || consentOpen || byokOpen || studyDialogOpen || Boolean(pendingAutoPinReview)) return;
       if (targetEl?.closest('[role="tablist"], [role="menu"], dialog[open]')) return;
 
       if (e.key.toLowerCase() === 'p' && stageModeRef.current === 'explore') {
@@ -921,7 +990,7 @@ export function useWorkspaceStore() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [undo, redo, cyclePin, pinDrawerOpen, consentOpen, byokOpen]);
+  }, [undo, redo, cyclePin, pinDrawerOpen, consentOpen, byokOpen, studyDialogOpen, pendingAutoPinReview]);
 
   // Pin CRUD operations (with debounced Undo bursts for rapid typing)
   const createPinAt = useCallback(
@@ -1041,11 +1110,57 @@ export function useWorkspaceStore() {
     [activeExhibit, commitExhibitMutation],
   );
 
-  // Custom Slide / PDF / Image Upload with Zero-Cost Auto-Pin Extraction & IndexedDB persistence
+  // Custom Deck CRUD (Mandate #6: Delete & Rename custom decks in Library Popover and Pin Studio)
+  const deleteCustomExhibit = useCallback(
+    (exhibitId: string) => {
+      const target = exhibitsRef.current.find((e) => e.id === exhibitId);
+      if (!target || target.sourceKind !== 'custom') return;
+      const nextList = exhibitsRef.current.filter((e) => e.id !== exhibitId);
+      const fallback = nextList[0] ?? BUILTIN_EXHIBITS[0]!;
+      const nextActiveId = activeExhibitIdRef.current === exhibitId ? fallback.id : activeExhibitIdRef.current;
+      const nextActiveEx = nextList.find((e) => e.id === nextActiveId) ?? fallback;
+      const nextPinId =
+        activeExhibitIdRef.current === exhibitId
+          ? nextActiveEx.pins[1]?.id ?? nextActiveEx.pins[0]!.id
+          : activePinIdRef.current;
+
+      commitExhibitMutation((prev) => prev.filter((e) => e.id !== exhibitId), nextActiveId, nextPinId);
+      pdfFilesRef.current.delete(exhibitId);
+      pdfBuffersRef.current.delete(exhibitId);
+      sanitizedSvgRef.current.delete(exhibitId);
+      lastPersistedExhibitsRef.current.delete(exhibitId);
+      setPdfThumbnailsByExhibit((prev) => {
+        if (!(exhibitId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[exhibitId];
+        return copy;
+      });
+      void getV2Engines().deckStore.deleteCustomExhibit?.(exhibitId);
+      setPoliteAnnouncement(`Deleted custom deck ${target.shortLabel}.`);
+    },
+    [commitExhibitMutation],
+  );
+
+  const renameCustomExhibit = useCallback(
+    (exhibitId: string, nextTitleRaw: string) => {
+      const cleanTitle = nextTitleRaw.trim().slice(0, 120);
+      if (!cleanTitle) return;
+      const target = exhibitsRef.current.find((e) => e.id === exhibitId);
+      if (!target || target.sourceKind !== 'custom') return;
+      const shortLabel = cleanTitle.length > 18 ? `${cleanTitle.slice(0, 17)}…` : cleanTitle;
+      commitExhibitMutation((prev) =>
+        prev.map((e) => (e.id === exhibitId ? { ...e, title: cleanTitle, shortLabel } : e)),
+      );
+      setPoliteAnnouncement(`Renamed custom deck to ${cleanTitle}.`);
+    },
+    [commitExhibitMutation],
+  );
+
+  // Custom Slide / PDF / Image Upload with Single-Pass PDF Auto-Pin + Review Checklist (Mandates #4 & #7)
   const importCustomArtifact = useCallback(
     async (file: File) => {
       try {
-        const loaded = await loadCustomArtifactFile(file, 1);
+        const loaded = await loadCustomArtifactFile(file, 1, { extractAutoPins: true });
         let fullExtractedText = (loaded.extractedText || loaded.title).slice(
           0,
           MAX_STORED_EXTRACTED_TEXT,
@@ -1060,30 +1175,36 @@ export function useWorkspaceStore() {
           if (loaded.pdfBuffer) {
             pdfBuffersRef.current.set(exhibitId, loaded.pdfBuffer.slice(0));
           }
+          if (loaded.pdfThumbnails) {
+            setPdfThumbnailsByExhibit((prev) => ({
+              ...prev,
+              [exhibitId]: loaded.pdfThumbnails!,
+            }));
+          }
         }
         if (loaded.sanitizedSvg) {
           sanitizedSvgRef.current.set(exhibitId, loaded.sanitizedSvg);
         }
 
-        // Run zero-cost Auto-Pin extractor according to artifact kind
+        // Single-pass PDF auto-pins (no second PDF parse!); SVG/Raster run inline
         const v2 = getV2Engines();
         let autoPins: SpatialPin[] = [];
         let autoGlossaryTerms: string[] = [];
+        let strategy: 'auto_pdf' | 'auto_svg' | 'auto_raster' = 'auto_raster';
 
         try {
-          if (isPdf && loaded.pdfBuffer) {
-            const pdfDoc = await openPdfDocumentForAutoPin(loaded.pdfBuffer);
-            try {
-              const auto = await v2.extractAutoPinsFromPdfDocument(pdfDoc, loaded.title);
-              autoPins = autoSpotsToSpatialPins(auto.pins);
-              autoGlossaryTerms = [...auto.glossaryTerms];
-              if (auto.extractedText) {
-                fullExtractedText = auto.extractedText.slice(0, MAX_STORED_EXTRACTED_TEXT);
-              }
-            } finally {
-              await pdfDoc.destroy?.();
+          if (isPdf && loaded.precomputedAutoPin) {
+            strategy = 'auto_pdf';
+            autoPins = autoSpotsToSpatialPins(loaded.precomputedAutoPin.pins);
+            autoGlossaryTerms = [...loaded.precomputedAutoPin.glossaryTerms];
+            if (loaded.precomputedAutoPin.extractedText) {
+              fullExtractedText = loaded.precomputedAutoPin.extractedText.slice(
+                0,
+                MAX_STORED_EXTRACTED_TEXT,
+              );
             }
           } else if (loaded.kind === 'svg' && loaded.sanitizedSvg) {
+            strategy = 'auto_svg';
             const auto = v2.extractAutoPinsFromSvg(loaded.sanitizedSvg, loaded.title);
             autoPins = autoSpotsToSpatialPins(auto.pins);
             autoGlossaryTerms = [...auto.glossaryTerms];
@@ -1091,6 +1212,7 @@ export function useWorkspaceStore() {
               fullExtractedText = auto.extractedText.slice(0, MAX_STORED_EXTRACTED_TEXT);
             }
           } else if (loaded.kind === 'png' || loaded.kind === 'jpg' || loaded.kind === 'webp') {
+            strategy = 'auto_raster';
             const canvas = await renderDataUrlToOffscreenCanvas(loaded.dataUrl);
             if (canvas) {
               const auto = v2.extractAutoPinsFromCanvas(canvas, loaded.title);
@@ -1141,8 +1263,6 @@ export function useWorkspaceStore() {
           extractedText: fullExtractedText,
           pageCount,
           currentPage,
-          sampleVideo: BUILTIN_EXHIBITS[0]!.sampleVideo,
-          sampleLabel: 'Sample 18s PD ASL Clip',
           threads: [],
           attribution: {
             author: 'User-Uploaded Artifact',
@@ -1154,21 +1274,54 @@ export function useWorkspaceStore() {
         };
 
         commitExhibitMutation((prev) => [...prev, newExhibit], newExhibit.id, finalPins[0]!.id);
+        if (autoPins.length > 0) {
+          setPendingAutoPinReview({
+            exhibitId: newExhibit.id,
+            exhibitTitle: newExhibit.title,
+            strategy,
+            pins: autoPins,
+            fallbackOverviewPin: fallbackPin,
+          });
+        }
         setPoliteAnnouncement(
           autoPins.length > 0
-            ? `Auto-pinned ${loaded.title} with ${autoPins.length} spatial pins and ${extractedGlossary.length} glossary terms.`
+            ? `Detected ${autoPins.length} auto-pins for ${loaded.title}. Review and customize before applying.`
             : pageCount > 1
               ? `Uploaded ${loaded.title} (${pageCount} pages, ${extractedGlossary.length} glossary terms).`
               : `Uploaded ${loaded.title} with ${extractedGlossary.length} extracted glossary terms.`,
         );
       } catch (err) {
-        setAssertiveAnnouncement(
-          err instanceof Error ? `Could not load file: ${err.message}` : 'Could not load uploaded file.',
-        );
+        const msg =
+          err instanceof Error ? `Could not load file: ${err.message}` : 'Could not load uploaded file.';
+        setAssertiveAnnouncement(msg);
+        showNoticeBanner(msg, 'error');
       }
     },
-    [commitExhibitMutation],
+    [commitExhibitMutation, showNoticeBanner],
   );
+
+  const applyAutoPinReview = useCallback(
+    (approvedPins: SpatialPin[]) => {
+      if (!pendingAutoPinReview) return;
+      const targetId = pendingAutoPinReview.exhibitId;
+      const nextPins =
+        approvedPins.length > 0
+          ? approvedPins.map((pin, idx) => ({ ...pin, index: idx + 1 }))
+          : [pendingAutoPinReview.fallbackOverviewPin];
+      commitExhibitMutation(
+        (prev) => prev.map((e) => (e.id === targetId ? { ...e, pins: nextPins } : e)),
+        targetId,
+        nextPins[0]!.id,
+      );
+      setPendingAutoPinReview(null);
+      setPoliteAnnouncement(`Applied ${nextPins.length} reviewed spatial pins.`);
+    },
+    [pendingAutoPinReview, commitExhibitMutation],
+  );
+
+  const dismissAutoPinReview = useCallback(() => {
+    setPendingAutoPinReview(null);
+  }, []);
 
   const reextractAutoPins = useCallback(async () => {
     if (activeExhibit.sourceKind !== 'custom') return;
@@ -1368,11 +1521,13 @@ export function useWorkspaceStore() {
         {
           avatar: avatarSubject,
           slgBackground: slgBacking,
-          stageBgHex: contrastMode === 'theater' ? '#000000' : '#272729',
+          stageBgHex: contrastMode === 'theater' ? '#000000' : '#11151e',
           asrHint: activeGlossaryHint,
           initialScript: activePin.signingScript,
           videoSource: source,
-          sampleVideoUrl: activeExhibit.sampleVideo,
+          sampleVideoUrl:
+            activeExhibit.sampleVideo ??
+            (targetMode === 'bidirectional' ? BUILTIN_EXHIBITS[0]!.sampleVideo : undefined),
           sampleVideoCrop: activeExhibit.sampleVideo?.includes('noaa-lightning-asl') ? 'noaa' : 'center',
           webcamStream:
             targetMode === 'bidirectional' && source === 'webcam' ? webcamStreamRef.current : null,
@@ -1895,9 +2050,9 @@ export function useWorkspaceStore() {
     [guardrail, activeExhibit.id, activeExhibit.cloudDeckId, activePin.id, targetLanguage, micActive],
   );
 
-  // Interactive ASL Glossary Sign Chip (triggers immediate slg.3 signing, EULA §3.5 gated)
+  // Interactive ASL Glossary Sign Chip (live signing or starts session cleanly on 1-click "Sign Live")
   const signGlossaryTerm = useCallback(
-    async (term: string) => {
+    async (term: string, options?: { startSessionIfIdle?: boolean }) => {
       const clean = term.trim();
       if (!clean) return;
       if (guardrail.blocked) {
@@ -1918,6 +2073,12 @@ export function useWorkspaceStore() {
         setActiveGlossaryTerm(null);
       }, 4200);
 
+      const isCurrentlyLive =
+        enginePhaseRef.current === 'active' || enginePhaseRef.current === 'admitted';
+      if (!isCurrentlyLive && options?.startSessionIfIdle) {
+        await startLiveSession(undefined, 'explore');
+      }
+
       const script = `${clean}.`;
       await getSightlineEngine().renderAvatarScript(script);
       setEngineState((prev) => ({
@@ -1926,7 +2087,7 @@ export function useWorkspaceStore() {
       }));
       setPoliteAnnouncement(`Signing glossary term ${clean} on the spatial ASL avatar.`);
     },
-    [guardrail],
+    [guardrail, startLiveSession],
   );
 
   // Collaborative Per-Pin Q&A Thread Creation & Sign-on-Avatar
@@ -2112,11 +2273,23 @@ export function useWorkspaceStore() {
         slgSigned: t.slgSigned,
       }));
 
+      const existingToken = activeExhibit.cloudDeckId
+        ? editTokensRef.current.get(activeExhibit.cloudDeckId) ??
+          (await deckStore.loadEditToken?.(activeExhibit.cloudDeckId)) ??
+          undefined
+        : undefined;
+
       const published = await deckStore.publishCloudDeck({
         deck: compacted.deck,
         deckId: activeExhibit.cloudDeckId,
+        editToken: existingToken,
         initialThreads,
       });
+
+      if (published.editToken) {
+        editTokensRef.current.set(published.deckId, published.editToken);
+        void deckStore.saveEditToken?.(published.deckId, published.editToken);
+      }
 
       const origin = typeof window !== 'undefined' ? window.location.origin : '';
       const shareUrl = `${origin}${published.sharePath.startsWith('/') ? published.sharePath : `/?deck=${published.deckId}`}`;
@@ -2132,11 +2305,11 @@ export function useWorkspaceStore() {
         await navigator.clipboard.writeText(shareUrl).catch(() => {});
       }
 
-      setPoliteAnnouncement(
-        compacted.usedSchematicFallback
-          ? `Copied cloud deck link (${published.deckId}) using lightweight schematic thumbnail.`
-          : `Copied shareable cloud link (${published.deckId}).`,
-      );
+      const noticeMsg = compacted.usedSchematicFallback
+        ? `Copied cloud deck link (${published.deckId}) using lightweight schematic thumbnail.`
+        : `Copied shareable cloud link (${published.deckId}).`;
+      setPoliteAnnouncement(noticeMsg);
+      showNoticeBanner(noticeMsg, 'info');
       return { ok: true, shareUrl, deckId: published.deckId };
     } catch (err) {
       const msg =
@@ -2144,11 +2317,12 @@ export function useWorkspaceStore() {
           ? err.message
           : 'Could not reach cloud deck API. Use Deck Backup (.json) for offline sharing.';
       setAssertiveAnnouncement(msg);
+      showNoticeBanner(msg, 'error');
       return { ok: false, error: msg };
     } finally {
       setPublishingCloud(false);
     }
-  }, [guardrail, activeExhibit]);
+  }, [guardrail, activeExhibit, showNoticeBanner]);
 
   const exportActiveDeckJson = useCallback(() => {
     const deckStore = getV2Engines().deckStore;
@@ -2168,7 +2342,9 @@ export function useWorkspaceStore() {
         const raw = await file.text();
         const parsed = getV2Engines().deckStore.parseAndValidateDeckFileV2?.(raw);
         if (!parsed || !parsed.ok || !parsed.deck) {
-          setAssertiveAnnouncement(parsed?.error ?? 'Could not import deck JSON file.');
+          const msg = parsed?.error ?? 'Could not import deck JSON file.';
+          setAssertiveAnnouncement(msg);
+          showNoticeBanner(msg, 'error');
           return false;
         }
         const importedExhibit = cloudPayloadToExhibitAsset(
@@ -2185,13 +2361,13 @@ export function useWorkspaceStore() {
         );
         return true;
       } catch (err) {
-        setAssertiveAnnouncement(
-          err instanceof Error ? `Deck import failed: ${err.message}` : 'Deck import failed.',
-        );
+        const msg = err instanceof Error ? `Deck import failed: ${err.message}` : 'Deck import failed.';
+        setAssertiveAnnouncement(msg);
+        showNoticeBanner(msg, 'error');
         return false;
       }
     },
-    [commitExhibitMutation],
+    [commitExhibitMutation, showNoticeBanner],
   );
 
   // Guided Spatial ASL Tour Controller wiring (live slg.render.done synced + Gate 18 hover/focus pause)
@@ -2200,7 +2376,21 @@ export function useWorkspaceStore() {
   const selectPdfPageRef = useRef(selectPdfPage);
   selectPdfPageRef.current = selectPdfPage;
 
+  // Mandate #4: Isolate Tour progress ticks via ref listeners so <App /> does 0 re-renders per 80ms tick
+  const subscribeTourProgress = useCallback((listener: (tick: TourProgressTick) => void) => {
+    tourProgressListenersRef.current.add(listener);
+    return () => {
+      tourProgressListenersRef.current.delete(listener);
+    };
+  }, []);
+
   useEffect(() => {
+    const emitProgress = (tick: TourProgressTick) => {
+      for (const listener of tourProgressListenersRef.current) {
+        listener(tick);
+      }
+    };
+
     const controller = getV2Engines().createTourController({
       onActivateStep: async (step: TourStep) => {
         const currentEx = exhibitsRef.current.find((e) => e.id === activeExhibitIdRef.current);
@@ -2210,18 +2400,27 @@ export function useWorkspaceStore() {
         selectPinRef.current(step.pinId);
       },
       onStateChange: (snapshot) => {
-        setTourSnapshot(snapshot);
+        emitProgress({
+          stepProgress: snapshot.stepProgress,
+          overallProgress: snapshot.overallProgress,
+        });
+        if (tourStructureChanged(lastTourStructureRef.current, snapshot)) {
+          lastTourStructureRef.current = snapshot;
+          setTourSnapshot(snapshot);
+        }
       },
       isLiveSlgActive: () =>
         enginePhaseRef.current === 'active' || enginePhaseRef.current === 'admitted',
     });
     tourControllerRef.current = controller;
 
+    const unsubscribeProgress = controller.subscribeProgress?.(emitProgress);
     const unsubscribe = getSightlineEngine().subscribeSlgRenderDone?.((ev) => {
       controller.notifySlgRenderDone(ev.status);
     });
 
     return () => {
+      unsubscribeProgress?.();
       unsubscribe?.();
       controller.dispose();
       if (tourControllerRef.current === controller) {
@@ -2454,6 +2653,14 @@ export function useWorkspaceStore() {
     manualSigningActive,
     micActive,
     pinDrawerOpen,
+    pinDrawerTab,
+    studyDialogOpen,
+    pendingAutoPinReview,
+    activePdfThumbnails: pdfThumbnailsByExhibit[activeExhibit.id] ?? {},
+    previewPlaybackRate,
+    previewMirrored,
+    previewLoop,
+    noticeBanner,
     consentOpen,
     biometricConsented,
     byokOpen,
@@ -2472,6 +2679,14 @@ export function useWorkspaceStore() {
     setDragAnchorEnabled,
     setAddPinMode,
     setPinDrawerOpen,
+    setPinDrawerTab,
+    openPinDrawer,
+    setStudyDialogOpen,
+    setPreviewPlaybackRate,
+    setPreviewMirrored,
+    setPreviewLoop,
+    showNoticeBanner,
+    dismissNoticeBanner,
     setConsentOpen,
     setByokOpen,
     setReplyTrayOpen,
@@ -2484,13 +2699,18 @@ export function useWorkspaceStore() {
     createPinAt,
     updatePin,
     deletePin,
+    deleteCustomExhibit,
+    renameCustomExhibit,
     setPinManualAnchor,
     addGlossaryTerm,
     removeGlossaryTerm,
     signGlossaryTerm,
     importCustomArtifact,
+    applyAutoPinReview,
+    dismissAutoPinReview,
     reextractAutoPins,
     selectPdfPage,
+    subscribeTourProgress,
     undo,
     redo,
     resetActiveExhibit,

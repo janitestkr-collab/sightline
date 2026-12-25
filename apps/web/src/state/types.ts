@@ -258,10 +258,43 @@ export interface EngineSessionSnapshot {
   allowByokRecovery: boolean;
 }
 
+export interface NoticeBannerState {
+  id: string;
+  tone: 'error' | 'info';
+  message: string;
+  allowByokRecovery?: boolean;
+}
+
+export interface PendingAutoPinReview {
+  exhibitId: string;
+  exhibitTitle: string;
+  strategy: 'auto_pdf' | 'auto_svg' | 'auto_raster';
+  pins: SpatialPin[];
+  fallbackOverviewPin: SpatialPin;
+}
+
+export interface StudyQuizQuestion {
+  id: string;
+  pinId: string;
+  pinIndex: number;
+  promptScript: string;
+  hintTitle: string;
+  metricsLabel?: string;
+}
+
+export interface StudyFlashcard {
+  id: string;
+  term: string;
+  aslGloss: string;
+  definition: string;
+  relatedPinId?: string;
+  relatedPinTitle?: string;
+}
+
 export interface StartSessionOptions {
   avatar: AvatarSubjectId;
   slgBackground: SlgBackingMode;
-  stageBgHex?: '#272729' | '#000000';
+  stageBgHex?: '#11151e' | '#272729' | '#000000';
   asrHint: string;
   initialScript?: string;
   videoSource: VideoSourceMode;

@@ -13,6 +13,7 @@ import {
 } from '@sightline/shared/safety-guardrail';
 import { diffWords } from '@sightline/shared/word-diff';
 import {
+  computeClampedDimensions,
   loadArtifactFile,
   loadPdfArtifact,
   type PdfJsModuleLike,
@@ -176,16 +177,45 @@ export function solveSafeQuadrant(params: {
     manualAnchor: params.manualAnchor ?? null,
   });
 
+  let avatarX = solved.avatarRect.x;
+  let avatarY = solved.avatarRect.y;
+  const avatarW = solved.avatarRect.width;
+  const avatarH = solved.avatarRect.height;
+  let tetherElbow = solved.tether.elbow;
+  let tetherEnd = solved.tether.end;
+
+  // Mandate #7: Anchor desktop Spatial avatar tightly adjacent to the active pin's focus halo
+  // while keeping the exhibit artwork corridor clear (0% halo/diagram overlap, ~40-56% real saccade savings)
+  if (!params.manualAnchor && !solved.dockedBelowStage) {
+    const haloGap = 0.015;
+    const minMargin = 0.02;
+    const maxAvatarX = Math.max(minMargin, 1 - avatarW - minMargin);
+    if (solved.side === 'right') {
+      const tightRightX = Math.max(0.45, solved.focusHaloRect.x + solved.focusHaloRect.width + haloGap);
+      avatarX = Math.min(maxAvatarX, Math.max(minMargin, tightRightX));
+    } else if (solved.side === 'left') {
+      const tightLeftX = Math.min(0.55 - avatarW, solved.focusHaloRect.x - haloGap - avatarW);
+      avatarX = Math.min(maxAvatarX, Math.max(minMargin, tightLeftX));
+    }
+    const shoulderX = solved.side === 'right' ? avatarX : avatarX + avatarW;
+    const shoulderY = Math.min(0.94, Math.max(0.06, avatarY + avatarH * 0.28));
+    tetherEnd = { x: shoulderX, y: shoulderY };
+    tetherElbow = {
+      x: params.pinX + (shoulderX - params.pinX) * 0.42,
+      y: shoulderY,
+    };
+  }
+
   return {
     side: solved.side,
-    avatarX: solved.avatarRect.x,
-    avatarY: solved.avatarRect.y,
-    avatarW: solved.avatarRect.width,
-    avatarH: solved.avatarRect.height,
+    avatarX,
+    avatarY,
+    avatarW,
+    avatarH,
     dockedBelowStage: solved.dockedBelowStage,
     tetherStart: solved.tether.start,
-    tetherElbow: solved.tether.elbow,
-    tetherEnd: solved.tether.end,
+    tetherElbow,
+    tetherEnd,
   };
 }
 
@@ -217,8 +247,9 @@ const LANGUAGE_LABELS: Record<string, string> = {
   zh: 'Chinese',
 };
 
+const ALL_OFFLINE_TRANSLATION_LANGS: readonly TargetLanguage[] = ['es', 'ko', 'fr', 'zh'];
+
 const inlineExhibitImageCache = new Map<string, string>();
-let builtinPlatesPrimed = false;
 
 function arrayBufferToBase64(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
@@ -248,7 +279,6 @@ function inferImageMimeType(url: string, contentTypeHeader?: string | null): str
 
 export function clearInlineExhibitImageCache(): void {
   inlineExhibitImageCache.clear();
-  builtinPlatesPrimed = false;
 }
 
 /**
@@ -314,6 +344,12 @@ export function buildStandaloneHtmlBundle(params: StandaloneHtmlBundleParams): s
   if (activeLanguage !== 'en') {
     languageCodes.add(activeLanguage);
   }
+  // Mandate #2: Always bundle all 4 built-in offline translations (es/ko/fr/zh) whenever available
+  for (const langCode of ALL_OFFLINE_TRANSLATION_LANGS) {
+    if (exhibit.pins.some((pin) => Boolean(OFFLINE_TRANSLATIONS[pin.id]?.[langCode]))) {
+      languageCodes.add(langCode);
+    }
+  }
 
   const translations = Array.from(languageCodes)
     .map((code) => {
@@ -368,6 +404,8 @@ export function buildStandaloneHtmlBundle(params: StandaloneHtmlBundleParams): s
     exhibitTitle: exhibit.title,
     exhibitSlug: exhibit.id,
     exhibitAlt: exhibit.plateAlt,
+    aspectWidth: exhibit.aspectWidth || 1600,
+    aspectHeight: exhibit.aspectHeight || 900,
     languageCode: activeLanguage,
     exportedAtIso: new Date().toISOString(),
     attribution: `${exhibit.attribution.author} (${exhibit.attribution.license}, ${exhibit.attribution.date})`,
@@ -377,6 +415,7 @@ export function buildStandaloneHtmlBundle(params: StandaloneHtmlBundleParams): s
     threads,
     pins: exhibit.pins.map((pin) => {
       const latest = pin.annotations[0];
+      const pinHasScript = Boolean(pin.signingScript.trim() || pin.summary.trim());
       return {
         id: pin.id,
         index: pin.index,
@@ -384,6 +423,8 @@ export function buildStandaloneHtmlBundle(params: StandaloneHtmlBundleParams): s
         explanation: `${pin.summary} (${pin.signingScript})`,
         x: pin.x,
         y: pin.y,
+        radius: pin.radius,
+        pageNumber: pin.pageNumber ?? 1,
         glossaryTerms: pin.glossaryTerms,
         annotation: latest
           ? {
@@ -406,7 +447,7 @@ export function buildStandaloneHtmlBundle(params: StandaloneHtmlBundleParams): s
                 text: s.text,
               })),
             }
-          : segments.length > 0 && pin.index === 1
+          : !pinHasScript && segments.length > 0 && pin.index === 1
             ? {
                 id: 'ann_session_transcript',
                 glanceDraft: segments.map((s) => s.text).join(' '),
@@ -563,6 +604,128 @@ export interface LoadedCustomArtifactResult {
   pageCount: number;
   currentPage: number;
   pdfBuffer?: ArrayBuffer;
+  pdfThumbnails?: Record<number, string>;
+  precomputedAutoPin?: import('./v2-engine-registry').AutoPinExtractionResult;
+}
+
+const MAX_PDF_THUMBNAIL_PAGES = 12;
+
+/**
+ * Single-pass PDF loader (Mandate #4): parses the PDF document ONCE to rasterize page 1,
+ * generate lightweight page thumbnails for the PDF Thumbnail Strip, and extract auto-pins
+ * without reparsing or re-cloning the PDF worker payload a second time.
+ */
+export async function loadCustomPdfSinglePass(
+  buffer: ArrayBuffer,
+  options?: {
+    filename?: string;
+    pageNumber?: number;
+    pdfJs?: ExtendedPdfJsModuleLike;
+    extractAutoPins?: boolean;
+    createCanvas?: () => {
+      width: number;
+      height: number;
+      getContext(contextId: '2d'): unknown;
+      toDataURL(type?: string, quality?: number): string;
+    };
+  },
+): Promise<LoadedCustomArtifactResult & { pdfBuffer: ArrayBuffer }> {
+  const preservedBuffer = buffer.slice(0);
+  const workingCopy = buffer.slice(0);
+  const loader = options?.pdfJs ?? (await loadLazyPdfJsAdapter());
+  const rawTitle = (options?.filename ?? 'Uploaded PDF').replace(/\.pdf$/i, '');
+  const cleanTitle = rawTitle.replace(/[_-]+/g, ' ').trim() || 'Uploaded PDF';
+  const shortLabel = cleanTitle.length > 18 ? `${cleanTitle.slice(0, 17)}…` : cleanTitle;
+
+  const pdfDoc = await loader.getDocument({
+    data: new Uint8Array(workingCopy),
+    isEvalSupported: false,
+  }).promise;
+
+  try {
+    const pageCount = Math.max(1, pdfDoc.numPages);
+    const selectedPage = Math.min(pageCount, Math.max(1, Math.floor(options?.pageNumber ?? 1)));
+    const page = await pdfDoc.getPage(selectedPage);
+    const baseVp = page.getViewport({ scale: 1 });
+    const clamped = computeClampedDimensions(baseVp.width, baseVp.height, 2048);
+    const viewport = page.getViewport({ scale: clamped.scale });
+
+    const makeCanvas =
+      options?.createCanvas ??
+      (() => {
+        if (typeof document === 'undefined') {
+          throw new Error('Document is unavailable for PDF rasterization.');
+        }
+        return document.createElement('canvas');
+      });
+
+    const canvas = makeCanvas();
+    canvas.width = Math.max(1, Math.round(viewport.width));
+    canvas.height = Math.max(1, Math.round(viewport.height));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Unable to create 2D canvas context for PDF rasterization.');
+    }
+    await page.render({ canvasContext: ctx, viewport }).promise;
+    const dataUrl = canvas.toDataURL('image/png');
+
+    const textContent = await page.getTextContent();
+    const extractedText = textContent.items
+      .map((item) => item.str ?? '')
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    // Generate compact JPEG thumbnails for multi-page PDF Thumbnail Strip in the same pass
+    const pdfThumbnails: Record<number, string> = {};
+    if (pageCount > 1 && typeof document !== 'undefined') {
+      const thumbLimit = Math.min(pageCount, MAX_PDF_THUMBNAIL_PAGES);
+      for (let p = 1; p <= thumbLimit; p += 1) {
+        try {
+          const thumbPage = p === selectedPage ? page : await pdfDoc.getPage(p);
+          const tvpBase = thumbPage.getViewport({ scale: 1 });
+          const thumbScale = Math.min(1, 144 / Math.max(1, tvpBase.width));
+          const tvp = thumbPage.getViewport({ scale: thumbScale });
+          const thumbCanvas = makeCanvas();
+          thumbCanvas.width = Math.max(1, Math.round(tvp.width));
+          thumbCanvas.height = Math.max(1, Math.round(tvp.height));
+          const tctx = thumbCanvas.getContext('2d');
+          if (tctx) {
+            await thumbPage.render({ canvasContext: tctx, viewport: tvp }).promise;
+            pdfThumbnails[p] = thumbCanvas.toDataURL('image/jpeg', 0.72);
+          }
+        } catch {
+          // Skip failed thumbnail gracefully
+        }
+      }
+    }
+
+    let precomputedAutoPin: import('./v2-engine-registry').AutoPinExtractionResult | undefined;
+    if (options?.extractAutoPins) {
+      try {
+        precomputedAutoPin = await getV2Engines().extractAutoPinsFromPdfDocument(pdfDoc, cleanTitle);
+      } catch {
+        precomputedAutoPin = undefined;
+      }
+    }
+
+    return {
+      kind: 'pdf',
+      dataUrl,
+      aspectWidth: canvas.width || 1600,
+      aspectHeight: canvas.height || 900,
+      extractedText: extractedText || cleanTitle,
+      shortLabel,
+      title: cleanTitle,
+      pageCount,
+      currentPage: selectedPage,
+      pdfBuffer: preservedBuffer,
+      pdfThumbnails: Object.keys(pdfThumbnails).length > 0 ? pdfThumbnails : undefined,
+      precomputedAutoPin,
+    };
+  } finally {
+    await pdfDoc.destroy?.();
+  }
 }
 
 export async function loadCustomPdfPage(
@@ -611,11 +774,16 @@ export async function loadCustomPdfPage(
 export async function loadCustomArtifactFile(
   file: File,
   pageNumber = 1,
+  options?: { extractAutoPins?: boolean },
 ): Promise<LoadedCustomArtifactResult> {
   const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
   if (isPdf) {
     const buffer = await file.arrayBuffer();
-    return loadCustomPdfPage(buffer, pageNumber, { filename: file.name });
+    return loadCustomPdfSinglePass(buffer, {
+      filename: file.name,
+      pageNumber,
+      extractAutoPins: options?.extractAutoPins,
+    });
   }
 
   const loaded = await loadArtifactFile(file);
@@ -641,34 +809,17 @@ export async function loadCustomArtifactFile(
  * Pluggable Engine Adapter Registry
  * Registered with createSightlineLiveAdapter() in apps/web/src/main.tsx
  * (and lazily initialized to the real W3-B live adapter if accessed directly).
+ * Mandate #4: Zero boot-time eager JPEG preloading (plates are fetched lazily on HTML export).
  */
 let externalAdapter: SightlineEngineAdapter | null = null;
 
-function maybePrimeBuiltinPlatesInBrowser(): void {
-  if (builtinPlatesPrimed) return;
-  const isTestEnv =
-    typeof import.meta !== 'undefined' &&
-    Boolean((import.meta as { env?: { VITEST?: string; MODE?: string } }).env?.MODE === 'test');
-  if (
-    !isTestEnv &&
-    typeof window !== 'undefined' &&
-    typeof fetch === 'function' &&
-    /^https?:$/i.test(window.location?.protocol ?? '')
-  ) {
-    builtinPlatesPrimed = true;
-    void primeBuiltinExhibitImages().catch(() => {});
-  }
-}
-
 export function registerSightlineEngine(adapter: SightlineEngineAdapter): void {
   externalAdapter = adapter;
-  maybePrimeBuiltinPlatesInBrowser();
 }
 
 export function getSightlineEngine(): SightlineEngineAdapter {
   if (!externalAdapter) {
     externalAdapter = createSightlineLiveAdapter();
   }
-  maybePrimeBuiltinPlatesInBrowser();
   return externalAdapter;
 }

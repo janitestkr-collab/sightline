@@ -31,6 +31,8 @@ export interface SubNavBarProps {
   sessionOrigin: SessionOrigin;
   guardrailBlocked: boolean;
   onSelectExhibit: (id: string) => void;
+  onDeleteCustomExhibit?: (id: string) => void;
+  onRenameCustomExhibit?: (id: string, title: string) => void;
   onUploadFile: (file: File) => void;
   onImportDeckJson?: (file: File) => void;
   onCycleCaptionScale: () => void;
@@ -61,6 +63,8 @@ export function SubNavBar({
   sessionOrigin,
   guardrailBlocked,
   onSelectExhibit,
+  onDeleteCustomExhibit,
+  onRenameCustomExhibit,
   onUploadFile,
   onImportDeckJson,
   onCycleCaptionScale,
@@ -73,6 +77,8 @@ export function SubNavBar({
   const deckImportInputRef = useRef<HTMLInputElement | null>(null);
   const libraryTriggerRef = useRef<HTMLButtonElement | null>(null);
   const settingsWrapRef = useRef<HTMLDivElement | null>(null);
+  const settingsTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const settingsPopoverRef = useRef<HTMLDivElement | null>(null);
   const [libraryOpen, setLibraryOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -88,11 +94,15 @@ export function SubNavBar({
     sessionPhase === 'waiting' ||
     sessionPhase === 'admitted';
 
-  // Close desktop settings popover on Escape or outside click
+  // Close desktop settings popover on Escape (restoring focus to trigger) or outside click
   useEffect(() => {
     if (!settingsOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setSettingsOpen(false);
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setSettingsOpen(false);
+        settingsTriggerRef.current?.focus();
+      }
     };
     const onPointerDown = (e: PointerEvent) => {
       if (settingsWrapRef.current && !settingsWrapRef.current.contains(e.target as Node)) {
@@ -107,6 +117,28 @@ export function SubNavBar({
     };
   }, [settingsOpen]);
 
+  const handleSettingsMenuKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+    if ((e.target as HTMLElement)?.tagName === 'SELECT') return;
+    const items = Array.from(
+      settingsPopoverRef.current?.querySelectorAll<HTMLElement>(
+        'button:not(:disabled), select:not(:disabled)',
+      ) ?? [],
+    );
+    if (items.length === 0) return;
+    e.preventDefault();
+    const current = items.indexOf(document.activeElement as HTMLElement);
+    const nextIdx =
+      e.key === 'Home'
+        ? 0
+        : e.key === 'End'
+          ? items.length - 1
+          : current < 0
+            ? 0
+            : (current + (e.key === 'ArrowUp' ? -1 : 1) + items.length) % items.length;
+    items[nextIdx]?.focus();
+  };
+
   const primaryCtaLabel = isLive
     ? sessionOrigin === 'local_preview'
       ? 'End Preview'
@@ -115,7 +147,6 @@ export function SubNavBar({
       ? 'Start Live Session'
       : 'Start Preview';
 
-  const useVelvetSessionCta = !isLive && stageMode === 'explore';
   const hasSettingsBadge = contrastMode === 'theater' || byokActive || targetLanguage !== 'en';
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -139,7 +170,7 @@ export function SubNavBar({
           </span>
           <h1 className="brand-heading" id="sightline-main-heading" tabIndex={-1}>
             <span className="brand-title">Sightline</span>
-            <span className="visually-hidden"> Spatial ASL for visual exhibits</span>
+            <span className="brand-subtitle">Spatial ASL for visual exhibits</span>
           </h1>
         </div>
 
@@ -170,6 +201,8 @@ export function SubNavBar({
                 activeExhibitId={activeExhibitId}
                 triggerRef={libraryTriggerRef}
                 onSelectExhibit={onSelectExhibit}
+                onDeleteCustomExhibit={onDeleteCustomExhibit}
+                onRenameCustomExhibit={onRenameCustomExhibit}
                 onImportDeckClick={() => deckImportInputRef.current?.click()}
                 onClose={() => setLibraryOpen(false)}
               />
@@ -241,6 +274,7 @@ export function SubNavBar({
 
           <div className="subnav-settings-wrap subnav-desktop-only" ref={settingsWrapRef}>
             <button
+              ref={settingsTriggerRef}
               type="button"
               className="subnav-settings-btn"
               data-active={hasSettingsBadge ? 'true' : 'false'}
@@ -252,6 +286,16 @@ export function SubNavBar({
                 setLibraryOpen(false);
                 setSettingsOpen((prev) => !prev);
               }}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  setLibraryOpen(false);
+                  setSettingsOpen(true);
+                  requestAnimationFrame(() => {
+                    settingsPopoverRef.current?.querySelector<HTMLElement>('button, select')?.focus();
+                  });
+                }
+              }}
             >
               <SettingsGearIcon size={18} />
               {hasSettingsBadge ? <span className="settings-active-dot" aria-hidden="true" /> : null}
@@ -259,10 +303,12 @@ export function SubNavBar({
 
             {settingsOpen ? (
               <div
+                ref={settingsPopoverRef}
                 id="desktop-settings-popover"
                 className="subnav-settings-popover"
                 role="menu"
                 aria-label="Display, language, and API settings"
+                onKeyDown={handleSettingsMenuKeyDown}
               >
                 <button
                   type="button"
@@ -313,9 +359,12 @@ export function SubNavBar({
             ) : null}
           </div>
 
+          {/* Mandate #5: Strictly 1 velvet sky-blue CTA per view (Ask in ASL / Pin Annotation); session toggle stays calm matte outline */}
           <button
             type="button"
-            className={`${useVelvetSessionCta ? 'btn-primary-pill' : 'btn-outline-pill'} subnav-desktop-only`}
+            className="btn-outline-pill subnav-desktop-only"
+            data-live={isLive ? 'true' : 'false'}
+            data-stage-mode={stageMode}
             disabled={guardrailBlocked && !isLive}
             onClick={onToggleLiveSession}
           >

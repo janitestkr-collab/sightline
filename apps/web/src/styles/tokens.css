@@ -36,10 +36,10 @@
   --shadow-sheet: 0 -20px 56px rgba(2, 5, 12, 0.72);
   --shadow-drawer: -20px 0 56px rgba(2, 5, 12, 0.72);
 
-  /* 3. WCAG AAA Obsidian-Slate Text Ink */
+  /* 3. WCAG AAA Obsidian-Slate Text Ink (--ink-3 lifted to #93a3bc = 7.7:1 AAA on #090b10) */
   --ink-1: #f0f4fa;
   --ink-2: #a5b2c7;
-  --ink-3: #7d8da6;
+  --ink-3: #93a3bc;
 
   /* 4. Velvet Matte Sky-Blue Accent (on-sky/accent-sky = 9.1:1 AAA) */
   --accent-sky: #74b3ff;

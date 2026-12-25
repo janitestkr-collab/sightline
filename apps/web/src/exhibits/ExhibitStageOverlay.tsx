@@ -15,13 +15,12 @@ export interface ExhibitStageOverlayProps {
   onSelectPin: (pinId: string) => void;
   onMovePin: (pinId: string, x: number, y: number, commit: boolean) => void;
   onCreatePinAt: (x: number, y: number) => void;
+  onOpenPinQa?: (pinId: string) => void;
   vectorAnnotations?: ReactNode;
 }
 
 const VIEW_W = 1600;
 const VIEW_H = 900;
-const MOBILE_VIEW_X = 40;
-const MOBILE_VIEW_W = 1080;
 
 function computeMobileTetherPath(
   activePin: SpatialPin,
@@ -29,12 +28,12 @@ function computeMobileTetherPath(
 ): { path: string; endX: number; endY: number } {
   const pinPx = Math.round(activePin.x * VIEW_W);
   const pinPy = Math.round(activePin.y * VIEW_H);
-  const centerX = Math.round(MOBILE_VIEW_X + MOBILE_VIEW_W / 2); // 580
+  const centerX = Math.round(VIEW_W / 2);
   const endY = VIEW_H - 4;
 
-  // Evaluate clear vertical corridors avoiding other pins and the 2 bottom-left floating controls (x < 340)
+  // Evaluate clear vertical corridors across the full 0..1600 stage avoiding other pins
   const otherPins = pins.filter((p) => p.id !== activePin.id);
-  const candidates = [960, 860, 1020, 740];
+  const candidates = [1180, 1020, 1340, 860, 420];
 
   let bestCorridor = 940;
   let bestScore = -Infinity;
@@ -87,9 +86,14 @@ export function ExhibitStageOverlay({
   onSelectPin,
   onMovePin,
   onCreatePinAt,
+  onOpenPinQa,
   vectorAnnotations,
 }: ExhibitStageOverlayProps) {
   const renderedPins = visiblePins && visiblePins.length > 0 ? visiblePins : exhibit.pins;
+  const threadCountByPin = new Map<string, number>();
+  for (const thread of exhibit.threads ?? []) {
+    threadCountByPin.set(thread.pinId, (threadCountByPin.get(thread.pinId) ?? 0) + 1);
+  }
   const maskId = useId();
   const plateMaskId = useId();
   const plateGradId = useId();
@@ -231,40 +235,91 @@ export function ExhibitStageOverlay({
   const legacyLineEndX = projectedLegacyTarget ? projectedLegacyTarget.x : Math.round(0.86 * VIEW_W);
   const legacyLineEndY = projectedLegacyTarget ? projectedLegacyTarget.y : Math.round(0.79 * VIEW_H);
 
-  // Dark backing pill + legible callout label positioned cleanly clear of lightning & viewport edges
+  // Dark backing pill + AAA >=13px rendered callout label positioned clear of edges across 360-1440px
   const titleLen = activePin.title.length;
   const subLen = activePin.metricsLabel ? activePin.metricsLabel.length : 0;
   const hasSub = Boolean(activePin.metricsLabel);
 
   const pillW = compactMobile
-    ? Math.min(540, Math.max(260, Math.round(Math.max(titleLen * 23, subLen * 17.5) + 48)))
-    : Math.min(380, Math.max(176, Math.round(Math.max(titleLen * 10.8, subLen * 8.4) + 34)));
-  const pillH = compactMobile ? (hasSub ? 104 : 62) : hasSub ? 76 : 56;
+    ? Math.min(920, Math.max(360, Math.round(Math.max(titleLen * 36, subLen * 30) + 64)))
+    : Math.min(540, Math.max(250, Math.round(Math.max(titleLen * 16.5, subLen * 13.8) + 44)));
+  const pillH = compactMobile ? (hasSub ? 158 : 96) : hasSub ? 122 : 88;
 
-  const minBoundX = compactMobile ? MOBILE_VIEW_X + 16 : 20;
-  const maxBoundX = compactMobile ? MOBILE_VIEW_X + MOBILE_VIEW_W - 16 - pillW : VIEW_W - 20 - pillW;
+  const minBoundX = 24;
+  const maxBoundX = VIEW_W - 24 - pillW;
+  const minBoundY = 18;
+  const maxBoundY = VIEW_H - pillH - 22;
   const preferRight = activePin.x < 0.48;
-  const rawPillX = preferRight
-    ? pinPx + (compactMobile ? 46 : 32)
-    : pinPx - (compactMobile ? 46 : 32) - pillW;
-  const pillX = Math.round(Math.min(maxBoundX, Math.max(minBoundX, rawPillX)));
+  const gapX = compactMobile ? 58 : 38;
+  const gapYAbove = compactMobile ? 48 : 30;
+  const gapYBelow = compactMobile ? 56 : 38;
 
-  const rawPillY = pinPy < (compactMobile ? 180 : 140)
-    ? pinPy + (compactMobile ? 48 : 32)
-    : pinPy - pillH - (compactMobile ? 42 : 26);
-  const pillY = Math.round(Math.min(VIEW_H - pillH - 20, Math.max(18, rawPillY)));
+  const clampRect = (rx: number, ry: number) => ({
+    x: Math.round(Math.min(maxBoundX, Math.max(minBoundX, rx))),
+    y: Math.round(Math.min(maxBoundY, Math.max(minBoundY, ry))),
+  });
 
-  const textPadX = compactMobile ? 22 : 14;
-  const titleY = pillY + (compactMobile ? 44 : 44);
-  const subY = pillY + (compactMobile ? 84 : 64);
+  const preferredX = preferRight ? pinPx + gapX : pinPx - gapX - pillW;
+  const oppositeX = preferRight ? pinPx - gapX - pillW : pinPx + gapX;
+  const aboveY = pinPy - pillH - gapYAbove;
+  const belowY = pinPy + gapYBelow;
 
-  const hitRadius = compactMobile ? 104 : 36;
+  const candidates = [
+    clampRect(preferredX, pinPy < (compactMobile ? 210 : 165) ? belowY : aboveY),
+    clampRect(preferredX, belowY),
+    clampRect(pinPx - pillW / 2, belowY),
+    clampRect(pinPx - pillW / 2, aboveY),
+    clampRect(oppositeX, aboveY),
+    clampRect(oppositeX, belowY),
+  ];
+
+  const otherPinPoints = renderedPins
+    .filter((p) => p.id !== activePin.id)
+    .map((p) => ({ x: p.x * VIEW_W, y: p.y * VIEW_H }));
+  const pinClearance = compactMobile ? 56 : 40;
+
+  let chosen = candidates[0]!;
+  let bestScore = Infinity;
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i]!;
+    let collisions = 0;
+    for (const pt of otherPinPoints) {
+      if (
+        pt.x >= c.x - pinClearance &&
+        pt.x <= c.x + pillW + pinClearance &&
+        pt.y >= c.y - pinClearance &&
+        pt.y <= c.y + pillH + pinClearance
+      ) {
+        collisions += 1;
+      }
+    }
+    const coversActive =
+      pinPx >= c.x - 24 &&
+      pinPx <= c.x + pillW + 24 &&
+      pinPy >= c.y - 24 &&
+      pinPy <= c.y + pillH + 24;
+    const score = collisions * 100 + (coversActive ? 50 : 0) + i;
+    if (score < bestScore) {
+      bestScore = score;
+      chosen = c;
+    }
+  }
+
+  const pillX = chosen.x;
+  const pillY = chosen.y;
+
+  const textPadX = compactMobile ? 28 : 18;
+  const titleY = pillY + (compactMobile ? 64 : 74);
+  const subY = pillY + (compactMobile ? 128 : 106);
+
+  // Mandate #3: >=46px rendered desktop hit target (96 * 0.55 = 52.8px) & >=46px mobile (224 * 0.215 = 48.2px)
+  const hitRadius = compactMobile ? 112 : 48;
 
   return (
     <svg
       ref={svgRef}
       className={`exhibit-svg-root${compactMobile ? ' is-compact-mobile' : ''}`}
-      viewBox={compactMobile ? `${MOBILE_VIEW_X} 0 ${MOBILE_VIEW_W} ${VIEW_H}` : `0 0 ${VIEW_W} ${VIEW_H}`}
+      viewBox={`0 0 ${VIEW_W} ${VIEW_H}`}
       preserveAspectRatio="xMidYMid meet"
       role="img"
       aria-label={`${exhibit.title}. Active pin ${activePin.index}: ${activePin.title}. ${exhibit.plateAlt}`}
@@ -302,9 +357,6 @@ export function ExhibitStageOverlay({
         mask={exhibit.sourceKind === 'builtin' && !compactMobile ? `url(#${plateMaskId})` : undefined}
       />
 
-      {/* Crisp geometric exhibit-specific vector annotations (hidden on compactMobile <=640px) */}
-      {!compactMobile ? vectorAnnotations : null}
-
       {/* Smooth 35% spotlight dimming veil extending edge-to-edge across dark stage (zero letterbox seam) */}
       <rect
         className="exhibit-spotlight-veil"
@@ -317,6 +369,9 @@ export function ExhibitStageOverlay({
         mask={`url(#${maskId})`}
         pointerEvents="none"
       />
+
+      {/* Crisp geometric exhibit-specific vector annotations rendered above dimming veil for AAA legibility */}
+      {!compactMobile ? vectorAnnotations : null}
 
       {/* Active spotlight crisp 1px focus reticle */}
       <circle
@@ -375,14 +430,14 @@ export function ExhibitStageOverlay({
             <rect
               className="exhibit-pin-badge-bg"
               x={pillX + textPadX}
-              y={pillY + 10}
-              width={48}
-              height={18}
-              rx={5}
+              y={pillY + 12}
+              width={86}
+              height={32}
+              rx={8}
             />
             <text
-              x={pillX + textPadX + 24}
-              y={pillY + 23}
+              x={pillX + textPadX + 43}
+              y={pillY + 36}
               textAnchor="middle"
               className="exhibit-pin-badge-text"
             >
@@ -400,13 +455,15 @@ export function ExhibitStageOverlay({
         ) : null}
       </g>
 
-      {/* Clickable & draggable normalized spatial pins (>=44x44px hit target at 360px/390px/1440px) */}
+      {/* Clickable & draggable normalized spatial pins (>=46x46px hit target at 360px/390px/1440px) */}
       {renderedPins.map((pin) => {
         const cx = Math.round(pin.x * VIEW_W);
         const cy = Math.round(pin.y * VIEW_H);
         const isActive = pin.id === activePin.id;
         const isDragging = draggingPinId === pin.id;
-        const visibleR = compactMobile ? (isActive ? 34 : 28) : isActive ? 20 : 16;
+        const visibleR = compactMobile ? (isActive ? 46 : 38) : isActive ? 24 : 20;
+        const qaCount = threadCountByPin.get(pin.id) ?? 0;
+        const badgeOffset = Math.round(visibleR * 0.85);
 
         return (
           <g
@@ -416,7 +473,7 @@ export function ExhibitStageOverlay({
             className={`exhibit-pin-hit${isDragging ? ' is-dragging' : ''}`}
             role="button"
             tabIndex={0}
-            aria-label={`Pin ${pin.index}: ${pin.title}. Press Enter to select or drag to reposition.`}
+            aria-label={`Pin ${pin.index}: ${pin.title}${qaCount > 0 ? `, ${qaCount} Q&A messages` : ''}. Press Enter to select or drag to reposition.`}
             aria-pressed={isActive}
             onPointerDown={(e) => startPinDrag(e, pin.id)}
             onPointerMove={(e) => movePinDrag(e, pin.id)}
@@ -431,12 +488,37 @@ export function ExhibitStageOverlay({
           >
             <circle cx={cx} cy={cy} r={hitRadius} fill="transparent" />
             {isActive ? (
-              <circle className="exhibit-pin-halo" cx={cx} cy={cy} r={visibleR + (compactMobile ? 12 : 8)} />
+              <circle className="exhibit-pin-halo" cx={cx} cy={cy} r={visibleR + (compactMobile ? 14 : 10)} />
             ) : null}
             <circle className="exhibit-pin-circle" cx={cx} cy={cy} r={visibleR} />
             <text className="exhibit-pin-number" x={cx} y={cy}>
               {pin.index}
             </text>
+            {qaCount > 0 ? (
+              <g
+                className="exhibit-pin-qa-badge"
+                data-pin-qa-badge={pin.id}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSelectPin(pin.id);
+                  onOpenPinQa?.(pin.id);
+                }}
+              >
+                <circle
+                  className="exhibit-pin-qa-circle"
+                  cx={cx + badgeOffset}
+                  cy={cy - badgeOffset}
+                  r={compactMobile ? 24 : 16}
+                />
+                <text
+                  className="exhibit-pin-qa-count"
+                  x={cx + badgeOffset}
+                  y={cy - badgeOffset}
+                >
+                  {qaCount > 9 ? '9+' : qaCount}
+                </text>
+              </g>
+            ) : null}
           </g>
         );
       })}

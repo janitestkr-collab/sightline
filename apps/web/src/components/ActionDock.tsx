@@ -113,6 +113,8 @@ export function ActionDock({
   onAnnounce,
 }: ActionDockProps) {
   const exportWrapRef = useRef<HTMLDivElement | null>(null);
+  const exportTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const exportPopoverRef = useRef<HTMLDivElement | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
   const [exportingMp3, setExportingMp3] = useState(false);
   const [exportingHtml, setExportingHtml] = useState(false);
@@ -136,7 +138,11 @@ export function ActionDock({
   useEffect(() => {
     if (!exportOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setExportOpen(false);
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setExportOpen(false);
+        exportTriggerRef.current?.focus();
+      }
     };
     const onPointerDown = (e: PointerEvent) => {
       if (exportWrapRef.current && !exportWrapRef.current.contains(e.target as Node)) {
@@ -150,6 +156,25 @@ export function ActionDock({
       window.removeEventListener('pointerdown', onPointerDown);
     };
   }, [exportOpen]);
+
+  const handleExportMenuKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+    const items = Array.from(
+      exportPopoverRef.current?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? [],
+    );
+    if (items.length === 0) return;
+    e.preventDefault();
+    const current = items.indexOf(document.activeElement as HTMLButtonElement);
+    const nextIdx =
+      e.key === 'Home'
+        ? 0
+        : e.key === 'End'
+          ? items.length - 1
+          : current < 0
+            ? 0
+            : (current + (e.key === 'ArrowUp' ? -1 : 1) + items.length) % items.length;
+    items[nextIdx]?.focus();
+  };
 
   const slug = exhibit.id.replace(/[^a-z0-9-]+/gi, '-').toLowerCase();
 
@@ -171,14 +196,19 @@ export function ActionDock({
         ...exhibit,
         plateImage: inlinePlate,
       };
+      // Mandate #2: Always bundle all 4 OFFLINE_TRANSLATIONS (es/ko/fr/zh) regardless of active targetLanguage
       const translatedCaptions: Record<string, string> = {};
-      if (targetLanguage !== 'en') {
+      const offlineLangs: readonly TargetLanguage[] = ['es', 'ko', 'fr', 'zh'];
+      for (const lang of offlineLangs) {
         const pinTranslations = exhibit.pins
-          .map((pin) => OFFLINE_TRANSLATIONS[pin.id]?.[targetLanguage])
+          .map((pin) => OFFLINE_TRANSLATIONS[pin.id]?.[lang])
           .filter(Boolean)
           .join(' ');
-        const combined = translatedCaption || pinTranslations;
-        if (combined) translatedCaptions[targetLanguage] = combined;
+        if (lang === targetLanguage && translatedCaption) {
+          translatedCaptions[lang] = translatedCaption;
+        } else if (pinTranslations) {
+          translatedCaptions[lang] = pinTranslations;
+        }
       }
 
       const html = buildStandaloneHtmlBundle({
@@ -247,15 +277,16 @@ export function ActionDock({
     <section className="action-dock" aria-label="Primary communication actions">
       <div className="action-dock-pill">
         <div className="dock-group">
+          {/* Mandate #5: Strictly 1 velvet sky-blue CTA per view (Ask in ASL in Explore; Pin Annotation in Bidirectional) */}
           <button
             type="button"
-            className="btn-primary-pill dock-ask-cta"
+            className={`${stageMode === 'explore' ? 'btn-primary-pill' : 'btn-outline-pill'} dock-ask-cta`}
             aria-pressed={stageMode === 'bidirectional'}
             disabled={guardrailBlocked}
             onClick={onAskInAsl}
           >
             <SigningHandIcon size={18} />
-            <span>Ask in ASL</span>
+            <span>{stageMode === 'bidirectional' ? 'Back to Stage' : 'Ask in ASL'}</span>
           </button>
         </div>
 
@@ -274,18 +305,34 @@ export function ActionDock({
 
         <div className="dock-group export-menu-wrap" ref={exportWrapRef}>
           <button
+            ref={exportTriggerRef}
             type="button"
             className="dock-action-btn"
             aria-expanded={exportOpen}
             aria-haspopup="menu"
             onClick={() => setExportOpen((prev) => !prev)}
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                e.preventDefault();
+                setExportOpen(true);
+                requestAnimationFrame(() => {
+                  exportPopoverRef.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus();
+                });
+              }
+            }}
           >
             <ExportIcon size={17} />
             <span>{isMobileViewport ? 'Export' : 'Export Bundle'}</span>
           </button>
 
           {exportOpen ? (
-            <div className="export-popover" role="menu" aria-label="Export and share formats">
+            <div
+              ref={exportPopoverRef}
+              className="export-popover"
+              role="menu"
+              aria-label="Export and share formats"
+              onKeyDown={handleExportMenuKeyDown}
+            >
               {onShareCloudLink ? (
                 <button
                   type="button"
