@@ -3,6 +3,7 @@ import { reset, runInDurableObject, SELF } from "cloudflare:test";
 import {
   CreateDeckResponseSchema,
   CreatePinThreadResponseSchema,
+  DECK_EDIT_TOKEN_HEADER_NAME,
   DECK_STORAGE_POLICY,
   GetDeckResponseSchema,
 } from "@sightline/shared";
@@ -115,16 +116,21 @@ describe("Cloud Decks & Collaborative Pin Q&A API (/api/decks*)", () => {
     expect(created.sharePath).toBe(`/?deck=${created.deckId}`);
     expect(created.threadCount).toBe(1);
     expect(created.forked).toBe(false);
+    expect(created.editToken).toMatch(/^edt_[a-f0-9]{64}$/);
     expect(created.payloadBytes).toBeGreaterThan(100);
 
-    // 2. GET /api/decks/:id returns sanitized deck + initial thread and omits creator_ip_hash
+    // 2. GET /api/decks/:id returns sanitized deck + initial thread and omits creator_ip_hash and editToken/edit_token_hash
     const getRes = await SELF.fetch(`https://sightline.test/api/decks/${created.deckId}`, {
       headers: { "CF-Connecting-IP": "198.51.100.12" },
     });
     expect(getRes.status).toBe(200);
     expect(getRes.headers.get("Cache-Control")).toBe("no-store");
     const rawGetBody = await getRes.json();
-    expect(JSON.stringify(rawGetBody)).not.toContain("creator_ip_hash");
+    const rawGetStr = JSON.stringify(rawGetBody);
+    expect(rawGetStr).not.toContain("creator_ip_hash");
+    expect(rawGetStr).not.toContain("edit_token_hash");
+    expect(rawGetStr).not.toContain("editToken");
+    expect(rawGetStr).not.toContain(created.editToken!);
     const fetched = GetDeckResponseSchema.parse(rawGetBody);
     expect(fetched.deck.title).toBe("JWST Optical\nPath");
     expect(fetched.threads).toHaveLength(1);
@@ -168,9 +174,9 @@ describe("Cloud Decks & Collaborative Pin Q&A API (/api/decks*)", () => {
     expect(fetched2.threads).toHaveLength(2);
     expect(fetched2.threads[1]?.threadId).toBe(posted.thread.threadId);
     expect(fetchSpy).not.toHaveBeenCalled();
-  });
+  }, 15_000);
 
-  it("protects decks against cross-IP overwrites via automatic forking while allowing same-IP updates", async () => {
+  it("protects decks against same-NAT and cross-IP overwrites via cryptographic editToken auth", async () => {
     const createRes = await SELF.fetch("https://sightline.test/api/decks", {
       method: "POST",
       headers: {
@@ -181,47 +187,93 @@ describe("Cloud Decks & Collaborative Pin Q&A API (/api/decks*)", () => {
     });
     expect(createRes.status).toBe(201);
     const created = CreateDeckResponseSchema.parse(await createRes.json());
+    expect(created.editToken).toMatch(/^edt_[a-f0-9]{64}$/);
 
-    // Same IP updates in place
-    const sameIpBody = makeValidDeckRequest({ deckId: created.deckId });
-    sameIpBody.deck.title = "Updated by Author";
-    const updateRes = await SELF.fetch("https://sightline.test/api/decks", {
+    // 1. Same school/museum NAT IP WITHOUT editToken MUST fork (never overwrite teacher's deck!)
+    const sameNatNoTokenBody = makeValidDeckRequest({ deckId: created.deckId });
+    sameNatNoTokenBody.deck.title = "Student Same-NAT Attempt Without Token";
+    const sameNatForkRes = await SELF.fetch("https://sightline.test/api/decks", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         "CF-Connecting-IP": "198.51.100.21",
       },
-      body: JSON.stringify(sameIpBody),
+      body: JSON.stringify(sameNatNoTokenBody),
     });
-    expect(updateRes.status).toBe(201);
-    const updated = CreateDeckResponseSchema.parse(await updateRes.json());
-    expect(updated.deckId).toBe(created.deckId);
-    expect(updated.forked).toBe(false);
-    expect(updated.threadCount).toBe(1);
+    expect(sameNatForkRes.status).toBe(201);
+    const sameNatForked = CreateDeckResponseSchema.parse(await sameNatForkRes.json());
+    expect(sameNatForked.forked).toBe(true);
+    expect(sameNatForked.deckId).not.toBe(created.deckId);
+    expect(sameNatForked.editToken).toMatch(/^edt_[a-f0-9]{64}$/);
+    expect(sameNatForked.editToken).not.toBe(created.editToken);
 
-    // Different IP attempting to save with author's deckId MUST fork
-    const otherIpBody = makeValidDeckRequest({ deckId: created.deckId });
-    otherIpBody.deck.title = "Cross-IP Fork";
-    const forkRes = await SELF.fetch("https://sightline.test/api/decks", {
+    // 2. Same NAT IP WITH mismatched X-Sightline-Edit-Token header MUST also fork
+    const sameNatWrongTokenBody = makeValidDeckRequest({ deckId: created.deckId });
+    sameNatWrongTokenBody.deck.title = "Student Same-NAT Wrong Token";
+    const wrongHeaderForkRes = await SELF.fetch("https://sightline.test/api/decks", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "CF-Connecting-IP": "198.51.100.21",
+        [DECK_EDIT_TOKEN_HEADER_NAME]: `edt_${"f".repeat(64)}`,
+      },
+      body: JSON.stringify(sameNatWrongTokenBody),
+    });
+    expect(wrongHeaderForkRes.status).toBe(201);
+    const wrongHeaderForked = CreateDeckResponseSchema.parse(await wrongHeaderForkRes.json());
+    expect(wrongHeaderForked.forked).toBe(true);
+    expect(wrongHeaderForked.deckId).not.toBe(created.deckId);
+    expect(wrongHeaderForked.editToken).toMatch(/^edt_[a-f0-9]{64}$/);
+
+    // 3. Authorized update via X-Sightline-Edit-Token header succeeds in place (even across IPs!)
+    const headerUpdateBody = makeValidDeckRequest({ deckId: created.deckId });
+    headerUpdateBody.deck.title = "Updated via Header From School Wi-Fi";
+    const headerUpdateRes = await SELF.fetch("https://sightline.test/api/decks", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         "CF-Connecting-IP": "198.51.100.22",
+        [DECK_EDIT_TOKEN_HEADER_NAME]: created.editToken!,
       },
-      body: JSON.stringify(otherIpBody),
+      body: JSON.stringify(headerUpdateBody),
     });
-    expect(forkRes.status).toBe(201);
-    const forked = CreateDeckResponseSchema.parse(await forkRes.json());
-    expect(forked.forked).toBe(true);
-    expect(forked.deckId).not.toBe(created.deckId);
+    expect(headerUpdateRes.status).toBe(201);
+    const headerUpdated = CreateDeckResponseSchema.parse(await headerUpdateRes.json());
+    expect(headerUpdated.deckId).toBe(created.deckId);
+    expect(headerUpdated.forked).toBe(false);
+    expect(headerUpdated.editToken).toBeUndefined();
+    expect(headerUpdated.threadCount).toBe(1);
 
-    // Original author's deck remains untouched
+    // 4. Authorized update via body editToken also succeeds in place
+    const bodyUpdatePayload = makeValidDeckRequest({
+      deckId: created.deckId,
+      editToken: created.editToken,
+    });
+    bodyUpdatePayload.deck.title = "Updated via Body Edit Token";
+    const bodyUpdateRes = await SELF.fetch("https://sightline.test/api/decks", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "CF-Connecting-IP": "198.51.100.21",
+      },
+      body: JSON.stringify(bodyUpdatePayload),
+    });
+    expect(bodyUpdateRes.status).toBe(201);
+    const bodyUpdated = CreateDeckResponseSchema.parse(await bodyUpdateRes.json());
+    expect(bodyUpdated.deckId).toBe(created.deckId);
+    expect(bodyUpdated.forked).toBe(false);
+    expect(bodyUpdated.editToken).toBeUndefined();
+
+    // 5. Original deck reflects authorized update and GET never exposes editToken
     const origGet = await SELF.fetch(`https://sightline.test/api/decks/${created.deckId}`, {
       headers: { "CF-Connecting-IP": "198.51.100.22" },
     });
-    const origData = GetDeckResponseSchema.parse(await origGet.json());
-    expect(origData.deck.title).toBe("Updated by Author");
-  });
+    const origRaw = await origGet.json();
+    expect(JSON.stringify(origRaw)).not.toContain(created.editToken!);
+    expect(JSON.stringify(origRaw)).not.toContain("edit_token_hash");
+    const origData = GetDeckResponseSchema.parse(origRaw);
+    expect(origData.deck.title).toBe("Updated via Body Edit Token");
+  }, 15_000);
 
   it("enforces 415 invalid_content_type and 413 payload ceilings (Content-Length and chunked UTF-8 streams)", async () => {
     // 1. 415 on POST /api/decks with text/plain
@@ -696,7 +748,7 @@ describe("Cloud Decks & Collaborative Pin Q&A API (/api/decks*)", () => {
     expect(((await overCap.json()) as { error: { code: string } }).error.code).toBe(
       "thread_limit_reached",
     );
-  });
+  }, 15_000);
 
   it("proves zero interference between decks-store 429 RPM exhaustion and global credit ledger /api/usage-summary", async () => {
     const ip = "198.51.100.99";
@@ -751,11 +803,12 @@ describe("Cloud Decks & Collaborative Pin Q&A API (/api/decks*)", () => {
     await runInDurableObject(deckStore, async (_inst, state) => {
       const windowMin = Math.floor(Date.now() / 60_000);
       state.storage.sql.exec(
-        `INSERT INTO deck_rate_limits (ip_hash, window_min, write_count, read_count)
-         VALUES (?, ?, 20, 60)
+        `INSERT INTO deck_rate_limits (ip_hash, window_min, deck_write_count, thread_write_count, read_count)
+         VALUES (?, ?, 15, 20, 60)
          ON CONFLICT(ip_hash) DO UPDATE SET
            window_min = excluded.window_min,
-           write_count = excluded.write_count,
+           deck_write_count = excluded.deck_write_count,
+           thread_write_count = excluded.thread_write_count,
            read_count = excluded.read_count`,
         ipHash,
         windowMin,
@@ -829,5 +882,266 @@ describe("Cloud Decks & Collaborative Pin Q&A API (/api/decks*)", () => {
     expect(usage.demoWindow.ipUsedCr).toBe(0);
     expect(usage.demoWindow.totalUsedCr).toBe(0);
     expect(usage.demoWindow.activeSessions).toBe(0);
+  }, 30_000);
+
+  it("isolates deck_write (15/min) and thread_write (20/min) RPM buckets end-to-end", async () => {
+    const remainderMs = Date.now() % 60_000;
+    if (remainderMs > 55_000) {
+      await new Promise((resolve) => setTimeout(resolve, 60_050 - remainderMs));
+    }
+
+    const setupIp = "198.51.100.140";
+    const threadHeavyIp = "198.51.100.141";
+    const deckHeavyIp = "198.51.100.142";
+
+    const seedRes = await SELF.fetch("https://sightline.test/api/decks", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "CF-Connecting-IP": setupIp,
+      },
+      body: JSON.stringify(makeValidDeckRequest({ initialThreads: [] })),
+    });
+    expect(seedRes.status).toBe(201);
+    const { deckId } = CreateDeckResponseSchema.parse(await seedRes.json());
+
+    // 1. Exhaust thread_write (20/min) from threadHeavyIp -> 21st returns 429
+    for (let i = 0; i < DECK_STORAGE_POLICY.THREAD_WRITE_RPM_LIMIT; i += 1) {
+      const res = await SELF.fetch(`https://sightline.test/api/decks/${deckId}/threads`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": threadHeavyIp,
+        },
+        body: JSON.stringify({
+          pinId: "jwst-primary",
+          authorRole: "deaf_signer",
+          authorLabel: "Student",
+          language: "en",
+          bodyText: `Thread question ${i + 1}`,
+          sourceModality: "slr_live",
+          slgSigned: false,
+        }),
+      });
+      expect(res.status, `thread #${i + 1} should succeed`).toBe(201);
+    }
+
+    const thread21 = await SELF.fetch(`https://sightline.test/api/decks/${deckId}/threads`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "CF-Connecting-IP": threadHeavyIp,
+      },
+      body: JSON.stringify({
+        pinId: "jwst-primary",
+        authorRole: "deaf_signer",
+        authorLabel: "Student",
+        language: "en",
+        bodyText: "Thread 21 blocked",
+        sourceModality: "slr_live",
+        slgSigned: false,
+      }),
+    });
+    expect(thread21.status).toBe(429);
+
+    // POST /api/decks from the EXACT SAME IP MUST still succeed (independent deck_write_count!)
+    const deckSaveAfterThreads = await SELF.fetch("https://sightline.test/api/decks", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "CF-Connecting-IP": threadHeavyIp,
+      },
+      body: JSON.stringify(makeValidDeckRequest({ initialThreads: [] })),
+    });
+    expect(deckSaveAfterThreads.status).toBe(201);
+
+    // 2. Conversely, exhausting deck_write (15/min) on deckHeavyIp MUST NOT block thread_write
+    const deckStore = env.BUDGET_GUARD.get(env.BUDGET_GUARD.idFromName("decks-store"));
+    const salt = env.IP_HASH_SALT ?? "sightline-default-salt";
+    const deckHeavyHash = Array.from(
+      new Uint8Array(
+        await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${deckHeavyIp}:${salt}`)),
+      ),
+    )
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+    await runInDurableObject(deckStore, async (_inst, state) => {
+      const windowMin = Math.floor(Date.now() / 60_000);
+      state.storage.sql.exec(
+        `INSERT INTO deck_rate_limits (ip_hash, window_min, deck_write_count, thread_write_count, read_count)
+         VALUES (?, ?, ?, 0, 0)
+         ON CONFLICT(ip_hash) DO UPDATE SET
+           window_min = excluded.window_min,
+           deck_write_count = excluded.deck_write_count,
+           thread_write_count = excluded.thread_write_count,
+           read_count = excluded.read_count`,
+        deckHeavyHash,
+        windowMin,
+        DECK_STORAGE_POLICY.DECK_WRITE_RPM_LIMIT - 2,
+      );
+    });
+
+    for (let i = 0; i < 2; i += 1) {
+      const res = await SELF.fetch("https://sightline.test/api/decks", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": deckHeavyIp,
+        },
+        body: JSON.stringify(makeValidDeckRequest({ initialThreads: [] })),
+      });
+      expect(res.status).toBe(201);
+    }
+    const deck16 = await SELF.fetch("https://sightline.test/api/decks", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "CF-Connecting-IP": deckHeavyIp,
+      },
+      body: JSON.stringify(makeValidDeckRequest({ initialThreads: [] })),
+    });
+    expect(deck16.status).toBe(429);
+
+    const threadAfterDeckLimit = await SELF.fetch(
+      `https://sightline.test/api/decks/${deckId}/threads`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": deckHeavyIp,
+        },
+        body: JSON.stringify({
+          pinId: "jwst-primary",
+          authorRole: "hearing_partner",
+          authorLabel: "Docent",
+          language: "en",
+          bodyText: "Still succeeds despite deck_write limit",
+          sourceModality: "typed_reply",
+          slgSigned: false,
+        }),
+      },
+    );
+    expect(threadAfterDeckLimit.status).toBe(201);
+  }, 30_000);
+
+  it("prunes orphaned pin_threads atomically over HTTP when an authorized update removes pins", async () => {
+    const twoPinReq = makeValidDeckRequest({ initialThreads: [] });
+    twoPinReq.deck.pins.push({
+      id: "jwst-secondary",
+      index: 2,
+      x: 0.62,
+      y: 0.48,
+      radius: 0.13,
+      pageNumber: 1,
+      origin: "builtin",
+      confidence: 0.94,
+      title: "Secondary Mirror",
+      summary: "Focuses light back into the science instruments.",
+      signingScript: "The secondary mirror directs infrared light into the rear instruments.",
+      metricsLabel: "0.74 m convex",
+      glossaryTerms: ["JWST"],
+      annotations: [],
+    });
+
+    const createRes = await SELF.fetch("https://sightline.test/api/decks", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "CF-Connecting-IP": "198.51.100.150",
+      },
+      body: JSON.stringify(twoPinReq),
+    });
+    expect(createRes.status).toBe(201);
+    const created = CreateDeckResponseSchema.parse(await createRes.json());
+    expect(created.editToken).toMatch(/^edt_[a-f0-9]{64}$/);
+
+    // Seed 200 threads total: 1 on jwst-primary, 199 on jwst-secondary
+    const deckStore = env.BUDGET_GUARD.get(env.BUDGET_GUARD.idFromName("decks-store"));
+    await runInDurableObject(deckStore, async (_inst, state) => {
+      const now = Date.now();
+      for (let i = 0; i < DECK_STORAGE_POLICY.MAX_THREADS_PER_DECK; i += 1) {
+        const pinId = i === 0 ? "jwst-primary" : "jwst-secondary";
+        state.storage.sql.exec(
+          `INSERT INTO pin_threads
+            (thread_id, deck_id, pin_id, author_role, author_label, language, body_text, asl_gloss_hint, source_modality, slg_signed, created_at_ms)
+           VALUES (?, ?, ?, 'curator', 'Curator', 'en', ?, NULL, 'curated', 0, ?)`,
+          `thr_httporph${String(i).padStart(5, "0")}`,
+          created.deckId,
+          pinId,
+          `Thread ${i}`,
+          now + i,
+        );
+      }
+    });
+
+    // Authorized update removes jwst-secondary -> prunes its 199 orphaned threads atomically
+    const onePinUpdate = makeValidDeckRequest({
+      deckId: created.deckId,
+      initialThreads: [],
+    });
+    const updateRes = await SELF.fetch("https://sightline.test/api/decks", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "CF-Connecting-IP": "198.51.100.150",
+        [DECK_EDIT_TOKEN_HEADER_NAME]: created.editToken!,
+      },
+      body: JSON.stringify(onePinUpdate),
+    });
+    expect(updateRes.status).toBe(201);
+    const updated = CreateDeckResponseSchema.parse(await updateRes.json());
+    expect(updated.deckId).toBe(created.deckId);
+    expect(updated.forked).toBe(false);
+    expect(updated.threadCount).toBe(1);
+    expect(updated.editToken).toBeUndefined();
+
+    // GET /api/decks/:id returns ONLY the 1 thread on jwst-primary
+    const getRes = await SELF.fetch(`https://sightline.test/api/decks/${created.deckId}`, {
+      headers: { "CF-Connecting-IP": "198.51.100.150" },
+    });
+    const fetched = GetDeckResponseSchema.parse(await getRes.json());
+    expect(fetched.threads).toHaveLength(1);
+    expect(fetched.threads[0]?.pinId).toBe("jwst-primary");
+
+    // Reclaimed capacity allows posting a new thread on jwst-primary (201 instead of 409)
+    const postThreadRes = await SELF.fetch(
+      `https://sightline.test/api/decks/${created.deckId}/threads`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "198.51.100.150",
+        },
+        body: JSON.stringify({
+          pinId: "jwst-primary",
+          authorRole: "deaf_signer",
+          authorLabel: "Visitor",
+          language: "en",
+          bodyText: "Follow-up after pruning",
+          sourceModality: "slr_live",
+          slgSigned: false,
+        }),
+      },
+    );
+    expect(postThreadRes.status).toBe(201);
+    const posted = CreatePinThreadResponseSchema.parse(await postThreadRes.json());
+    expect(posted.deckThreadCount).toBe(2);
+  }, 15_000);
+
+  it("includes X-Sightline-Edit-Token in CORS Access-Control-Allow-Headers on OPTIONS /api/decks", async () => {
+    const res = await SELF.fetch("https://sightline.test/api/decks", {
+      method: "OPTIONS",
+      headers: {
+        Origin: "https://sightline.pages.dev",
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": `Content-Type, ${DECK_EDIT_TOKEN_HEADER_NAME}`,
+      },
+    });
+    expect(res.status).toBe(204);
+    const allowHeaders = res.headers.get("Access-Control-Allow-Headers") ?? "";
+    expect(allowHeaders).toContain(DECK_EDIT_TOKEN_HEADER_NAME);
+    expect(allowHeaders).toContain("X-User-Sign-Speak-Key");
+    expect(allowHeaders).toContain("Content-Type");
+    expect(allowHeaders).toContain("Idempotency-Key");
   });
 });

@@ -1,4 +1,4 @@
-import { BYOK_HEADER_NAME } from "@sightline/shared";
+import { BYOK_HEADER_NAME, DECK_EDIT_TOKEN_HEADER_NAME } from "@sightline/shared";
 import { BudgetGuardDO } from "./budget-guard-do.js";
 import type { AppEnv } from "./env.js";
 import { handleCatalog } from "./routes/catalog.js";
@@ -96,7 +96,7 @@ function withCorsHeaders(response: Response, request: Request, env: AppEnv): Res
   headers.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
   headers.set(
     "Access-Control-Allow-Headers",
-    `Content-Type, ${BYOK_HEADER_NAME}, Idempotency-Key`,
+    `Content-Type, ${BYOK_HEADER_NAME}, ${DECK_EDIT_TOKEN_HEADER_NAME}, Idempotency-Key`,
   );
   headers.set("Access-Control-Expose-Headers", "X-Estimated-Credits, X-Request-Id");
   headers.set("Access-Control-Max-Age", "600");

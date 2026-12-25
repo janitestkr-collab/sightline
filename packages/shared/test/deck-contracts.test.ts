@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   BUILTIN_PLATE_PATH_REGEX,
+  DECK_EDIT_TOKEN_HEADER_NAME,
+  DECK_EDIT_TOKEN_REGEX,
   DECK_ID_REGEX,
   DECK_STORAGE_POLICY,
   SAFE_DATA_IMAGE_PREFIX_REGEX,
@@ -95,6 +97,7 @@ describe("DECK_STORAGE_POLICY & regex constants", () => {
     expect(DECK_STORAGE_POLICY.DECK_WRITE_RPM_LIMIT).toBe(15);
     expect(DECK_STORAGE_POLICY.DECK_READ_RPM_LIMIT).toBe(60);
     expect(DECK_STORAGE_POLICY.THREAD_WRITE_RPM_LIMIT).toBe(20);
+    expect(DECK_STORAGE_POLICY.DECK_RATE_LIMIT_RETENTION_MINUTES).toBe(5);
     expect(DECK_STORAGE_POLICY.MAX_TITLE_CHARS).toBe(140);
     expect(DECK_STORAGE_POLICY.MAX_SUBTITLE_CHARS).toBe(300);
     expect(DECK_STORAGE_POLICY.MAX_PIN_TITLE_CHARS).toBe(90);
@@ -116,6 +119,12 @@ describe("DECK_STORAGE_POLICY & regex constants", () => {
     expect(THREAD_ID_REGEX.test("thr_123")).toBe(false);
     expect(THREAD_ID_REGEX.test("deck_a1b2c3d4e5f6")).toBe(false);
 
+    expect(DECK_EDIT_TOKEN_HEADER_NAME).toBe("X-Sightline-Edit-Token");
+    expect(DECK_EDIT_TOKEN_REGEX.test(`edt_${"a1b2c3d4".repeat(8)}`)).toBe(true);
+    expect(DECK_EDIT_TOKEN_REGEX.test("edt_short")).toBe(false);
+    expect(DECK_EDIT_TOKEN_REGEX.test(`deck_${"a1b2c3d4".repeat(8)}`)).toBe(false);
+    expect(DECK_EDIT_TOKEN_REGEX.test(`edt_${"a".repeat(200)}`)).toBe(false);
+
     expect(BUILTIN_PLATE_PATH_REGEX.test("/exhibits/noaa-lightning.jpg")).toBe(true);
     expect(BUILTIN_PLATE_PATH_REGEX.test("/exhibits/jwst-optics.svg")).toBe(true);
     expect(BUILTIN_PLATE_PATH_REGEX.test("/exhibits/../secret.png")).toBe(false);
@@ -132,6 +141,8 @@ describe("DECK_STORAGE_POLICY & regex constants", () => {
 
   it("re-exports deck contracts and constants from @sightline/shared index", () => {
     expect(sharedIndex.DECK_STORAGE_POLICY).toBe(DECK_STORAGE_POLICY);
+    expect(sharedIndex.DECK_EDIT_TOKEN_HEADER_NAME).toBe(DECK_EDIT_TOKEN_HEADER_NAME);
+    expect(sharedIndex.DECK_EDIT_TOKEN_REGEX).toBe(DECK_EDIT_TOKEN_REGEX);
     expect(sharedIndex.CreateDeckRequestSchema).toBe(CreateDeckRequestSchema);
     expect(sharedIndex.sanitizeDeckText).toBe(sanitizeDeckText);
   });
@@ -345,5 +356,70 @@ describe("Cloud deck & pin thread Zod schemas", () => {
     });
     expect(deckFile.format).toBe("sightline-deck");
     expect(deckFile.threads).toHaveLength(1);
+  });
+
+  it("validates cryptographic editToken on CreateDeckRequestSchema and CreateDeckResponseSchema without exposing it on GetDeckResponseSchema", () => {
+    const validToken = `edt_${"0123456789abcdef".repeat(4)}`;
+
+    const reqWithToken = CreateDeckRequestSchema.parse({
+      deckId: "deck_a1b2c3d4e5f6",
+      editToken: validToken,
+      deck: makeValidDeck(),
+    });
+    expect(reqWithToken.editToken).toBe(validToken);
+
+    // Mismatched or empty editToken passes request schema so server cleanly forks
+    expect(
+      CreateDeckRequestSchema.safeParse({
+        deckId: "deck_a1b2c3d4e5f6",
+        editToken: "wrong-token",
+        deck: makeValidDeck(),
+      }).success,
+    ).toBe(true);
+    expect(
+      CreateDeckRequestSchema.safeParse({
+        deckId: "deck_a1b2c3d4e5f6",
+        editToken: "x".repeat(201),
+        deck: makeValidDeck(),
+      }).success,
+    ).toBe(false);
+
+    // Response schema validates 32-byte edt_ token when issued on create/fork
+    const createdWithToken = CreateDeckResponseSchema.parse({
+      deckId: "deck_a1b2c3d4e5f6",
+      sharePath: "/?deck=deck_a1b2c3d4e5f6",
+      payloadBytes: 2048,
+      threadCount: 0,
+      forked: false,
+      editToken: validToken,
+      createdAtMs: 1796161130000,
+      updatedAtMs: 1796161130000,
+    });
+    expect(createdWithToken.editToken).toBe(validToken);
+
+    // Malformed response editToken is rejected
+    expect(
+      CreateDeckResponseSchema.safeParse({
+        deckId: "deck_a1b2c3d4e5f6",
+        sharePath: "/?deck=deck_a1b2c3d4e5f6",
+        payloadBytes: 2048,
+        threadCount: 0,
+        forked: false,
+        editToken: "edt_too_short",
+        createdAtMs: 1796161130000,
+        updatedAtMs: 1796161130000,
+      }).success,
+    ).toBe(false);
+
+    // GetDeckResponseSchema strips/never models editToken
+    const getRes = GetDeckResponseSchema.parse({
+      deckId: "deck_a1b2c3d4e5f6",
+      deck: makeValidDeck(),
+      threads: [],
+      editToken: validToken,
+      createdAtMs: 1796161130000,
+      updatedAtMs: 1796161130000,
+    });
+    expect("editToken" in getRes).toBe(false);
   });
 });

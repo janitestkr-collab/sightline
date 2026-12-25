@@ -3,6 +3,7 @@ import {
   BYOK_KEY_REGEX,
   CreateDeckRequestSchema,
   CreatePinThreadRequestSchema,
+  DECK_EDIT_TOKEN_HEADER_NAME,
   DECK_ID_REGEX,
   DECK_STORAGE_POLICY,
   evaluateSafetyGuardrail,
@@ -404,6 +405,9 @@ export async function handleCreateDeck(
 
   const sanitizedCandidate: CreateDeckRequest = {
     ...(initialParse.data.deckId ? { deckId: initialParse.data.deckId } : {}),
+    ...(initialParse.data.editToken !== undefined
+      ? { editToken: initialParse.data.editToken.trim() }
+      : {}),
     deck: sanitizeDeckPayload(initialParse.data.deck),
     ...(initialParse.data.initialThreads
       ? { initialThreads: initialParse.data.initialThreads.map(sanitizeThreadSeed) }
@@ -450,8 +454,15 @@ export async function handleCreateDeck(
     });
   }
 
+  const rawHeaderEditToken = request.headers.get(DECK_EDIT_TOKEN_HEADER_NAME)?.trim();
+  const headerEditToken =
+    rawHeaderEditToken && rawHeaderEditToken.length <= 200 ? rawHeaderEditToken : undefined;
+  const bodyEditToken = revalidated.data.editToken?.trim() || undefined;
+  const editToken = headerEditToken ?? bodyEditToken;
+
   const saved = await deckStore.saveDeck({
     requestedDeckId: revalidated.data.deckId,
+    editToken,
     slug: revalidated.data.deck.slug,
     title: revalidated.data.deck.title,
     payloadJson,
@@ -467,6 +478,7 @@ export async function handleCreateDeck(
       payloadBytes: saved.payloadBytes,
       threadCount: saved.threadCount,
       forked: saved.forked,
+      ...(saved.editToken !== undefined ? { editToken: saved.editToken } : {}),
       createdAtMs: saved.createdAtMs,
       updatedAtMs: saved.updatedAtMs,
     },
