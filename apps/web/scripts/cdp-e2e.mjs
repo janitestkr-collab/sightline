@@ -153,20 +153,19 @@ function findBrowserBinary(explicitPath) {
   );
 }
 
-async function killProcessTree(proc, { graceMs = 8000 } = {}) {
+async function killProcessTree(proc, { graceMs = 2000 } = {}) {
   if (!proc) return;
   const deadline = Date.now() + graceMs;
   while (proc.exitCode === null && Date.now() < deadline) {
     await sleep(100);
   }
-  if (proc.exitCode !== null) return;
-
   if (proc.pid && process.platform === 'win32') {
     spawnSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], {
       stdio: 'ignore',
       windowsHide: true,
     });
   }
+  if (proc.exitCode !== null) return;
   try {
     proc.kill('SIGTERM');
   } catch {
