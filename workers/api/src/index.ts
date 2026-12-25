@@ -1,5 +1,6 @@
 import { BYOK_HEADER_NAME, DECK_EDIT_TOKEN_HEADER_NAME } from "@sightline/shared";
 import { BudgetGuardDO } from "./budget-guard-do.js";
+import { DeckStoreDO } from "./deck-store-do.js";
 import type { AppEnv } from "./env.js";
 import { handleCatalog } from "./routes/catalog.js";
 import {
@@ -27,7 +28,7 @@ import {
 } from "./routes/utility.js";
 import { WorkerApiError } from "./sign-speak-client.js";
 
-export { BudgetGuardDO };
+export { BudgetGuardDO, DeckStoreDO };
 
 function resolveCorsOrigin(request: Request, env: AppEnv): string | null {
   const requestOrigin = new URL(request.url).origin;
@@ -57,7 +58,7 @@ const STATIC_SECURITY_HEADERS: Record<string, string> = {
   "X-Frame-Options": "DENY",
   "Permissions-Policy": "camera=(self), microphone=(self)",
   "Content-Security-Policy":
-    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob:; media-src 'self' data: blob:; worker-src 'self' blob:; connect-src 'self' https://api.sign-speak.com data: blob:; font-src 'self' data: https://fonts.gstatic.com; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; worker-src 'self' blob:; connect-src 'self' https://api.sign-speak.com data: blob:; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
 };
 
 function withStaticSecurityHeaders(response: Response): Response {
@@ -202,7 +203,7 @@ export default {
       const ipHash = await hashClientIp(request, env);
 
       if (path === "/api/decks" || path.startsWith("/api/decks/")) {
-        const deckStore = env.BUDGET_GUARD.get(env.BUDGET_GUARD.idFromName("decks-store"));
+        const deckStore = env.DECK_STORE.get(env.DECK_STORE.idFromName("decks-store"));
 
         if (request.method === "POST" && path === "/api/decks") {
           return withCorsHeaders(

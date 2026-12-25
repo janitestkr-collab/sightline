@@ -26,6 +26,10 @@
       {
         "name": "BUDGET_GUARD",
         "class_name": "BudgetGuardDO"
+      },
+      {
+        "name": "DECK_STORE",
+        "class_name": "DeckStoreDO"
       }
     ]
   },
@@ -33,6 +37,10 @@
     {
       "tag": "v1",
       "new_sqlite_classes": ["BudgetGuardDO"]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": ["DeckStoreDO"]
     }
   ],
   "vars": {

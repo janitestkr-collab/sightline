@@ -13,7 +13,7 @@ import {
   type CreateDeckRequest,
   type InitialThreadSeed,
 } from "@sightline/shared";
-import type { BudgetGuardDO } from "../budget-guard-do.js";
+import type { DeckStoreDO } from "../deck-store-do.js";
 import { WorkerApiError } from "../sign-speak-client.js";
 
 const EMBEDDED_BYOK_KEY_REGEX = new RegExp(
@@ -340,12 +340,12 @@ function assertValidDeckId(deckId: string): void {
 }
 
 /**
- * POST /api/decks — Persists a shareable spatial ASL deck into isolated DO SQLite ("decks-store").
+ * POST /api/decks — Persists a shareable spatial ASL deck into dedicated DeckStoreDO SQLite.
  * Zero Sign-Speak API key required ($0) and zero credit-ledger touch.
  */
 export async function handleCreateDeck(
   request: Request,
-  deckStore: DurableObjectStub<BudgetGuardDO>,
+  deckStore: DurableObjectStub<DeckStoreDO>,
   ipHash: string,
 ): Promise<Response> {
   const rawBody = await readBoundedJsonBody(
@@ -495,7 +495,7 @@ export async function handleCreateDeck(
  * GET /api/decks/:id — Retrieves a persisted spatial deck and its chronological Q&A pin threads.
  */
 export async function handleGetDeck(
-  deckStore: DurableObjectStub<BudgetGuardDO>,
+  deckStore: DurableObjectStub<DeckStoreDO>,
   ipHash: string,
   deckId: string,
 ): Promise<Response> {
@@ -549,7 +549,7 @@ export async function handleGetDeck(
  */
 export async function handleCreatePinThread(
   request: Request,
-  deckStore: DurableObjectStub<BudgetGuardDO>,
+  deckStore: DurableObjectStub<DeckStoreDO>,
   ipHash: string,
   deckId: string,
 ): Promise<Response> {

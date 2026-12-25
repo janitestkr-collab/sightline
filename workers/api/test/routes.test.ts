@@ -1116,7 +1116,10 @@ describe("Sightline Cloudflare Worker API routes", () => {
     expect(spaRes.headers.get("Referrer-Policy")).toBe("strict-origin-when-cross-origin");
     expect(spaRes.headers.get("X-Frame-Options")).toBe("DENY");
     expect(spaRes.headers.get("Permissions-Policy")).toContain("camera=(self)");
-    expect(spaRes.headers.get("Content-Security-Policy")).toContain("https://api.sign-speak.com");
+    const spaCsp = spaRes.headers.get("Content-Security-Policy") ?? "";
+    expect(spaCsp).toContain("https://api.sign-speak.com");
+    expect(spaCsp).not.toContain("fonts.googleapis.com");
+    expect(spaCsp).not.toContain("fonts.gstatic.com");
     expect(await spaRes.text()).toContain("SPA");
   });
 

@@ -8,7 +8,6 @@ import {
   GetDeckResponseSchema,
 } from "@sightline/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { BudgetGuardDO } from "../src/budget-guard-do.js";
 
 function makeValidDeckRequest(overrides: Record<string, unknown> = {}) {
   return {
@@ -19,7 +18,7 @@ function makeValidDeckRequest(overrides: Record<string, unknown> = {}) {
       title: "James Webb Space Telescope Optical Path",
       subtitle: "Gold-coated beryllium primary mirror and five-layer Kapton sunshield.",
       sourceKind: "builtin",
-      plateImage: "/exhibits/jwst-optics.jpg",
+      plateImage: "/exhibits/jwst-optics.webp",
       plateAlt: "Diagram of the James Webb Space Telescope optical path.",
       aspectWidth: 1600,
       aspectHeight: 900,
@@ -387,7 +386,7 @@ describe("Cloud Decks & Collaborative Pin Q&A API (/api/decks*)", () => {
   });
 
   it("blocks EULA §3.5 prohibited domains with 400 prohibited_domain and writes 0 SQLite rows", async () => {
-    const deckStore = env.BUDGET_GUARD.get(env.BUDGET_GUARD.idFromName("decks-store"));
+    const deckStore = env.DECK_STORE.get(env.DECK_STORE.idFromName("decks-store"));
 
     // 1. Prohibited content in deck pin script
     const badDeck = makeValidDeckRequest();
@@ -712,7 +711,7 @@ describe("Cloud Decks & Collaborative Pin Q&A API (/api/decks*)", () => {
     expect(((await badPin.json()) as { error: { code: string } }).error.code).toBe("pin_not_found");
 
     // Seed 200 threads directly in decks-store DO and assert HTTP 409 thread_limit_reached
-    const deckStore = env.BUDGET_GUARD.get(env.BUDGET_GUARD.idFromName("decks-store"));
+    const deckStore = env.DECK_STORE.get(env.DECK_STORE.idFromName("decks-store"));
     await runInDurableObject(deckStore, async (_inst, state) => {
       const now = Date.now();
       for (let i = 0; i < DECK_STORAGE_POLICY.MAX_THREADS_PER_DECK; i += 1) {
@@ -791,7 +790,7 @@ describe("Cloud Decks & Collaborative Pin Q&A API (/api/decks*)", () => {
     );
 
     // 2. Also exhaust deck_read RPM limit (60/min) in decks-store
-    const deckStore = env.BUDGET_GUARD.get(env.BUDGET_GUARD.idFromName("decks-store"));
+    const deckStore = env.DECK_STORE.get(env.DECK_STORE.idFromName("decks-store"));
     const salt = env.IP_HASH_SALT ?? "sightline-default-salt";
     const digest = await crypto.subtle.digest(
       "SHA-256",
@@ -841,7 +840,7 @@ describe("Cloud Decks & Collaborative Pin Q&A API (/api/decks*)", () => {
     );
     expect(threadWrite429.status).toBe(429);
 
-    // 3. Assert "global" BudgetGuardDO has ZERO rows in credit/RPM/lease tables and NO alarm BEFORE calling usage-summary
+    // 3. Assert "global" BudgetGuardDO has ZERO rows in credit/RPM/lease tables, zero deck tables, and NO alarm BEFORE calling usage-summary
     const globalGuard = env.BUDGET_GUARD.get(env.BUDGET_GUARD.idFromName("global"));
     const globalStateBefore = await runInDurableObject(globalGuard, async (_inst, state) => {
       const count = (tbl: string) =>
@@ -850,13 +849,17 @@ describe("Cloud Decks & Collaborative Pin Q&A API (/api/decks*)", () => {
             .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM ${tbl}`)
             .toArray()[0]?.cnt ?? -1,
         );
+      const tables = state.storage.sql
+        .exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        .toArray()
+        .map((r) => r.name);
       return {
         activeLeases: count("active_leases"),
         dailySpend: count("daily_spend"),
         ipDailySpend: count("ip_daily_spend"),
-        decks: count("decks"),
-        pinThreads: count("pin_threads"),
-        deckRateLimits: count("deck_rate_limits"),
+        hasDecksTable: tables.includes("decks"),
+        hasPinThreadsTable: tables.includes("pin_threads"),
+        hasDeckRateLimitsTable: tables.includes("deck_rate_limits"),
         alarm: await state.storage.getAlarm(),
       };
     });
@@ -864,9 +867,9 @@ describe("Cloud Decks & Collaborative Pin Q&A API (/api/decks*)", () => {
       activeLeases: 0,
       dailySpend: 0,
       ipDailySpend: 0,
-      decks: 0,
-      pinThreads: 0,
-      deckRateLimits: 0,
+      hasDecksTable: false,
+      hasPinThreadsTable: false,
+      hasDeckRateLimitsTable: false,
       alarm: null,
     });
 
@@ -956,7 +959,7 @@ describe("Cloud Decks & Collaborative Pin Q&A API (/api/decks*)", () => {
     expect(deckSaveAfterThreads.status).toBe(201);
 
     // 2. Conversely, exhausting deck_write (15/min) on deckHeavyIp MUST NOT block thread_write
-    const deckStore = env.BUDGET_GUARD.get(env.BUDGET_GUARD.idFromName("decks-store"));
+    const deckStore = env.DECK_STORE.get(env.DECK_STORE.idFromName("decks-store"));
     const salt = env.IP_HASH_SALT ?? "sightline-default-salt";
     const deckHeavyHash = Array.from(
       new Uint8Array(
@@ -1056,7 +1059,7 @@ describe("Cloud Decks & Collaborative Pin Q&A API (/api/decks*)", () => {
     expect(created.editToken).toMatch(/^edt_[a-f0-9]{64}$/);
 
     // Seed 200 threads total: 1 on jwst-primary, 199 on jwst-secondary
-    const deckStore = env.BUDGET_GUARD.get(env.BUDGET_GUARD.idFromName("decks-store"));
+    const deckStore = env.DECK_STORE.get(env.DECK_STORE.idFromName("decks-store"));
     await runInDurableObject(deckStore, async (_inst, state) => {
       const now = Date.now();
       for (let i = 0; i < DECK_STORAGE_POLICY.MAX_THREADS_PER_DECK; i += 1) {
