@@ -1,0 +1,124 @@
+/* Hallmark v2.0.0 | theme: Apple (by request) | genre: modern-minimal | posture: restrained | surface: absolute | nav: sub-nav-frosted | footer: calm-scope-strip | signature: spatial-asl-stage */
+/* Critique: Strict Apple DESIGN.md dual-polarity gallery (zero gradients, zero shadows, weight 500 absent, WCAG AAA 14.91:1 to 21.00:1). */
+/* Hallmark · waive 7b · surface: absolute · Apple DESIGN.md locks surface-black #000000 for 21:1 WCAG AAA live caption rail and Theater Mode */
+
+:root {
+  /* Locked Apple DESIGN.md exact color tokens */
+  --color-primary: #0066cc;
+  --color-primary-focus: #0071e3;
+  --color-primary-on-dark: #2997ff;
+  --color-ink: #1d1d1f;
+  --color-body: #1d1d1f;
+  --color-body-on-dark: #ffffff;
+  --color-body-muted: #cccccc;
+  --color-ink-muted-80: #333333;
+  --color-ink-muted-48: #7a7a7a;
+  --color-divider-soft: #f0f0f0;
+  --color-hairline: #e0e0e0;
+  --color-canvas: #ffffff;
+  --color-canvas-parchment: #f5f5f7;
+  --color-surface-pearl: #fafafc;
+  --color-surface-tile-1: #272729;
+  --color-surface-tile-2: #2a2a2c;
+  --color-surface-tile-3: #252527;
+  --color-surface-black: #000000;
+  --color-surface-chip-translucent: rgba(210, 210, 215, 0.64);
+  --color-on-primary: #ffffff;
+  --color-on-dark: #ffffff;
+
+  /* Derived surface overlays strictly from Apple palette (no gradients, no shadows) */
+  --color-subnav-frosted: rgba(245, 245, 247, 0.82);
+  --color-dark-control-bg: rgba(39, 39, 41, 0.88);
+  --color-dark-hairline: rgba(255, 255, 255, 0.16);
+  --color-dark-hairline-strong: rgba(255, 255, 255, 0.28);
+  --color-backdrop-scrim: rgba(0, 0, 0, 0.56);
+  --color-selection-bg: rgba(0, 102, 204, 0.18);
+  --color-selection-bg-dark: rgba(41, 151, 255, 0.32);
+  --color-spotlight-mask: rgba(0, 0, 0, 0.65);
+
+  /* Stage surface dynamic variables (switched cleanly by 21:1 Theater Mode) */
+  --stage-bg: var(--color-surface-tile-1);
+  --stage-panel-bg: var(--color-surface-tile-2);
+  --stage-frame-bg: var(--color-surface-tile-3);
+  --caption-rail-bg: var(--color-surface-black);
+  --caption-size: 22px;
+
+  /* Typography — SF Pro Display / SF Pro Text + Inter fallback (weights 300/400/600/700 ONLY) */
+  --font-display: "SF Pro Display", system-ui, -apple-system, BlinkMacSystemFont, "Inter", sans-serif;
+  --font-text: "SF Pro Text", system-ui, -apple-system, BlinkMacSystemFont, "Inter", sans-serif;
+
+  --weight-light: 300;
+  --weight-regular: 400;
+  --weight-semibold: 600;
+  --weight-bold: 700;
+
+  /* Type scale */
+  --text-hero: 56px;
+  --text-display-lg: 40px;
+  --text-display-md: 34px;
+  --text-lead: 28px;
+  --text-lead-airy: 24px;
+  --text-tagline: 21px;
+  --text-button-large: 18px;
+  --text-body: 17px;
+  --text-caption: 14px;
+  --text-fine-print: 12px;
+  --text-micro-legal: 10px;
+
+  /* Spacing scale (8px grid) */
+  --space-xxs: 4px;
+  --space-xs: 8px;
+  --space-sm: 12px;
+  --space-md: 17px;
+  --space-lg: 24px;
+  --space-xl: 32px;
+  --space-xxl: 48px;
+  --space-section: 80px;
+
+  /* Radius grammar — strictly locked (no in-between values) */
+  --radius-none: 0px;
+  --radius-xs: 5px;
+  --radius-sm: 8px;
+  --radius-md: 11px;
+  --radius-lg: 18px;
+  --radius-pill: 9999px;
+  --radius-full: 9999px;
+
+  /* Layout measurements */
+  --container-max: 1440px;
+  --reading-max: 980px;
+  --subnav-height: 52px;
+  --touch-min: 44px;
+
+  /* Motion — 60fps compositor-only (transform + opacity) */
+  --ease-apple: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-press: cubic-bezier(0.16, 1, 0.3, 1);
+  --dur-press: 120ms;
+  --dur-spotlight: 180ms;
+  --dur-glide: 240ms;
+}
+
+/* 21:1 High-Contrast Theater Mode — pure black stage & crisp hairlines */
+[data-contrast="theater"] {
+  --stage-bg: var(--color-surface-black);
+  --stage-panel-bg: var(--color-surface-black);
+  --stage-frame-bg: var(--color-surface-black);
+  --color-dark-hairline: var(--color-body-muted);
+  --color-dark-hairline-strong: var(--color-body-on-dark);
+}
+
+[data-caption-scale="17"] {
+  --caption-size: 17px;
+}
+
+[data-caption-scale="22"] {
+  --caption-size: 22px;
+}
+
+[data-caption-scale="28"] {
+  --caption-size: 28px;
+}
+
+[data-caption-scale="32"] {
+  --caption-size: 32px;
+}

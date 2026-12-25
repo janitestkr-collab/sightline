@@ -1,0 +1,241 @@
+export type CaptionScale = 17 | 22 | 28 | 32;
+
+export type TargetLanguage = 'en' | 'es' | 'ko' | 'fr' | 'zh';
+
+export type AvatarSubjectId = 'v2-subject-1' | 'v2-subject-2' | 'v2-subject-3';
+
+export type SlgBackingMode = 'transparent' | 'solid';
+
+export type CompositorTier = 'webgl2' | 'canvas2d' | 'solid' | 'preview';
+
+export type ContrastMode = 'standard' | 'theater';
+
+export type StageMode = 'explore' | 'bidirectional';
+
+export type VideoSourceMode = 'sample' | 'webcam';
+
+export type SessionPhase =
+  | 'idle'
+  | 'minting'
+  | 'connecting'
+  | 'waiting'
+  | 'admitted'
+  | 'active'
+  | 'closing'
+  | 'ended'
+  | 'error';
+
+export type SadState = 'idle' | 'signing';
+
+export type SlgState = 'idle' | 'signing';
+
+export type SegmentState = 'tentative' | 'finalizing' | 'final';
+
+export type SegmentSource = 'slr_realtime' | 'slr_batch' | 'asr_realtime' | 'avatar_script';
+
+export interface TranscriptSegment {
+  id: string;
+  text: string;
+  state: SegmentState;
+  source: SegmentSource;
+  feedbackEligible: boolean;
+  startSec?: number;
+  endSec?: number;
+  confidence?: number;
+  feedbackSent?: 'good' | 'bad';
+}
+
+export interface WordDiffToken {
+  op: 'equal' | 'remove' | 'add';
+  text: string;
+}
+
+export interface PinAnnotation {
+  id: string;
+  createdAt: string;
+  glanceText: string;
+  gazeText?: string;
+  activeText: string;
+  status: 'glance' | 'refining' | 'gaze_ready' | 'gaze_accepted' | 'gaze_reverted';
+  gazeJobId?: string;
+  diffTokens?: WordDiffToken[];
+  segments: TranscriptSegment[];
+}
+
+export interface AvatarAnchor {
+  x: number;
+  y: number;
+}
+
+export interface SpatialPin {
+  id: string;
+  index: number;
+  x: number;
+  y: number;
+  radius: number;
+  title: string;
+  summary: string;
+  signingScript: string;
+  metricsLabel?: string;
+  glossaryTerms: string[];
+  manualAvatarAnchor?: AvatarAnchor | null;
+  annotations: PinAnnotation[];
+}
+
+export interface ExhibitAttribution {
+  author: string;
+  license: string;
+  date: string;
+  sourceUrl?: string;
+}
+
+export interface ExhibitAsset {
+  id: string;
+  shortLabel: string;
+  title: string;
+  subtitle: string;
+  sourceKind: 'builtin' | 'custom';
+  plateImage: string;
+  plateAlt: string;
+  aspectWidth: number;
+  aspectHeight: number;
+  sampleVideo?: string;
+  sampleLabel?: string;
+  attribution: ExhibitAttribution;
+  glossary: string[];
+  pins: SpatialPin[];
+  sampleDraftText?: string;
+  sampleRefinedText?: string;
+  sampleSegments?: TranscriptSegment[];
+}
+
+export type GuardrailCategory =
+  | 'health_diagnostics'
+  | 'life_critical_equipment'
+  | 'medical_emergency'
+  | 'financial_credit'
+  | 'law_enforcement';
+
+export interface GuardrailResult {
+  blocked: boolean;
+  category?: GuardrailCategory;
+  title?: string;
+  policyClause?: string;
+  explanation?: string;
+  matchedTerms?: string[];
+}
+
+export interface UsageSummary {
+  mode: 'demo' | 'byok';
+  available: boolean;
+  liveSessionSeconds: number;
+  demoWindow: {
+    dailyCapCr: number;
+    dailyUsedCr: number;
+    ipCapCr: number;
+    ipUsedCr: number;
+    activeSessions: number;
+    maxSessions: number;
+  };
+  accountRolling30d: {
+    inputSecondsUsed: number;
+    inputSecondsCap: number;
+    creditsUsed: number;
+    creditsBudget: number;
+  };
+}
+
+export interface SafeQuadrantLayout {
+  side: 'left' | 'right';
+  avatarX: number;
+  avatarY: number;
+  avatarW: number;
+  avatarH: number;
+  tetherStart: { x: number; y: number };
+  tetherElbow: { x: number; y: number };
+  tetherEnd: { x: number; y: number };
+}
+
+export interface EngineSessionSnapshot {
+  phase: SessionPhase;
+  queuePosition: number | null;
+  sadState: SadState;
+  slgState: SlgState;
+  asrMuted: boolean;
+  compositorTier: CompositorTier;
+  segments: TranscriptSegment[];
+  activeKaraokeWordIndex: number;
+  isSpeakingTts: boolean;
+  liveInputSeconds: number;
+  statusMessage: string | null;
+  errorMessage: string | null;
+  allowByokRecovery: boolean;
+}
+
+export interface StartSessionOptions {
+  avatar: AvatarSubjectId;
+  slgBackground: SlgBackingMode;
+  asrHint: string;
+  videoSource: VideoSourceMode;
+  sampleVideoUrl?: string;
+  webcamStream?: MediaStream | null;
+  byokKey?: string | null;
+  modalities: Array<'slr' | 'slg' | 'asr'>;
+}
+
+export interface GazeRefineResult {
+  jobId: string;
+  text: string;
+  segments: TranscriptSegment[];
+}
+
+export interface SightlineEngineAdapter {
+  startRealtimeSession: (
+    opts: StartSessionOptions,
+    callbacks: {
+      onState: (patch: Partial<EngineSessionSnapshot>) => void;
+      onAvatarStream?: (stream: MediaStream) => void;
+    },
+  ) => Promise<void>;
+  stopRealtimeSession: () => Promise<void>;
+  renderAvatarScript: (text: string) => Promise<void>;
+  cancelAvatarSigning: () => Promise<void>;
+  setAsrMuted: (muted: boolean) => void;
+  updateAsrHint: (hint: string) => void;
+  attachAvatarElements: (videoEl: HTMLVideoElement | null, canvasEl: HTMLCanvasElement | null, stageBgHex: string) => void;
+  refineWithGaze: (params: {
+    blob?: Blob;
+    sampleVideoUrl?: string;
+    hint: string;
+    byokKey?: string | null;
+    fallbackDraft: string;
+    fallbackRefined?: string;
+    signal?: AbortSignal;
+  }) => Promise<GazeRefineResult>;
+  cancelGazeJob: (jobId: string, byokKey?: string | null) => Promise<void>;
+  speakKaraoke: (params: {
+    text: string;
+    segments?: Array<{ text: string; start: number; end: number }>;
+    byokKey?: string | null;
+    onWordIndex: (index: number) => void;
+    onEnd: () => void;
+  }) => Promise<void>;
+  stopKaraoke: () => void;
+  translateText: (params: {
+    text: string;
+    targetLanguage: TargetLanguage;
+    byokKey?: string | null;
+  }) => Promise<string>;
+  sendFeedback: (params: {
+    segmentId: string;
+    source: 'slr_realtime' | 'slr_batch';
+    rating: 'good' | 'bad';
+    correction?: string;
+    byokKey?: string | null;
+  }) => Promise<boolean>;
+  fetchUsageSummary: (byokKey?: string | null) => Promise<UsageSummary>;
+  exportVoiceoverMp3: (params: {
+    segments: Array<{ text: string; start: number; end: number }>;
+    byokKey?: string | null;
+  }) => Promise<Blob>;
+}
