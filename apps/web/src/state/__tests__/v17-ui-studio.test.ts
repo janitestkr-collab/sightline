@@ -262,15 +262,18 @@ describe('Sightline v1.7 Mandates #1, #4, #5: Clip-Less Local Preview, Desktop A
     }
   });
 
-  it('Mandate #4: applies 2-column primary + side Alpha Tuner grid across desktop >=960px and trims 1280x680 vertical spacing to zero page overflow', () => {
+  it('Mandate #4: applies balanced canvas-clear Alpha Tuner layout across desktop >=960px and trims 1280x680 vertical spacing to zero page overflow', () => {
     const dialogsCss = fs.readFileSync(path.join(WEB_ROOT, 'src/styles/dialogs.css'), 'utf8');
     const appCss = fs.readFileSync(path.join(WEB_ROOT, 'src/styles/app.css'), 'utf8');
 
     expect(dialogsCss).toMatch(
-      /@media\s*\(min-width:\s*960px\)[\s\S]*?\.stage-controls-popover\[data-tuner-open="true"\][\s\S]*?grid-template-columns:\s*minmax\(436px,\s*460px\)\s+268px/,
+      /@media\s*\(min-width:\s*960px\)\s*and\s*\(min-height:\s*761px\)[\s\S]*?\.stage-controls-popover\[data-tuner-open="true"\][\s\S]*?grid-template-columns:\s*minmax\(436px,\s*460px\)/,
     );
     expect(dialogsCss).toMatch(
-      /@media\s*\(min-width:\s*960px\)[\s\S]*?\.stage-controls-popover\[data-tuner-open="true"\]\s+\.stage-popover-primary-col[\s\S]*?grid-template-columns:\s*repeat\(2,\s*minmax\(216px,\s*1fr\)\)/,
+      /@media\s*\(min-width:\s*960px\)\s*and\s*\(min-height:\s*761px\)[\s\S]*?\.stage-controls-popover\[data-tuner-open="true"\]\s+\.stage-popover-primary-col[\s\S]*?grid-template-columns:\s*repeat\(2,\s*minmax\(212px,\s*1fr\)\)/,
+    );
+    expect(dialogsCss).toMatch(
+      /@media\s*\(max-height:\s*760px\)\s*and\s*\(min-width:\s*641px\)[\s\S]*?\.stage-controls-popover\[data-tuner-open="true"\][\s\S]*?grid-template-columns:\s*minmax\(436px,\s*460px\)\s+268px/,
     );
 
     const shortDesktopBlock = appCss.match(
