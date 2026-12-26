@@ -986,14 +986,23 @@ describe("Sightline Cloudflare Worker API routes", () => {
       return jsonResponse({}, 404);
     });
 
-    // 1. Header injection characters in translationId must be sanitized in Content-Disposition
+    // 1. Header injection characters in translationId are rejected up front with 400 invalid_parameter (P2-2),
+    // while valid IDs produce a clean quoted Content-Disposition filename
     const injectedId = encodeURIComponent('slrtx_1"; filename="evil.html');
-    const vttRes = await SELF.fetch(`https://sightline.test/api/translations/${injectedId}/vtt`, {
+    const injectedRes = await SELF.fetch(`https://sightline.test/api/translations/${injectedId}/vtt`, {
+      headers: { "CF-Connecting-IP": "198.51.100.220" },
+    });
+    expect(injectedRes.status).toBe(400);
+    expect(((await injectedRes.json()) as { error: { code: string } }).error.code).toBe(
+      "invalid_parameter",
+    );
+
+    const vttRes = await SELF.fetch("https://sightline.test/api/translations/slrtx_safe_1/vtt", {
       headers: { "CF-Connecting-IP": "198.51.100.220" },
     });
     expect(vttRes.status).toBe(200);
     const cd = vttRes.headers.get("Content-Disposition") ?? "";
-    expect(cd).toMatch(/^attachment; filename="[A-Za-z0-9_-]+\.vtt"$/);
+    expect(cd).toBe('attachment; filename="slrtx_safe_1.vtt"');
     expect(cd).not.toContain("evil.html");
 
     // 2. BYOK /api/catalog returns Cache-Control: private, no-store
@@ -1474,6 +1483,309 @@ describe("Sightline Cloudflare Worker API routes", () => {
     expect(malformedCancel.status).toBe(400);
     const cancelBody = (await malformedCancel.json()) as { error: { code: string } };
     expect(cancelBody.error.code).toBe("invalid_parameter");
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("enforces immutable serverKillAt on repeated POST /api/realtime/register and 429 RPM throttling on register & hangup (P1-1, P2-1)", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/realtime/client_secrets")) {
+        return jsonResponse({
+          id: "cs_immut",
+          client_secret: { value: "s8k_cs_immut_1", expires_at: Math.floor(Date.now() / 1000) + 60 },
+          ice_servers: [],
+        });
+      }
+      return new Response(null, { status: 204 });
+    });
+
+    // 1. Repeated /api/realtime/register MUST return identical serverKillAt without sliding it forward
+    const sessionRes = await SELF.fetch("https://sightline.test/api/realtime/session", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.248" },
+      body: JSON.stringify({ modalities: ["slr"] }),
+    });
+    expect(sessionRes.status).toBe(200);
+    const { sessionLeaseId } = (await sessionRes.json()) as { sessionLeaseId: string };
+
+    const reg1 = await SELF.fetch("https://sightline.test/api/realtime/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.248" },
+      body: JSON.stringify({ sessionLeaseId, callId: "call_immut_1" }),
+    });
+    expect(reg1.status).toBe(200);
+    const reg1Body = (await reg1.json()) as { registered: boolean; serverKillAt: number };
+
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    const reg2 = await SELF.fetch("https://sightline.test/api/realtime/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.248" },
+      body: JSON.stringify({ sessionLeaseId, callId: "call_immut_1" }),
+    });
+    expect(reg2.status).toBe(200);
+    const reg2Body = (await reg2.json()) as { registered: boolean; serverKillAt: number };
+    expect(reg2Body.serverKillAt).toBe(reg1Body.serverKillAt);
+
+    // 2. Exhaust RPM and assert 429 rate_limited on BOTH register & hangup in demo AND BYOK modes (zero upstream calls)
+    fetchSpy.mockClear();
+    const remainderMs = Date.now() % 60_000;
+    if (remainderMs > 57_000) {
+      await new Promise((resolve) => setTimeout(resolve, 60_050 - remainderMs));
+    }
+    const guard = env.BUDGET_GUARD.get(env.BUDGET_GUARD.idFromName("global"));
+    const salt = env.IP_HASH_SALT ?? "sightline-default-salt";
+    const digest = await crypto.subtle.digest(
+      "SHA-256",
+      new TextEncoder().encode(`198.51.100.249:${salt}`),
+    );
+    const ipHash = Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+    await runInDurableObject(guard, async (_inst: BudgetGuardDO, state) => {
+      const nowMs = Date.now();
+      const dayUtc = new Date(nowMs).toISOString().slice(0, 10);
+      const windowMin = Math.floor(nowMs / 60_000);
+      state.storage.sql.exec(
+        `INSERT INTO ip_daily_spend (day_utc, ip_hash, credits_est, rpm_count, rpm_window_min)
+         VALUES (?, ?, 0, 60, ?)
+         ON CONFLICT(day_utc, ip_hash) DO UPDATE SET
+           rpm_count = excluded.rpm_count,
+           rpm_window_min = excluded.rpm_window_min`,
+        dayUtc,
+        ipHash,
+        windowMin,
+      );
+    });
+
+    const demoReg429 = await SELF.fetch("https://sightline.test/api/realtime/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.249" },
+      body: JSON.stringify({ sessionLeaseId: "lease_any", callId: "call_any" }),
+    });
+    expect(demoReg429.status).toBe(429);
+    expect(((await demoReg429.json()) as { error: { code: string } }).error.code).toBe("rate_limited");
+
+    const byokReg429 = await SELF.fetch("https://sightline.test/api/realtime/register", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "CF-Connecting-IP": "198.51.100.249",
+        "X-User-Sign-Speak-Key": "s8k_sk_byok_rpm_test_1234",
+      },
+      body: JSON.stringify({ sessionLeaseId: "byok_any", callId: "call_any" }),
+    });
+    expect(byokReg429.status).toBe(429);
+
+    const demoHangup429 = await SELF.fetch("https://sightline.test/api/realtime/hangup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.249" },
+      body: JSON.stringify({ sessionLeaseId: "lease_any", callId: "call_any" }),
+    });
+    expect(demoHangup429.status).toBe(429);
+
+    const byokHangup429 = await SELF.fetch("https://sightline.test/api/realtime/hangup", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "CF-Connecting-IP": "198.51.100.249",
+        "X-User-Sign-Speak-Key": "s8k_sk_byok_rpm_test_1234",
+      },
+      body: JSON.stringify({ sessionLeaseId: "byok_any", callId: "call_any" }),
+    });
+    expect(byokHangup429.status).toBe(429);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("enforces ID regex on fileId/translationId, https+redirect:error on VTT caption URL, fail-closed ALLOWED_ORIGINS, and BYOK chunked upload cap (P2-2, P2-5, P2-6)", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+    // 1. P2-2: Reject dot-segment / malformed fileId and translationId with 400 invalid_parameter and zero upstream calls
+    for (const badFileId of [".", "..", "ab", "a".repeat(129), "file/bad"]) {
+      const badCreate = await SELF.fetch("https://sightline.test/api/translations", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.250" },
+        body: JSON.stringify({ fileId: badFileId }),
+      });
+      expect(badCreate.status, `fileId=${badFileId} should be 400`).toBe(400);
+      expect(((await badCreate.json()) as { error: { code: string } }).error.code).toBe(
+        "invalid_parameter",
+      );
+    }
+
+    for (const rawBadId of [
+      "ab",
+      "a".repeat(129),
+      encodeURIComponent("slrtx.bad"),
+      encodeURIComponent("../secret"),
+      encodeURIComponent("slrtx bad"),
+    ]) {
+      const g = await SELF.fetch(`https://sightline.test/api/translations/${rawBadId}`, {
+        headers: { "CF-Connecting-IP": "198.51.100.250" },
+      });
+      expect(g.status, `GET translationId=${rawBadId} should be 400`).toBe(400);
+      expect(((await g.json()) as { error: { code: string } }).error.code).toBe("invalid_parameter");
+
+      const v = await SELF.fetch(`https://sightline.test/api/translations/${rawBadId}/vtt`, {
+        headers: { "CF-Connecting-IP": "198.51.100.250" },
+      });
+      expect(v.status, `GET VTT translationId=${rawBadId} should be 400`).toBe(400);
+      expect(((await v.json()) as { error: { code: string } }).error.code).toBe("invalid_parameter");
+
+      const c = await SELF.fetch(`https://sightline.test/api/translations/${rawBadId}/cancel`, {
+        method: "POST",
+        headers: { "CF-Connecting-IP": "198.51.100.250" },
+      });
+      expect(c.status, `POST cancel translationId=${rawBadId} should be 400`).toBe(400);
+      expect(((await c.json()) as { error: { code: string } }).error.code).toBe("invalid_parameter");
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // 2. P2-5: caption_file.url must use https: and fetch with redirect: "error"
+    const captionFetches: Array<{ url: string; redirect: string | undefined }> = [];
+    fetchSpy.mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/sign/translations/slrtx_http_caption")) {
+        return jsonResponse({
+          id: "slrtx_http_caption",
+          status: "completed",
+          caption_file: { url: "http://cdn.sign-speak.com/vtt/insecure.vtt" },
+        });
+      }
+      if (url.endsWith("/sign/translations/slrtx_bad_caption")) {
+        return jsonResponse({
+          id: "slrtx_bad_caption",
+          status: "completed",
+          caption_file: { url: "not a valid url" },
+        });
+      }
+      if (url.endsWith("/sign/translations/slrtx_redirect_caption")) {
+        return jsonResponse({
+          id: "slrtx_redirect_caption",
+          status: "completed",
+          caption_file: { url: "https://cdn.sign-speak.com/vtt/redirect.vtt" },
+        });
+      }
+      if (url.endsWith("/sign/translations/slrtx_https_caption")) {
+        return jsonResponse({
+          id: "slrtx_https_caption",
+          status: "completed",
+          caption_file: { url: "https://cdn.sign-speak.com/vtt/ok.vtt" },
+        });
+      }
+      if (url === "https://cdn.sign-speak.com/vtt/redirect.vtt") {
+        captionFetches.push({ url, redirect: init?.redirect });
+        throw new TypeError("Redirect is not allowed when redirect mode is error");
+      }
+      if (url === "https://cdn.sign-speak.com/vtt/ok.vtt") {
+        captionFetches.push({ url, redirect: init?.redirect });
+        return new Response("WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nOK\n", {
+          status: 200,
+          headers: { "Content-Type": "text/vtt; charset=utf-8" },
+        });
+      }
+      captionFetches.push({ url, redirect: init?.redirect });
+      return jsonResponse({}, 404);
+    });
+
+    const httpCapRes = await SELF.fetch(
+      "https://sightline.test/api/translations/slrtx_http_caption/vtt",
+      { headers: { "CF-Connecting-IP": "198.51.100.251" } },
+    );
+    expect(httpCapRes.status).toBe(502);
+    expect(((await httpCapRes.json()) as { error: { code: string } }).error.code).toBe(
+      "invalid_upstream_response",
+    );
+
+    const badCapRes = await SELF.fetch(
+      "https://sightline.test/api/translations/slrtx_bad_caption/vtt",
+      { headers: { "CF-Connecting-IP": "198.51.100.251" } },
+    );
+    expect(badCapRes.status).toBe(502);
+    expect(captionFetches).toEqual([]);
+
+    const redirCapRes = await SELF.fetch(
+      "https://sightline.test/api/translations/slrtx_redirect_caption/vtt",
+      { headers: { "CF-Connecting-IP": "198.51.100.251" } },
+    );
+    expect(redirCapRes.status).toBe(502);
+    expect(captionFetches[0]).toEqual({
+      url: "https://cdn.sign-speak.com/vtt/redirect.vtt",
+      redirect: "error",
+    });
+
+    const okCapRes = await SELF.fetch(
+      "https://sightline.test/api/translations/slrtx_https_caption/vtt",
+      { headers: { "CF-Connecting-IP": "198.51.100.251" } },
+    );
+    expect(okCapRes.status).toBe(200);
+    expect(captionFetches[1]).toEqual({
+      url: "https://cdn.sign-speak.com/vtt/ok.vtt",
+      redirect: "error",
+    });
+
+    // 3. P2-6a: Unset or empty ALLOWED_ORIGINS fails closed (null for cross-origin, still permits same-origin)
+    const workerModule = await import("../src/index.js");
+    const unsetOriginsEnv = { ...env, ALLOWED_ORIGINS: undefined };
+    const crossUnsetRes = await workerModule.default.fetch(
+      new Request("https://sightline-api.workers.dev/api/health", {
+        method: "GET",
+        headers: { Origin: "https://untrusted.example" },
+      }),
+      unsetOriginsEnv,
+    );
+    expect(crossUnsetRes.status).toBe(200);
+    expect(crossUnsetRes.headers.get("Access-Control-Allow-Origin")).toBeNull();
+
+    const sameUnsetRes = await workerModule.default.fetch(
+      new Request("https://sightline-api.workers.dev/api/health", {
+        method: "GET",
+        headers: { Origin: "https://sightline-api.workers.dev" },
+      }),
+      unsetOriginsEnv,
+    );
+    expect(sameUnsetRes.headers.get("Access-Control-Allow-Origin")).toBe(
+      "https://sightline-api.workers.dev",
+    );
+
+    const blankOriginsEnv = { ...env, ALLOWED_ORIGINS: "   " };
+    const crossBlankRes = await workerModule.default.fetch(
+      new Request("https://sightline-api.workers.dev/api/health", {
+        method: "GET",
+        headers: { Origin: "https://untrusted.example" },
+      }),
+      blankOriginsEnv,
+    );
+    expect(crossBlankRes.headers.get("Access-Control-Allow-Origin")).toBeNull();
+
+    // 4. P2-6b: BYOK chunked upload (omitting Content-Length) with blob.size > 25 MB MUST reject with 413
+    fetchSpy.mockClear();
+    const chunkedByokReq = new Request("https://sightline.test/api/files", {
+      method: "POST",
+      headers: {
+        "Content-Type": "multipart/form-data; boundary=----byokchunked",
+        "X-User-Sign-Speak-Key": "s8k_sk_byok_chunked_1234",
+        "CF-Connecting-IP": "198.51.100.252",
+      },
+    });
+    expect(chunkedByokReq.headers.get("Content-Length")).toBeNull();
+    vi.spyOn(chunkedByokReq, "formData").mockResolvedValue({
+      get: (key: string) =>
+        key === "file"
+          ? ({
+              size: 25 * 1024 * 1024 + 1,
+              name: "oversized-byok.mp4",
+            } as unknown as File)
+          : null,
+    } as unknown as FormData);
+
+    const byokOversizedRes = await workerModule.default.fetch(chunkedByokReq, env);
+    expect(byokOversizedRes.status).toBe(413);
+    const byokErr = (await byokOversizedRes.json()) as {
+      error: { code: string; allowByok?: boolean };
+    };
+    expect(byokErr.error.code).toBe("payload_too_large");
+    expect(byokErr.error.allowByok).toBeUndefined();
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 });

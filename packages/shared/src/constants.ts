@@ -124,6 +124,8 @@ export const BYOK_HEADER_NAME = "X-User-Sign-Speak-Key" as const;
 
 export const BYOK_KEY_REGEX = /^s8k_(sk|pk)_[A-Za-z0-9_-]{8,}$/;
 
+export const OPAQUE_RESOURCE_ID_REGEX = /^[A-Za-z0-9_-]{3,128}$/;
+
 export const LANGUAGE_TAG_REGEX = /^[A-Za-z0-9-]{2,7}$/;
 
 export const HEX_COLOR_REGEX = /^#[0-9A-Fa-f]{6}$/;

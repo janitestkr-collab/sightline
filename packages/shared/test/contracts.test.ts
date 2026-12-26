@@ -121,6 +121,29 @@ describe("REST API contracts (all 10 endpoints)", () => {
       }).responseFormat,
     ).toBe("vtt");
 
+    // P2-2: fileId must match ^[A-Za-z0-9_-]{3,128}$ (reject dot-segments, traversal, short/long IDs)
+    expect(
+      CreateTranslationRequestSchema.safeParse({ fileId: "a".repeat(128) }).success,
+    ).toBe(true);
+    expect(
+      CreateTranslationRequestSchema.safeParse({ fileId: "abc" }).success,
+    ).toBe(true);
+    for (const badFileId of [".", "..", "ab", "a".repeat(129), "../secret", "file/1", "file 1", "file.mp4"]) {
+      expect(
+        CreateTranslationRequestSchema.safeParse({ fileId: badFileId }).success,
+        `CreateTranslationRequestSchema should reject fileId=${JSON.stringify(badFileId)}`,
+      ).toBe(false);
+      expect(
+        FileUploadResponseSchema.safeParse({
+          fileId: badFileId,
+          status: "ready",
+          durationSec: 10,
+          mimeType: "video/mp4",
+        }).success,
+        `FileUploadResponseSchema should reject fileId=${JSON.stringify(badFileId)}`,
+      ).toBe(false);
+    }
+
     expect(
       CreateTranslationResponseSchema.parse({
         id: "slrtx_001",

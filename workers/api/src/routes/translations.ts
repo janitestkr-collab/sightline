@@ -3,6 +3,7 @@ import {
   DEMO_BUDGET_POLICY,
   evaluateSafetyGuardrail,
   OFFICIAL_CREDIT_RATES_PER_MIN,
+  OPAQUE_RESOURCE_ID_REGEX,
   SIGN_SPEAK_MODELS,
   type TranslationSegment,
 } from "@sightline/shared";
@@ -31,6 +32,17 @@ function formatVttTimestamp(seconds: number): string {
 function sanitizeDispositionStem(raw: string): string {
   const cleaned = raw.replace(/[^A-Za-z0-9_-]/g, "_").replace(/^_+|_+$/g, "").slice(0, 128);
   return cleaned || "translation";
+}
+
+function assertValidTranslationId(translationId: string): void {
+  if (!OPAQUE_RESOURCE_ID_REGEX.test(translationId)) {
+    throw new WorkerApiError({
+      status: 400,
+      code: "invalid_parameter",
+      message: "Invalid translationId format.",
+      param: "translationId",
+    });
+  }
 }
 
 function buildWebVtt(segments: TranslationSegment[]): string {
@@ -102,12 +114,15 @@ export async function handleFileUpload(
   }
 
   const blob = fileEntry as File;
-  if (auth.mode === "demo" && blob.size > DEMO_BUDGET_POLICY.DEMO_MAX_UPLOAD_BYTES) {
+  if (blob.size > DEMO_BUDGET_POLICY.DEMO_MAX_UPLOAD_BYTES) {
     throw new WorkerApiError({
       status: 413,
       code: "payload_too_large",
-      message: "Demo uploads are limited to 25 MB. Add your own Sign-Speak key (BYOK) for larger files.",
-      allowByok: true,
+      message:
+        auth.mode === "demo"
+          ? "Demo uploads are limited to 25 MB. Add your own Sign-Speak key (BYOK) or compress your clip."
+          : "Upload payload exceeds the 25 MB Worker request limit.",
+      ...(auth.mode === "demo" ? { allowByok: true } : {}),
     });
   }
 
@@ -374,6 +389,7 @@ export async function handleGetTranslation(
   ipHash: string,
   translationId: string,
 ): Promise<Response> {
+  assertValidTranslationId(translationId);
   const auth = resolveAuth(request, env);
   const rpm = await guard.checkAndConsumeRpm(
     ipHash,
@@ -427,6 +443,7 @@ export async function handleGetTranslationVtt(
   ipHash: string,
   translationId: string,
 ): Promise<Response> {
+  assertValidTranslationId(translationId);
   const auth = resolveAuth(request, env);
   const rpm = await guard.checkAndConsumeRpm(
     ipHash,
@@ -454,7 +471,34 @@ export async function handleGetTranslationVtt(
   const safeFileStem = sanitizeDispositionStem(translationId);
 
   if (upstream.caption_file?.url) {
-    const vttRes = await fetch(upstream.caption_file.url);
+    let captionUrl: URL;
+    try {
+      captionUrl = new URL(upstream.caption_file.url);
+    } catch {
+      throw new WorkerApiError({
+        status: 502,
+        code: "invalid_upstream_response",
+        message: "Upstream caption URL is malformed.",
+      });
+    }
+    if (captionUrl.protocol !== "https:") {
+      throw new WorkerApiError({
+        status: 502,
+        code: "invalid_upstream_response",
+        message: "Upstream caption URL must use HTTPS.",
+      });
+    }
+
+    let vttRes: Response;
+    try {
+      vttRes = await fetch(captionUrl.toString(), { redirect: "error" });
+    } catch {
+      throw new WorkerApiError({
+        status: 502,
+        code: "invalid_upstream_response",
+        message: "Upstream caption download failed or attempted an unsafe redirect.",
+      });
+    }
     if (!vttRes.ok) {
       throw await mapUpstreamError(vttRes);
     }
@@ -485,6 +529,7 @@ export async function handleCancelTranslation(
   ipHash: string,
   translationId: string,
 ): Promise<Response> {
+  assertValidTranslationId(translationId);
   const auth = resolveAuth(request, env);
   const rpm = await guard.checkAndConsumeRpm(
     ipHash,

@@ -37,7 +37,10 @@ function resolveCorsOrigin(request: Request, env: AppEnv): string | null {
     return reqOrigin;
   }
 
-  const configured = env.ALLOWED_ORIGINS?.trim() || "*";
+  const configured = env.ALLOWED_ORIGINS?.trim();
+  if (!configured) {
+    return null;
+  }
   if (configured === "*") {
     return "*";
   }

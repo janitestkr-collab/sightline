@@ -142,6 +142,18 @@ export async function handleRealtimeRegister(
   ipHash: string,
 ): Promise<Response> {
   const auth = resolveAuth(request, env);
+  const rpm = await guard.checkAndConsumeRpm(
+    ipHash,
+    auth.mode === "byok" ? DEMO_BUDGET_POLICY.BYOK_RPM_LIMIT : DEMO_BUDGET_POLICY.DEMO_RPM_LIMIT,
+  );
+  if (!rpm.ok) {
+    throw new WorkerApiError({
+      status: 429,
+      code: "rate_limited",
+      message: "Too many realtime registration requests. Please wait a moment.",
+      retryAfterSec: rpm.retryAfterSec,
+    });
+  }
   const body = await parseJsonBody(request);
   const parsed = RealtimeRegisterRequestSchema.safeParse(body);
   if (!parsed.success) {
@@ -201,6 +213,18 @@ export async function handleRealtimeHangup(
   ipHash: string,
 ): Promise<Response> {
   const auth = resolveAuth(request, env);
+  const rpm = await guard.checkAndConsumeRpm(
+    ipHash,
+    auth.mode === "byok" ? DEMO_BUDGET_POLICY.BYOK_RPM_LIMIT : DEMO_BUDGET_POLICY.DEMO_RPM_LIMIT,
+  );
+  if (!rpm.ok) {
+    throw new WorkerApiError({
+      status: 429,
+      code: "rate_limited",
+      message: "Too many realtime hangup requests. Please wait a moment.",
+      retryAfterSec: rpm.retryAfterSec,
+    });
+  }
   const body = await parseJsonBody(request);
   const parsed = RealtimeHangupRequestSchema.safeParse(body);
   if (!parsed.success) {

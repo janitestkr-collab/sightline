@@ -423,7 +423,8 @@ describe("BudgetGuardDO (SQLite WAL tables, $80 reserve, rolling caps, T+125s al
     expect(r2.creditsRecorded).toBeGreaterThan(0);
     expect(r2.creditsRecorded).toBeLessThan(0.5);
 
-    // 3. Long wall-clock (>120s) reporting 14400s MUST still be capped at 120s (<= 6.8 cr, never 240 cr)
+    // 3. Long wall-clock (>120s) reporting 14400s MUST be bounded to true wall-clock elapsedSec (300s = 17.0 cr),
+    // preventing both 14400s DoS inflation (816 cr) and delayed-teardown under-reporting (<= 6.8 cr)
     const l3 = await stub.acquireRealtimeLease({ ipHash: "ip_dos_long", nowMs: t0 + 100_000 });
     expect(l3.ok).toBe(true);
     if (!l3.ok) throw new Error("expected l3");
@@ -443,7 +444,114 @@ describe("BudgetGuardDO (SQLite WAL tables, $80 reserve, rolling caps, T+125s al
       nowMs: t0 + 400_000,
     });
     expect(r3.ended).toBe(true);
-    expect(r3.creditsRecorded).toBeLessThanOrEqual(6.801);
+    // 300s wall-clock ceiling: (300/60)*1.0 + (300/60)*2.4 = 5.0 + 12.0 = 17.0 cr (never 816 cr, never clamped to 6.8 cr)
+    expect(r3.creditsRecorded).toBeCloseTo(17.0, 3);
+    expect(r3.creditsRecorded).toBeGreaterThan(6.801);
+    expect(r3.creditsRecorded).toBeLessThan(100);
+  });
+
+  it("keeps T+125s kill_at_ms & alarm immutable on repeated or delayed registerRealtimeCall and records uncapped wall-clock spend on delayed hangup (P1-1 / SEC-HIGH-1)", async () => {
+    const stub = getGuardStub("p1-1-immutable-kill-switch");
+    const t0 = Date.parse("2027-01-02T16:00:00Z");
+    const expectedKillAt = t0 + 125_000;
+
+    // 1. Repeated registerRealtimeCall with same callId MUST NOT advance serverKillAt or DO alarm
+    const lease1 = await stub.acquireRealtimeLease({ ipHash: "ip_repeat_reg", nowMs: t0 });
+    expect(lease1.ok).toBe(true);
+    if (!lease1.ok) throw new Error("expected lease1");
+
+    const regInitial = await stub.registerRealtimeCall({
+      leaseId: lease1.leaseId,
+      ipHash: "ip_repeat_reg",
+      callId: "call_repeat_1",
+      nowMs: t0 + 2_000,
+    });
+    expect(regInitial.registered).toBe(true);
+    expect(regInitial.serverKillAt).toBe(expectedKillAt);
+
+    const alarmAfterInitial = await runInDurableObject(stub, async (_inst, state) =>
+      state.storage.getAlarm(),
+    );
+    expect(alarmAfterInitial).toBe(expectedKillAt);
+
+    // Replay same callId at T0 + 100_000 -> serverKillAt and alarm MUST remain T0 + 125_000
+    const regReplay = await stub.registerRealtimeCall({
+      leaseId: lease1.leaseId,
+      ipHash: "ip_repeat_reg",
+      callId: "call_repeat_1",
+      nowMs: t0 + 100_000,
+    });
+    expect(regReplay.registered).toBe(true);
+    expect(regReplay.serverKillAt).toBe(expectedKillAt);
+
+    const alarmAfterReplay = await runInDurableObject(stub, async (_inst, state) =>
+      state.storage.getAlarm(),
+    );
+    expect(alarmAfterReplay).toBe(expectedKillAt);
+
+    const storedKillAfterReplay = await runInDurableObject(stub, async (_inst, state) => {
+      const row = state.storage.sql
+        .exec<{ kill_at_ms: number }>("SELECT kill_at_ms FROM active_leases WHERE lease_id = ?", lease1.leaseId)
+        .toArray()[0];
+      return Number(row?.kill_at_ms ?? -1);
+    });
+    expect(storedKillAfterReplay).toBe(expectedKillAt);
+
+    // Delayed hangup at T0 + 300_000 reporting 0s MUST account for uncapped wall-clock floor (150s -> 2.5 cr, not clamped to 1.0 cr)
+    const delayedRelease = await stub.releaseRealtimeLease({
+      leaseId: lease1.leaseId,
+      ipHash: "ip_repeat_reg",
+      callId: "call_repeat_1",
+      inputSeconds: 0,
+      slgSeconds: 0,
+      nowMs: t0 + 300_000,
+    });
+    expect(delayedRelease.ok).toBe(true);
+    expect(delayedRelease.ended).toBe(true);
+    expect(delayedRelease.creditsRecorded).toBeCloseTo(2.5, 3);
+
+    // 2. Delayed initial registerRealtimeCall at T0 + 100_000 MUST anchor immutably to created_at_ms + 125_000
+    const t2 = t0 + 400_000;
+    const expectedKillAt2 = t2 + 125_000;
+    const lease2 = await stub.acquireRealtimeLease({ ipHash: "ip_delayed_reg", nowMs: t2 });
+    expect(lease2.ok).toBe(true);
+    if (!lease2.ok) throw new Error("expected lease2");
+
+    const delayedInitReg = await stub.registerRealtimeCall({
+      leaseId: lease2.leaseId,
+      ipHash: "ip_delayed_reg",
+      callId: "call_delayed_init",
+      nowMs: t2 + 100_000,
+    });
+    expect(delayedInitReg.registered).toBe(true);
+    expect(delayedInitReg.serverKillAt).toBe(expectedKillAt2);
+
+    const alarmAfterDelayedInit = await runInDurableObject(stub, async (_inst, state) =>
+      state.storage.getAlarm(),
+    );
+    expect(alarmAfterDelayedInit).toBe(expectedKillAt2);
+
+    // 3. Lease tightened by early unregistered hangup (T + 60_000) MUST NOT be extended back to T + 125_000 on later register
+    const t3 = t0 + 600_000;
+    const lease3 = await stub.acquireRealtimeLease({ ipHash: "ip_tightened_reg", nowMs: t3 });
+    expect(lease3.ok).toBe(true);
+    if (!lease3.ok) throw new Error("expected lease3");
+
+    const earlyLock = await stub.releaseRealtimeLease({
+      leaseId: lease3.leaseId,
+      ipHash: "ip_tightened_reg",
+      nowMs: t3 + 2_000,
+    });
+    expect(earlyLock.ok).toBe(false);
+
+    const regAfterTighten = await stub.registerRealtimeCall({
+      leaseId: lease3.leaseId,
+      ipHash: "ip_tightened_reg",
+      callId: "call_after_tighten",
+      nowMs: t3 + 10_000,
+    });
+    expect(regAfterTighten.registered).toBe(true);
+    expect(regAfterTighten.serverKillAt).toBe(t3 + 60_000);
   });
 
   it("reconciles upstream cached usage into checkBudgetCapacity and enforces daily caps after 2027-01-05 (P1-7)", async () => {

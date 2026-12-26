@@ -3,6 +3,7 @@ import {
   DEMO_BUDGET_POLICY,
   HEX_COLOR_REGEX,
   LANGUAGE_TAG_REGEX,
+  OPAQUE_RESOURCE_ID_REGEX,
   SIGN_SPEAK_AVATARS,
   SIGN_SPEAK_MODELS,
 } from "./constants.js";
@@ -180,7 +181,12 @@ export type RealtimeHangupResponse = z.infer<typeof RealtimeHangupResponseSchema
 // ---------------------------------------------------------------------------
 
 export const FileUploadResponseSchema = z.object({
-  fileId: z.string().min(1),
+  fileId: z
+    .string()
+    .regex(
+      OPAQUE_RESOURCE_ID_REGEX,
+      "fileId must be 3-128 characters using letters, digits, underscores, or hyphens.",
+    ),
   status: z.literal("ready"),
   durationSec: z.number().nonnegative().nullable(),
   mimeType: z.string().nullable(),
@@ -192,7 +198,12 @@ export type FileUploadResponse = z.infer<typeof FileUploadResponseSchema>;
 // ---------------------------------------------------------------------------
 
 export const CreateTranslationRequestSchema = z.object({
-  fileId: z.string().min(1).max(256),
+  fileId: z
+    .string()
+    .regex(
+      OPAQUE_RESOURCE_ID_REGEX,
+      "fileId must be 3-128 characters using letters, digits, underscores, or hyphens.",
+    ),
   hint: z.string().max(1_000).optional(),
   responseFormat: z.enum(["json", "vtt"]).default("json"),
   idempotencyKey: z

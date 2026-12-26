@@ -722,7 +722,7 @@ export class BudgetGuardDO extends DurableObject<AppEnv> {
 
   async registerRealtimeCall(params: RegisterCallParams): Promise<RegisterCallResult> {
     const nowMs = params.nowMs ?? Date.now();
-    const killAtMs = nowMs + DEMO_BUDGET_POLICY.SERVER_KILL_ALARM_DELAY_SEC * 1000;
+    const fallbackKillAtMs = nowMs + DEMO_BUDGET_POLICY.SERVER_KILL_ALARM_DELAY_SEC * 1000;
 
     const existing = this.ctx.storage.sql
       .exec<ActiveLeaseRow>(
@@ -733,7 +733,15 @@ export class BudgetGuardDO extends DurableObject<AppEnv> {
       .toArray()[0];
 
     if (!existing) {
-      return { registered: false, serverKillAt: killAtMs, reason: "lease_not_found" };
+      return { registered: false, serverKillAt: fallbackKillAtMs, reason: "lease_not_found" };
+    }
+
+    // P1-1 / SEC-HIGH-1: Idempotent re-registration MUST NOT mutate kill_at_ms or defer the T+125s alarm.
+    if (existing.call_id === params.callId) {
+      return {
+        registered: true,
+        serverKillAt: Number(existing.kill_at_ms),
+      };
     }
 
     if (existing.call_id !== null && existing.call_id !== params.callId) {
@@ -744,10 +752,16 @@ export class BudgetGuardDO extends DurableObject<AppEnv> {
       };
     }
 
+    // Anchor initial binding immutably to the original creation-time T+125s deadline (or tighter).
+    const immutableKillAtMs = Math.min(
+      Number(existing.kill_at_ms),
+      Number(existing.created_at_ms) + DEMO_BUDGET_POLICY.SERVER_KILL_ALARM_DELAY_SEC * 1000,
+    );
+
     this.ctx.storage.sql.exec(
       "UPDATE active_leases SET call_id = ?, kill_at_ms = ? WHERE lease_id = ? AND ip_hash = ?",
       params.callId,
-      killAtMs,
+      immutableKillAtMs,
       params.leaseId,
       params.ipHash,
     );
@@ -756,7 +770,7 @@ export class BudgetGuardDO extends DurableObject<AppEnv> {
 
     return {
       registered: true,
-      serverKillAt: killAtMs,
+      serverKillAt: immutableKillAtMs,
     };
   }
 
@@ -866,10 +880,7 @@ export class BudgetGuardDO extends DurableObject<AppEnv> {
         params.ipHash,
       );
 
-      const elapsedSec = Math.min(
-        DEMO_BUDGET_POLICY.SESSION_MAX_DURATION_SEC,
-        Math.max(0, (nowMs - Number(existing.created_at_ms)) / 1000),
-      );
+      const elapsedSec = Math.max(0, (nowMs - Number(existing.created_at_ms)) / 1000);
       const rawInputSec = Math.max(0, params.inputSeconds ?? 0);
       const rawSlgSec = Math.max(0, params.slgSeconds ?? 0);
       const boundedInputSec = Math.max(
@@ -903,16 +914,11 @@ export class BudgetGuardDO extends DurableObject<AppEnv> {
       params.ipHash,
     );
 
-    const elapsedSec = Math.min(
-      DEMO_BUDGET_POLICY.SESSION_MAX_DURATION_SEC,
-      Math.max(0, (nowMs - Number(existing.created_at_ms)) / 1000),
-    );
+    // P1-1 / SEC-HIGH-1: Account for uncapped wall-clock elapsed duration so delayed teardown cannot under-report spend.
+    const elapsedSec = Math.max(0, (nowMs - Number(existing.created_at_ms)) / 1000);
     const rawInputSec = Math.max(0, params.inputSeconds ?? 0);
     const rawSlgSec = Math.max(0, params.slgSeconds ?? 0);
-    const inputFloorSec = Math.min(
-      DEMO_BUDGET_POLICY.SESSION_MAX_DURATION_SEC,
-      Math.max(5, elapsedSec * 0.5),
-    );
+    const inputFloorSec = Math.max(5, elapsedSec * 0.5);
     const boundedInputSec = Math.max(inputFloorSec, Math.min(rawInputSec, elapsedSec));
     const boundedSlgSec = Math.min(rawSlgSec, elapsedSec);
 
