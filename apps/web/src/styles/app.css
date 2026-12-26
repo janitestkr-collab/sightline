@@ -1206,7 +1206,19 @@ a {
 .caption-segment-final { color: var(--ink-1); }
 .karaoke-word { display: inline; }
 .karaoke-word[data-spoken="active"] { color: var(--accent-sky); font-weight: var(--weight-semibold); }
-.caption-translated-line { margin: 0; font-size: var(--text-body); color: var(--ink-2); line-height: 1.38; }
+.caption-translated-line {
+  margin: 0;
+  font-size: var(--text-caption);
+  color: var(--ink-2);
+  line-height: 1.24;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.caption-rail[data-has-translation="true"] .caption-rail-inner { padding: var(--space-6) var(--space-md); }
+.caption-rail[data-has-translation="true"] .caption-live-line { line-height: 1.2; }
+.caption-rail[data-has-translation="true"] .caption-glossary-strip { padding-top: 0; }
 .caption-origin-tag { font-size: var(--text-fine-print); color: var(--ink-3); }
 .caption-glossary-wrap { width: 100%; display: flex; flex-direction: column; gap: var(--space-xxs); }
 /* Glossary term popover CSS loads on demand in dialogs.css when a chip is opened */
@@ -1526,6 +1538,12 @@ a {
 /* =========================================================
    SHORT-VIEWPORT & RESPONSIVE BREAKPOINTS (1068, 833, 640, 380, max-height 700)
    ========================================================= */
+@media (min-width: 641px) and (min-height: 701px) {
+  .app-shell[data-has-translation="true"]:not([data-kiosk-mode="true"]):not([data-caption-scale="32"]) .stage-viewport {
+    height: clamp(440px, 58dvh, 526px);
+  }
+}
+
 @media (max-height: 700px) and (min-width: 641px) {
   :root { --subnav-height: 48px; }
   .subnav-inner { padding-block: var(--space-2xs); }
@@ -1630,6 +1648,7 @@ a {
   .gloss-mobile-badge[data-local-preview="true"] .gloss-mobile-badge-pill,
   .gloss-mobile-badge:hover .gloss-mobile-badge-pill { box-shadow: var(--matte-ring-active); }
   .mobile-gloss-cue { margin: 0; font-size: 11px; font-weight: var(--weight-medium); color: var(--accent-sky); line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mobile-gloss-cue-prefix { display: none; }
 
   .stage-floating-controls {
     position: static;
@@ -1664,7 +1683,6 @@ a {
   .brand-title { font-size: 18px; }
   .mobile-exhibit-select { flex: 1 1 auto; max-width: none; padding: 0 var(--space-10); font-size: 13px; }
   .stage-viewport { min-height: 176px; max-height: 192px; }
-  .mobile-gloss-cue-prefix { display: none; }
   .dock-ask-cta { padding: 0 var(--space-sm); font-size: 13px; gap: var(--space-xxs); }
   .dock-action-btn { padding: 0 var(--space-10); font-size: 13px; gap: var(--space-xxs); }
 }

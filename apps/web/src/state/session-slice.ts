@@ -9,6 +9,7 @@ import {
   INITIAL_ENGINE_SNAPSHOT,
   computeRealtimeModalities,
   enableHearingMicWithUpgrade,
+  isSessionConnectingPhase,
   mergeEngineStatePatch,
   needsAsrSessionUpgrade,
   type EnableHearingMicDeps,
@@ -33,6 +34,7 @@ import type {
 export {
   computeRealtimeModalities,
   enableHearingMicWithUpgrade,
+  isSessionConnectingPhase,
   mergeEngineStatePatch,
   needsAsrSessionUpgrade,
   type EnableHearingMicDeps,
@@ -153,11 +155,7 @@ export function useSessionSlice({
   const sessionGazeRefinementsRef = useRef<number>(0);
   const sessionSegmentsCountRef = useRef<number>(0);
 
-  const sessionConnecting =
-    engineState.phase === 'minting' ||
-    engineState.phase === 'connecting' ||
-    engineState.phase === 'waiting' ||
-    engineState.phase === 'admitted';
+  const sessionConnecting = isSessionConnectingPhase(engineState.phase);
 
   useEffect(() => {
     return () => {

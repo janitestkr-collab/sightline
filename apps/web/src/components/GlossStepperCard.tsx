@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type Ref } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type Ref } from 'react';
 import type { ExhibitAsset, SpatialPin } from '../state/types';
 import { prefetchSessionReceiptEmblem } from './asset-prefetch';
 import { PlayIcon, StopIcon } from './Icons';
@@ -90,6 +90,16 @@ export function resolveGlossSteps(
   return [];
 }
 
+export function advanceGlossStepRef(
+  stepIdxRef: { current: number },
+  stepCount: number,
+): number {
+  if (stepCount <= 0) return 0;
+  const nextIdx = (stepIdxRef.current + 1) % stepCount;
+  stepIdxRef.current = nextIdx;
+  return nextIdx;
+}
+
 export interface GlossStepperCardProps {
   liveCardRef?: Ref<HTMLDivElement>;
   exhibit: ExhibitAsset;
@@ -130,10 +140,13 @@ export function GlossStepperCard({
   );
   const stepCount = glossSteps.length;
   const currentStepIdx = stepCount > 0 ? (stepIdx ?? internalStepIdx) % stepCount : 0;
+  const stepIdxRef = useRef<number>(currentStepIdx);
+  stepIdxRef.current = currentStepIdx;
 
   const setActiveStepIdx = useCallback(
     (next: number) => {
       const normalized = stepCount > 0 ? ((next % stepCount) + stepCount) % stepCount : 0;
+      stepIdxRef.current = normalized;
       if (onStepIdxChange) onStepIdxChange(normalized);
       else setInternalStepIdx(normalized);
     },
@@ -141,6 +154,7 @@ export function GlossStepperCard({
   );
 
   useEffect(() => {
+    stepIdxRef.current = 0;
     if (onStepIdxChange) onStepIdxChange(0);
     else setInternalStepIdx(0);
     setGlossPlaying(false);
@@ -152,11 +166,10 @@ export function GlossStepperCard({
     if (!autoStepping || stepCount <= 1) return;
     const baseMs = localPreviewActive ? 2400 : 1700;
     const stepMs = Math.max(700, Math.round(baseMs / Math.max(0.5, previewPlaybackRate)));
-    let cursor = currentStepIdx;
     const timer = window.setInterval(() => {
-      cursor = (cursor + 1) % stepCount;
-      if (onStepIdxChange) onStepIdxChange(cursor);
-      else setInternalStepIdx(cursor);
+      const nextIdx = advanceGlossStepRef(stepIdxRef, stepCount);
+      if (onStepIdxChange) onStepIdxChange(nextIdx);
+      else setInternalStepIdx(nextIdx);
     }, stepMs);
     return () => window.clearInterval(timer);
   }, [autoStepping, localPreviewActive, stepCount, previewPlaybackRate, onStepIdxChange]);

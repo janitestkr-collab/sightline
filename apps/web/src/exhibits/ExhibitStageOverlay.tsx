@@ -324,7 +324,12 @@ export function ExhibitStageOverlay({
       pinPx <= c.x + pillW + 24 &&
       pinPy >= c.y - 24 &&
       pinPy <= c.y + pillH + 24;
-    const score = collisions * 100 + (coversActive ? 50 : 0) + i;
+    const overlapsFloatingToolbar = !compactMobile && c.x < 560 && c.y + pillH > 710;
+    const score =
+      collisions * 100 +
+      (coversActive ? 50 : 0) +
+      (overlapsFloatingToolbar ? 200 : 0) +
+      i;
     if (score < bestScore) {
       bestScore = score;
       chosen = c;

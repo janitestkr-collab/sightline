@@ -202,6 +202,7 @@ export function paintCroppedIdleFrame(params: {
       const data = img.data;
       const contentLeft = crop.dx;
       const contentRight = crop.dx + crop.dw;
+      let nonZeroAlphaPx = 0;
       if (cropMode === 'noaa') {
         for (let y = 0; y < targetH; y++) {
           for (let x = 0; x < targetW; x++) {
@@ -216,19 +217,50 @@ export function paintCroppedIdleFrame(params: {
               contentRight,
               alphaTuner,
             );
-            data[idx + 3] = Math.round(alpha * 255);
+            const alphaByte = Math.round(alpha * 255);
+            data[idx + 3] = alphaByte;
+            if (alphaByte > 0) nonZeroAlphaPx += 1;
           }
         }
       } else {
         for (let y = 0; y < targetH; y++) {
           for (let x = 0; x < targetW; x++) {
             const idx = (y * targetW + x) * 4;
+            const r = data[idx] ?? 0;
+            const g = data[idx + 1] ?? 0;
+            const b = data[idx + 2] ?? 0;
             const alpha = computeBottomAnchoredPortraitAlpha(x, y, targetW, targetH);
-            data[idx + 3] = Math.round(((data[idx + 3] ?? 255) / 255) * alpha * 255);
+            const alphaByte = Math.round(((data[idx + 3] ?? 255) / 255) * alpha * 255);
+            data[idx + 3] = alphaByte;
+            if (alphaByte > 0 && (r | g | b) > 0) nonZeroAlphaPx += 1;
           }
         }
       }
+      if (nonZeroAlphaPx <= 500) {
+        ctx.clearRect(0, 0, targetW, targetH);
+        return false;
+      }
       ctx.putImageData(img, 0, 0);
+    } catch {
+      // Keep cleanly cropped drawImage frame if pixel readback is restricted
+    }
+  } else {
+    try {
+      const data = ctx.getImageData(0, 0, targetW, targetH).data;
+      let nonZeroAlphaPx = 0;
+      for (let idx = 3; idx < data.length; idx += 4) {
+        if (
+          (data[idx] ?? 0) > 0 &&
+          ((data[idx - 3] ?? 0) | (data[idx - 2] ?? 0) | (data[idx - 1] ?? 0)) > 0
+        ) {
+          nonZeroAlphaPx += 1;
+          if (nonZeroAlphaPx > 500) break;
+        }
+      }
+      if (nonZeroAlphaPx <= 500) {
+        ctx.clearRect(0, 0, targetW, targetH);
+        return false;
+      }
     } catch {
       // Keep cleanly cropped drawImage frame if pixel readback is restricted
     }

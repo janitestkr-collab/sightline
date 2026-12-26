@@ -95,6 +95,9 @@ export function App() {
       data-kiosk-mode={store.kioskMode ? 'true' : 'false'}
       data-stage-mode={store.stageMode}
       data-caption-scale={String(store.captionScale)}
+      data-has-translation={
+        store.targetLanguage !== 'en' && Boolean(store.translatedCaption) ? 'true' : 'false'
+      }
     >
       <div ref={chromeRef} className="workspace-chrome">
         <a className="skip-link visually-hidden" href="#sightline-stage">

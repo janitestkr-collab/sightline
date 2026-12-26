@@ -124,6 +124,7 @@ export function createSightlineLiveAdapter(
   let compositorCanvasEl: HTMLCanvasElement | null = null;
   let avatarVideoEl: HTMLVideoElement | null = null;
   let remoteAvatarStream: MediaStream | null = null;
+  let detachLiveVideoReady: (() => void) | null = null;
   let currentStageBg: StageSurfaceHex = DEFAULT_MATTE_STAGE_BG_HEX;
   let currentHighContrastBacking = false;
   let currentAlphaLow = DEFAULT_ALPHA_SHADER_PARAMS.alphaLow;
@@ -174,7 +175,15 @@ export function createSightlineLiveAdapter(
     }
   };
 
+  const clearLiveVideoReady = (): void => {
+    if (detachLiveVideoReady) {
+      detachLiveVideoReady();
+      detachLiveVideoReady = null;
+    }
+  };
+
   const syncCompositorPipeline = (): void => {
+    clearLiveVideoReady();
     if (!compositor || !compositorCanvasEl) return;
     compositor.setShaderParams({
       stageBg: currentStageBg,
@@ -190,21 +199,26 @@ export function createSightlineLiveAdapter(
       }
       void avatarVideoEl.play().catch(() => {});
 
-      if (avatarVideoEl.readyState >= 2 && avatarVideoEl.videoWidth > 0) {
+      const activateLiveVideo = (): void => {
+        if (currentSessionOrigin !== 'live_api' || !avatarVideoEl || !compositor) return;
+        if (avatarVideoEl.readyState < 2 || avatarVideoEl.videoWidth <= 0 || avatarVideoEl.videoHeight <= 0) return;
+        clearLiveVideoReady();
         syntheticPreview.stop();
+        compositor.renderFrame(avatarVideoEl);
         compositor.start(avatarVideoEl);
+      };
+
+      if (avatarVideoEl.readyState >= 2 && avatarVideoEl.videoWidth > 0 && avatarVideoEl.videoHeight > 0) {
+        activateLiveVideo();
       } else {
         syntheticPreview.start((source, nowMs) => compositor?.renderFrame(source, nowMs));
-        avatarVideoEl.addEventListener(
-          'loadeddata',
-          () => {
-            if (currentSessionOrigin === 'live_api' && avatarVideoEl && compositor) {
-              syntheticPreview.stop();
-              compositor.start(avatarVideoEl);
-            }
-          },
-          { once: true },
-        );
+        const vid = avatarVideoEl;
+        vid.addEventListener('loadeddata', activateLiveVideo);
+        vid.addEventListener('canplay', activateLiveVideo);
+        detachLiveVideoReady = () => {
+          vid.removeEventListener?.('loadeddata', activateLiveVideo);
+          vid.removeEventListener?.('canplay', activateLiveVideo);
+        };
       }
       return;
     }
@@ -224,6 +238,7 @@ export function createSightlineLiveAdapter(
   };
 
   const disposeCompositor = (): void => {
+    clearLiveVideoReady();
     syntheticPreview.stop();
     compositor?.dispose();
     compositor = null;
@@ -294,6 +309,7 @@ export function createSightlineLiveAdapter(
       abortActiveSessionConnect();
     }
     clearDisconnectGraceTimer();
+    clearLiveVideoReady();
     stopLocalPreviewTimer();
     syntheticPreview.stop();
 

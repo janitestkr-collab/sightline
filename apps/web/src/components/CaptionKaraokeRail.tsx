@@ -205,8 +205,14 @@ export function CaptionKaraokeRail({
       : 'Saved locally'
     : 'Edit / Feedback';
 
+  const hasTranslation = targetLanguage !== 'en' && Boolean(translatedCaption);
+
   return (
-    <section className="caption-rail" aria-label="Live captions and status">
+    <section
+      className="caption-rail"
+      data-has-translation={hasTranslation ? 'true' : 'false'}
+      aria-label="Live captions and status"
+    >
       <div className="caption-rail-inner">
         <div className="caption-copy-stack" aria-live="polite" aria-atomic="false">
           {/* Mandate #8: Single stable <p> node inside aria-live (no key={fullText} remounting) */}

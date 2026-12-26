@@ -128,9 +128,6 @@ export function ExploreStagePane(props: ExploreStagePaneProps) {
     const steps = resolveGlossSteps(exhibit, activePin, pinGlossSequences);
     return steps.length > 0 ? steps[glossStepIdx % steps.length] ?? steps[0] ?? null : null;
   }, [quadrant.dockedBelowStage, isLiveFirstCard, exhibit, activePin, pinGlossSequences, glossStepIdx]);
-  const narrowMobile =
-    stageDims.width <= 364 ||
-    (typeof window !== 'undefined' && window.innerWidth > 0 && window.innerWidth <= 380);
 
   const attentionMetrics = useMemo(() => {
     if (!compareLegacyPip || stageDims.width <= 0 || stageDims.height <= 0) return null;
@@ -428,9 +425,6 @@ export function ExploreStagePane(props: ExploreStagePaneProps) {
             <div className="mobile-portrait-controls">
               {mobileGlossCue ? (
                 <p className="mobile-gloss-cue" data-testid="mobile-gloss-cue" aria-live="polite">
-                  {!narrowMobile ? (
-                    <span className="mobile-gloss-cue-prefix">{mobileGlossCue.label}: </span>
-                  ) : null}
                   {mobileGlossCue.gloss}
                 </p>
               ) : null}

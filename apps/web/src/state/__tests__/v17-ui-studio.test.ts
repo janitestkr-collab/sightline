@@ -349,10 +349,10 @@ describe('Sightline v1.7 Mandates #1, #4, #5: Clip-Less Local Preview, Desktop A
       (globalThis as unknown as { window: unknown }).window = origWindow;
     }
 
-    // CSS enforces >=44x44 touch target on .gloss-mobile-badge & hides prefix on <=380px
+    // CSS enforces >=44x44 touch target on .gloss-mobile-badge & hides prefix across docked <=640px mobile
     const appCss = fs.readFileSync(path.join(WEB_ROOT, 'src/styles/app.css'), 'utf8');
     expect(appCss).toMatch(/\.gloss-mobile-badge\s*\{[^}]*min-width:\s*var\(--touch-min\)[^}]*min-height:\s*var\(--touch-min\)/);
-    expect(appCss).toMatch(/@media\s*\(max-width:\s*380px\)[\s\S]*?\.mobile-gloss-cue-prefix\s*\{\s*display:\s*none;\s*\}/);
+    expect(appCss).toMatch(/@media\s*\(max-width:\s*640px\)[\s\S]*?\.mobile-gloss-cue-prefix\s*\{\s*display:\s*none;\s*\}/);
 
     // SVG Pin Q&A thread-count badge uses distinct speech-bubble pill with clear offset (no overlapping bare circle)
     const noaa = BUILTIN_EXHIBITS.find((e) => e.id === 'noaa-lightning')!;

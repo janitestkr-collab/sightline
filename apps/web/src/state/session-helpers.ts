@@ -35,6 +35,12 @@ export function computeRealtimeModalities(
   return includeAsr ? ['slr', 'slg', 'asr'] : ['slr', 'slg'];
 }
 
+export function isSessionConnectingPhase(
+  phase: EngineSessionSnapshot['phase'],
+): boolean {
+  return phase === 'minting' || phase === 'connecting' || phase === 'waiting';
+}
+
 export function needsAsrSessionUpgrade(
   phase: EngineSessionSnapshot['phase'],
   activeModalities: readonly ('slr' | 'slg' | 'asr')[],
