@@ -5,6 +5,7 @@
 Sightline eliminates Visual Attention Split for Deaf and hard-of-hearing learners, museum visitors, and collaborative teams exploring dense visual material. Instead of isolating American Sign Language inside an opaque corner Picture-in-Picture box disconnected from what it explains, Sightline composites Sign-Speak's live transparent `slg.3` WebRTC avatar directly beside interactive spatial pins over curated museum plates (including a 6-pin NOAA flagship with seeded Deaf+Hearing Pin Q&A threads and interactive animated ASL Gloss walkthroughs on JWST Optics & DNA Replication) or any uploaded `PNG`, `JPG`, `WEBP`, `SVG`, or multi-page `PDF`—paired with bidirectional `IRIS 5` continuous signing, `iris.5.gaze` Dual-Pass word diffing, a calm 2-step connecting and post-session receipt lifecycle, true `3:4` mobile portrait signer PiP with centered sightline tether, stage Speed & Mirror controls, Guided Spatial Tours, Legacy PiP saccade measurement, IndexedDB-persisted Deaf Study Studio, dedicated `DeckStoreDO` cloud decks, Classroom Kiosk Mode, ISO QR Mobile Join, `Cmd+K` Command Palette, and zero-JavaScript offline Braille-ready HTML bundles.
 
 - **Live Web App:** https://sightline.quiet-ledger-27a12e8884b5.workers.dev
+- **Demo Video (88s):** https://youtu.be/KRtlX0iHguM
 - **License:** MIT (100% open source)
 
 ---
@@ -34,7 +35,7 @@ Sightline eliminates Visual Attention Split for Deaf and hard-of-hearing learner
 | **Guided Spatial ASL Tour & Saccade Comparator** | Zero-rerender DOM progress rail (`scaleX` ref channel) with chapter navigation and barge-in sync, plus a live DOM **Legacy PiP Saccade Comparator** measuring pixel gaze travel savings (up to `-55%` on NOAA Pin 2) |
 | **Deaf Study Studio (IndexedDB Persistence)** | Interactive Spatial Pin Check Quiz + ASL Glossary Flashcards with real ASL Gloss cues, `0.5x`–`1.25x` replay speed, Mirror/Repeat controls, and deferred IndexedDB persistence that survives `localStorage` clears and page reloads |
 | **Kiosk Mode, ISO QR Join & `Cmd+K` Palette** | Full-focus `?mode=kiosk` presenter mode (`>= 72%` stage share, `Exit Kiosk (Esc)`), zero-dependency ISO/IEC 18004 ECC-M SVG QR placard modal with full 4-module quiet zone, and accessible `Cmd+K` / `Ctrl+K` Command Palette (`role="combobox"`) |
-| **Zero-JS Offline HTML Export & 4-Mode WCAG AAA** | Pure HTML5 + CSS `:checked` interactive player (`0` `<script>` tags, embedded exhibit plates, per-pin spotlights, dynamic per-pin multilingual Braille editions `EN / ES / KO / FR / ZH` matching active exhibit pin count), `.vtt` / `.mp3` / `.json` exports, `Aa` `17–32px` zero-overflow scaling, `21:1` Theater Mode, and full 4-mode OS accessibility (`prefers-reduced-motion`, `prefers-reduced-transparency`, `prefers-contrast: more`, `forced-colors: active`) |
+| **Zero-JS Offline HTML Export & 4-Mode WCAG AAA** | Pure HTML5 + CSS `:checked` interactive player (`0` `<script>` tags, embedded exhibit plates, per-pin spotlights, dynamic per-pin multilingual Braille-ready editions `EN / ES / KO / FR / ZH` matching active exhibit pin count), `.vtt` / `.mp3` / `.json` exports, `Aa` `17–32px` zero-overflow scaling, `21:1` Theater Mode, and full 4-mode OS accessibility (`prefers-reduced-motion`, `prefers-reduced-transparency`, `prefers-contrast: more`, `forced-colors: active`) |
 
 ---
 
