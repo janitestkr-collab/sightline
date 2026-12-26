@@ -84,6 +84,7 @@ export function CaptionKaraokeRail({
       return 'Live Ready';
     }
     if (engineState.sessionOrigin === 'local_preview') {
+      if (exhibit && !exhibit.sampleVideo) return 'Local Gloss';
       return engineState.compositorTier === 'webgl2' ? 'Local WebGL2' : 'Local Preview';
     }
     return apiAvailable ? 'API Ready' : 'Exhibit Preview';
@@ -100,14 +101,17 @@ export function CaptionKaraokeRail({
     setPopoverNote(null);
   }, [exhibit?.id]);
 
-  // Lazy-load glossary term definitions only when a chip is opened (keeps initial bundle lean)
+  // Lazy-load glossary term definitions & popover styles only when a chip is opened (keeps initial index.css <= 48 kB)
   useEffect(() => {
     if (!selectedTermPopover) {
       setPopoverNote(null);
       return;
     }
     let cancelled = false;
-    void import('../exhibits/glossary-notes').then((mod) => {
+    void Promise.all([
+      import('../styles/dialogs.css'),
+      import('../exhibits/glossary-notes'),
+    ]).then(([, mod]) => {
       if (!cancelled) {
         setPopoverNote(mod.lookupGlossaryTermNote(selectedTermPopover, exhibit));
       }

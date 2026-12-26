@@ -1,44 +1,21 @@
-import {
-  Suspense,
-  lazy,
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from 'react';
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ExhibitStageOverlay } from '../exhibits/ExhibitStageOverlay';
 import { NoaaLightningSvg } from '../exhibits/NoaaLightningSvg';
 import { solveSafeQuadrant } from '../state/engine-bridge';
 import type { AlphaTunerParams, AvatarAnchor } from '../state/types';
 import { prefetchSessionReceiptEmblem } from './asset-prefetch';
 import { AvatarStageLayer, type AvatarStageLayerHandle } from './AvatarStageLayer';
-import { resolveGlossSteps } from './GlossStepperCard';
+import { resolveGlossSteps, usePinGlossSequences } from './GlossStepperCard';
 import { PlayIcon, StopIcon } from './Icons';
 import type { SpatialStageProps } from './SpatialStage';
 import { StageFloatingToolbar } from './StageFloatingToolbar';
-import {
-  applyClampedGhostRect,
-  computeDesktopShoulderClient,
-  computeSpatialAvatarRect,
-  computeStageAttentionMetrics,
-  readInitialStageDims,
-} from './stage-layout-helpers';
+import { applyClampedGhostRect, computeDesktopShoulderClient, computeSpatialAvatarRect, computeStageAttentionMetrics, readInitialStageDims } from './stage-layout-helpers';
 
-// Mandate #7: Lazy-load inactive exhibit SVG vector wrappers out of initial index.js (<195 kB)
-const WestWingPlanSvg = lazy(() =>
-  import('../exhibits/WestWingPlanSvg').then((m) => ({ default: m.WestWingPlanSvg })),
-);
-const AdaCapitolSvg = lazy(() =>
-  import('../exhibits/AdaCapitolSvg').then((m) => ({ default: m.AdaCapitolSvg })),
-);
-const JwstOpticsSvg = lazy(() =>
-  import('../exhibits/JwstOpticsSvg').then((m) => ({ default: m.JwstOpticsSvg })),
-);
-const DnaReplicationSvg = lazy(() =>
-  import('../exhibits/DnaReplicationSvg').then((m) => ({ default: m.DnaReplicationSvg })),
-);
+// Lazy-load inactive exhibit SVG vector wrappers out of initial index.js (<=193 kB)
+const WestWingPlanSvg = lazy(() => import('../exhibits/WestWingPlanSvg').then((m) => ({ default: m.WestWingPlanSvg })));
+const AdaCapitolSvg = lazy(() => import('../exhibits/AdaCapitolSvg').then((m) => ({ default: m.AdaCapitolSvg })));
+const JwstOpticsSvg = lazy(() => import('../exhibits/JwstOpticsSvg').then((m) => ({ default: m.JwstOpticsSvg })));
+const DnaReplicationSvg = lazy(() => import('../exhibits/DnaReplicationSvg').then((m) => ({ default: m.DnaReplicationSvg })));
 
 const DEFAULT_ALPHA_TUNER: AlphaTunerParams = {
   alphaLow: 0.06,
@@ -80,6 +57,7 @@ export function ExploreStagePane(props: ExploreStagePaneProps) {
   const [dragOffset, setDragOffset] = useState({ dx: 0, dy: 0 });
   const [isFileDragOver, setIsFileDragOver] = useState(false);
   const [previewPlaying, setPreviewPlaying] = useState(false);
+  const [glossStepIdx, setGlossStepIdx] = useState(0);
   const [effectivePosterReady, setEffectivePosterReady] = useState(false);
   const [avatarShoulderClient, setAvatarShoulderClient] = useState<{ x: number; y: number } | null>(null);
   const [legacyTargetClient, setLegacyTargetClient] = useState<{ x: number; y: number } | null>(null);
@@ -122,12 +100,18 @@ export function ExploreStagePane(props: ExploreStagePaneProps) {
     [activePin.x, activePin.y, activePin.manualAvatarAnchor, avatarScale, compactMobile, stageDims.width, stageDims.height],
   );
 
+  const hasSamplePreview = Boolean(exhibit.sampleVideo);
+  const isClipLessLocalPreview = engineState.sessionOrigin === 'local_preview' && !hasSamplePreview;
   const showLiveCanvas =
     engineState.sessionOrigin === 'live_api' ||
-    engineState.sessionOrigin === 'local_preview' ||
-    engineState.compositorTier !== 'preview';
-  const hasSamplePreview = Boolean(exhibit.sampleVideo);
+    (hasSamplePreview &&
+      (engineState.sessionOrigin === 'local_preview' || engineState.compositorTier !== 'preview'));
   const isLiveFirstCard = !showLiveCanvas && !hasSamplePreview;
+  const pinGlossSequences = usePinGlossSequences(isLiveFirstCard);
+
+  useEffect(() => {
+    setGlossStepIdx(0);
+  }, [exhibit.id, activePin.id]);
 
   const spatialRect = useMemo(
     () =>
@@ -139,10 +123,14 @@ export function ExploreStagePane(props: ExploreStagePaneProps) {
       }),
     [quadrant, stageDims, activePin.manualAvatarAnchor, isLiveFirstCard],
   );
-  const mobileGlossCue = useMemo(
-    () => (quadrant.dockedBelowStage && isLiveFirstCard ? resolveGlossSteps(exhibit, activePin)[0] ?? null : null),
-    [quadrant.dockedBelowStage, isLiveFirstCard, exhibit, activePin],
-  );
+  const mobileGlossCue = useMemo(() => {
+    if (!quadrant.dockedBelowStage || !isLiveFirstCard) return null;
+    const steps = resolveGlossSteps(exhibit, activePin, pinGlossSequences);
+    return steps.length > 0 ? steps[glossStepIdx % steps.length] ?? steps[0] ?? null : null;
+  }, [quadrant.dockedBelowStage, isLiveFirstCard, exhibit, activePin, pinGlossSequences, glossStepIdx]);
+  const narrowMobile =
+    stageDims.width <= 364 ||
+    (typeof window !== 'undefined' && window.innerWidth > 0 && window.innerWidth <= 380);
 
   const attentionMetrics = useMemo(() => {
     if (!compareLegacyPip || stageDims.width <= 0 || stageDims.height <= 0) return null;
@@ -270,6 +258,7 @@ export function ExploreStagePane(props: ExploreStagePaneProps) {
 
   const handleStopPreviewAndSigning = useCallback(() => {
     avatarControlRef.current?.pauseSamplePreview();
+    setGlossStepIdx(0);
     onStopSigning();
   }, [onStopSigning]);
 
@@ -307,12 +296,16 @@ export function ExploreStagePane(props: ExploreStagePaneProps) {
       quadrantSide={quadrant.side}
       dockedBelowStage={quadrant.dockedBelowStage}
       showLiveCanvas={showLiveCanvas}
+      localPreviewActive={isClipLessLocalPreview}
+      glossStepIdx={glossStepIdx}
       previewPlaying={previewPlaying}
       previewPlaybackRate={previewPlaybackRate}
       previewMirrored={previewMirrored}
       previewLoop={previewLoop}
+      onGlossStepIdxChange={setGlossStepIdx}
       onPreviewPlayingChange={setPreviewPlaying}
       onEffectivePosterReadyChange={setEffectivePosterReady}
+      onStopPreview={handleStopPreviewAndSigning}
       onStartLiveSession={onStartLiveSession}
     />
   );
@@ -435,13 +428,20 @@ export function ExploreStagePane(props: ExploreStagePaneProps) {
             <div className="mobile-portrait-controls">
               {mobileGlossCue ? (
                 <p className="mobile-gloss-cue" data-testid="mobile-gloss-cue" aria-live="polite">
-                  {mobileGlossCue.label}: {mobileGlossCue.gloss}
+                  {!narrowMobile ? (
+                    <span className="mobile-gloss-cue-prefix">{mobileGlossCue.label}: </span>
+                  ) : null}
+                  {mobileGlossCue.gloss}
                 </p>
               ) : null}
               {!showLiveCanvas && hasSamplePreview ? (
                 <button type="button" className="avatar-play-btn mobile-dock-play-btn" aria-label={previewPlaying ? 'Pause Public Domain ASL sample preview' : 'Play Public Domain ASL sample preview'} onClick={() => avatarControlRef.current?.toggleSamplePreview()}>
                   {previewPlaying ? <StopIcon size={14} /> : <PlayIcon size={14} />}
                   <span>{previewPlaying ? 'Pause' : 'Play ASL'}</span>
+                </button>
+              ) : isClipLessLocalPreview ? (
+                <button type="button" className="avatar-play-btn mobile-dock-play-btn" data-testid="mobile-stop-preview-btn" onClick={handleStopPreviewAndSigning}>
+                  <StopIcon size={14} /><span>Stop Preview</span>
                 </button>
               ) : !showLiveCanvas && !hasSamplePreview && onStartLiveSession ? (
                 <button type="button" className="avatar-play-btn mobile-dock-play-btn" onMouseEnter={prefetchSessionReceiptEmblem} onFocus={prefetchSessionReceiptEmblem} onClick={onStartLiveSession}>

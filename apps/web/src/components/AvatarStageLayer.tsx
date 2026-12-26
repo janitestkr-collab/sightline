@@ -45,12 +45,16 @@ export interface AvatarStageLayerProps {
   quadrantSide?: 'left' | 'right' | 'bottom';
   dockedBelowStage: boolean;
   showLiveCanvas: boolean;
+  localPreviewActive?: boolean;
+  glossStepIdx?: number;
   previewPlaying: boolean;
   previewPlaybackRate: number;
   previewMirrored: boolean;
   previewLoop: boolean;
+  onGlossStepIdxChange?: (nextIdx: number) => void;
   onPreviewPlayingChange: (playing: boolean) => void;
   onEffectivePosterReadyChange: (ready: boolean) => void;
+  onStopPreview?: () => void;
   onStartLiveSession?: () => void;
 }
 
@@ -67,12 +71,16 @@ export function AvatarStageLayer({
   quadrantSide = 'right',
   dockedBelowStage,
   showLiveCanvas,
+  localPreviewActive = false,
+  glossStepIdx,
   previewPlaying,
   previewPlaybackRate,
   previewMirrored,
   previewLoop,
+  onGlossStepIdxChange,
   onPreviewPlayingChange,
   onEffectivePosterReadyChange,
+  onStopPreview,
   onStartLiveSession,
 }: AvatarStageLayerProps) {
   const avatarVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -367,8 +375,12 @@ export function AvatarStageLayer({
           activePin={activePin}
           side={quadrantSide}
           dockedBelowStage={dockedBelowStage}
+          localPreviewActive={localPreviewActive}
           previewPlaybackRate={previewPlaybackRate}
           resetSignal={glossResetSignal}
+          stepIdx={glossStepIdx}
+          onStepIdxChange={onGlossStepIdxChange}
+          onStopPreview={onStopPreview}
           onStartLiveSession={onStartLiveSession}
         />
       )}

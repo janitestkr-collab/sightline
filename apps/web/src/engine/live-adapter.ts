@@ -211,6 +211,10 @@ export function createSightlineLiveAdapter(
 
     if (currentSessionOrigin === 'local_preview') {
       compositor.stop();
+      if (!currentSampleVideoUrl) {
+        syntheticPreview.stop();
+        return;
+      }
       syntheticPreview.start((source, nowMs) => compositor?.renderFrame(source, nowMs));
       return;
     }

@@ -494,7 +494,33 @@ export function ExhibitStageOverlay({
         const isDragging = draggingPinId === pin.id;
         const visibleR = compactMobile ? (isActive ? 46 : 38) : isActive ? 24 : 20;
         const qaCount = threadCountByPin.get(pin.id) ?? 0;
-        const badgeOffset = Math.round(visibleR * 0.85);
+        const qaGap = compactMobile ? 12 : 8;
+        const qaW = compactMobile ? (qaCount > 9 ? 84 : 74) : qaCount > 9 ? 54 : 46;
+        const qaH = compactMobile ? 42 : 26;
+        const qaR = compactMobile ? 16 : 11;
+        const qaTop = Math.max(12, cy - visibleR - qaH + (compactMobile ? 4 : 2));
+        const rightQaLeft = cx + visibleR + qaGap;
+        const overlapsCalloutRight =
+          rightQaLeft < pillX + pillW + 8 &&
+          rightQaLeft + qaW > pillX - 8 &&
+          qaTop < pillY + pillH + 8 &&
+          qaTop + qaH > pillY - 8;
+        const qaOnLeft = rightQaLeft + qaW > VIEW_W - 12 || overlapsCalloutRight;
+        const qaLeft = qaOnLeft ? Math.max(12, cx - visibleR - qaGap - qaW) : rightQaLeft;
+        const tailBase = compactMobile ? 16 : 10;
+        const tailOut = compactMobile ? 8 : 5;
+        const tailDrop = compactMobile ? 6 : 4;
+        const tailRise = compactMobile ? 13 : 8;
+        const qaBubblePath = qaOnLeft
+          ? `M ${qaLeft + qaR} ${qaTop} H ${qaLeft + qaW - qaR} A ${qaR} ${qaR} 0 0 1 ${qaLeft + qaW} ${qaTop + qaR} V ${qaTop + qaH - tailRise} L ${qaLeft + qaW + tailOut} ${qaTop + qaH + tailDrop} L ${qaLeft + qaW - tailBase} ${qaTop + qaH} H ${qaLeft + qaR} A ${qaR} ${qaR} 0 0 1 ${qaLeft} ${qaTop + qaH - qaR} V ${qaTop + qaR} A ${qaR} ${qaR} 0 0 1 ${qaLeft + qaR} ${qaTop} Z`
+          : `M ${qaLeft + qaR} ${qaTop} H ${qaLeft + qaW - qaR} A ${qaR} ${qaR} 0 0 1 ${qaLeft + qaW} ${qaTop + qaR} V ${qaTop + qaH - qaR} A ${qaR} ${qaR} 0 0 1 ${qaLeft + qaW - qaR} ${qaTop + qaH} H ${qaLeft + tailBase} L ${qaLeft - tailOut} ${qaTop + qaH + tailDrop} L ${qaLeft} ${qaTop + qaH - tailRise} V ${qaTop + qaR} A ${qaR} ${qaR} 0 0 1 ${qaLeft + qaR} ${qaTop} Z`;
+        const iconX = qaLeft + (compactMobile ? 14 : 9);
+        const iconY1 = qaTop + Math.round(qaH * 0.4);
+        const iconY2 = qaTop + Math.round(qaH * 0.62);
+        const iconLen1 = compactMobile ? 16 : 10;
+        const iconLen2 = compactMobile ? 11 : 7;
+        const countX = qaLeft + qaW - (compactMobile ? 22 : 14);
+        const countY = qaTop + Math.round(qaH * 0.5);
 
         return (
           <g
@@ -529,23 +555,19 @@ export function ExhibitStageOverlay({
               <g
                 className="exhibit-pin-qa-badge"
                 data-pin-qa-badge={pin.id}
+                data-badge-shape="speech-pill"
                 onClick={(e) => {
                   e.stopPropagation();
                   onSelectPin(pin.id);
                   onOpenPinQa?.(pin.id);
                 }}
               >
-                <circle
-                  className="exhibit-pin-qa-circle"
-                  cx={cx + badgeOffset}
-                  cy={cy - badgeOffset}
-                  r={compactMobile ? 24 : 16}
+                <path className="exhibit-pin-qa-bubble" d={qaBubblePath} />
+                <path
+                  className="exhibit-pin-qa-icon"
+                  d={`M ${iconX} ${iconY1} h ${iconLen1} M ${iconX} ${iconY2} h ${iconLen2}`}
                 />
-                <text
-                  className="exhibit-pin-qa-count"
-                  x={cx + badgeOffset}
-                  y={cy - badgeOffset}
-                >
+                <text className="exhibit-pin-qa-count" x={countX} y={countY}>
                   {qaCount > 9 ? '9+' : qaCount}
                 </text>
               </g>

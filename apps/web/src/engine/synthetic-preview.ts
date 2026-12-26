@@ -68,15 +68,23 @@ export class SyntheticDoubleHeightPreviewSource {
     this.pausedByVisibility = document.visibilityState === 'hidden';
   };
 
+  private cancelRaf(): void {
+    if (this.rafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+  }
+
+  public isRafActive(): boolean {
+    return this.rafId !== null;
+  }
+
   private readonly handleReducedMotionChange = (event: MediaQueryListEvent): void => {
     this.pausedByReducedMotion = Boolean(event.matches);
     if (this.pausedByReducedMotion) {
-      if (this.rafId !== null && typeof cancelAnimationFrame === 'function') {
-        cancelAnimationFrame(this.rafId);
-        this.rafId = null;
-      }
+      this.cancelRaf();
       this.previewVideo?.pause();
-    } else if (this.running && this.onFrame) {
+    } else if (this.running && this.onFrame && this.sampleUrl) {
       if (this.previewVideo) {
         void this.previewVideo.play().catch(() => {});
       }
@@ -165,7 +173,9 @@ export class SyntheticDoubleHeightPreviewSource {
         this.previewVideo = null;
       }
 
-      if (normalizedUrl && typeof document !== 'undefined') {
+      if (!normalizedUrl) {
+        this.cancelRaf();
+      } else if (typeof document !== 'undefined') {
         const video = document.createElement('video');
         video.crossOrigin = 'anonymous';
         video.muted = true;
@@ -176,11 +186,12 @@ export class SyntheticDoubleHeightPreviewSource {
         this.previewVideo = video;
         if (this.running && !this.pausedByReducedMotion) {
           void video.play().catch(() => {});
+          this.scheduleLoop();
         }
       }
     }
 
-    if ((urlChanged || cropChanged) && this.running && this.onFrame) {
+    if ((urlChanged || cropChanged) && this.running && this.onFrame && this.sampleUrl) {
       this.renderOnce(this.onFrame);
     }
   }
@@ -322,12 +333,12 @@ export class SyntheticDoubleHeightPreviewSource {
   }
 
   private scheduleLoop(): void {
-    if (!this.running || this.pausedByReducedMotion || this.rafId !== null) return;
+    if (!this.running || this.pausedByReducedMotion || !this.sampleUrl || this.rafId !== null) return;
     if (typeof requestAnimationFrame !== 'function') return;
 
     const tick = (nowMs: number) => {
       this.rafId = null;
-      if (!this.running || this.pausedByReducedMotion) return;
+      if (!this.running || this.pausedByReducedMotion || !this.sampleUrl) return;
       if (!this.pausedByVisibility && nowMs - this.lastDrawMs >= 33) {
         this.lastDrawMs = nowMs;
         if (this.stackedCanvas && this.onFrame) {
@@ -335,7 +346,12 @@ export class SyntheticDoubleHeightPreviewSource {
           this.onFrame(this.stackedCanvas as unknown as DoubleHeightCanvasSource, nowMs);
         }
       }
-      if (this.running && !this.pausedByReducedMotion && typeof requestAnimationFrame === 'function') {
+      if (
+        this.running &&
+        !this.pausedByReducedMotion &&
+        this.sampleUrl &&
+        typeof requestAnimationFrame === 'function'
+      ) {
         this.rafId = requestAnimationFrame(tick);
       }
     };
@@ -369,8 +385,8 @@ export class SyntheticDoubleHeightPreviewSource {
     // Render frame 0 immediately so the stage NEVER shows a dark empty frame
     this.renderOnce(onFrame);
 
-    // Pause rAF loop strictly when prefers-reduced-motion: reduce is active
-    if (!this.pausedByReducedMotion) {
+    // Pause rAF loop strictly when prefers-reduced-motion: reduce is active or exhibit has no sample clip
+    if (!this.pausedByReducedMotion && this.sampleUrl) {
       this.scheduleLoop();
     }
   }
@@ -378,10 +394,7 @@ export class SyntheticDoubleHeightPreviewSource {
   public stop(): void {
     this.running = false;
     this.onFrame = null;
-    if (this.rafId !== null && typeof cancelAnimationFrame === 'function') {
-      cancelAnimationFrame(this.rafId);
-      this.rafId = null;
-    }
+    this.cancelRaf();
     if (typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', this.handleVisibilityChange);
     }

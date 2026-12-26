@@ -1330,7 +1330,7 @@ describe('v1.6 Mandate #1 & #5: Cancel-During-Connecting guard, live WebGL2 alph
       expect(floatUniforms['u_alphaHigh']?.at(-1)).toBeCloseTo(0.81, 6);
       expect(floatUniforms['u_despillStrength']?.at(-1)).toBeCloseTo(0.65, 6);
 
-      // 3. Switch exhibit NOAA -> DNA/JWST where sampleVideoUrl is undefined -> clears NOAA video cleanly
+      // 3. Switch exhibit NOAA -> DNA/JWST where sampleVideoUrl is undefined -> clears NOAA video & pauses synthetic fallback draws (zero peach blob!)
       const drawsBeforeSwitch = drawImageSources.length;
       adapter.attachAvatarElements(null, fakeCanvas, '#11151e', {
         sampleVideoUrl: undefined,
@@ -1344,8 +1344,20 @@ describe('v1.6 Mandate #1 & #5: Cancel-During-Connecting guard, live WebGL2 alph
       expect(createdVideos[0]!.src).toBe('');
       expect(createdVideos).toHaveLength(1);
       const drawsAfterSwitch = drawImageSources.slice(drawsBeforeSwitch);
-      expect(drawsAfterSwitch.length).toBeGreaterThan(0);
-      expect(drawsAfterSwitch).not.toContain(createdVideos[0]);
+      expect(drawsAfterSwitch).toHaveLength(0);
+
+      // 4. Switch back to clip-backed NOAA exhibit -> resumes synthetic preview cleanly
+      const drawsBeforeResume = drawImageSources.length;
+      adapter.attachAvatarElements(null, fakeCanvas, '#11151e', {
+        sampleVideoUrl: '/samples/noaa-lightning-asl-18s.mp4',
+        sampleVideoCrop: 'noaa',
+        alphaLow: 0.22,
+        alphaHigh: 0.81,
+        despillStrength: 0.65,
+      });
+      expect(createdVideos).toHaveLength(2);
+      expect(createdVideos[1]!.src).toBe('/samples/noaa-lightning-asl-18s.mp4');
+      expect(drawImageSources.slice(drawsBeforeResume)).toContain(createdVideos[1]);
 
       await adapter.stopRealtimeSession();
       adapter.attachAvatarElements(null, null, '#11151e');

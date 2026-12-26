@@ -5,12 +5,12 @@ import './styles/app.css';
 import { App } from './App';
 import { AppErrorBoundary } from './components/AppErrorBoundary';
 import { computeAttentionSplitMetrics } from './engine/attention-metrics';
-import { createTourController } from './engine/tour-controller';
 import {
   buildRichGlossaryFlashcards,
   loadPersistedStudyProgress,
   savePersistedStudyProgress,
 } from './state/study-slice';
+import type { TourSnapshot, TourStep } from './state/types';
 import {
   loadInteractiveHtmlBundleGenerator,
   registerV2Engines,
@@ -22,13 +22,15 @@ import {
   type PublishCloudDeckResultLike,
   type StoredCustomExhibitRecord,
   type StoredExhibitPatchRecord,
+  type TourControllerHooks,
   type TourControllerLike,
+  type TourProgressTick,
 } from './state/v2-engine-registry';
 
-// Mandate #4: Keep initial index.js < 220 kB raw by dynamically importing heavy optional
-// browser engines (auto-pinner, bundle-exporter, study-engine, deck-store) on demand.
+// Keep initial index.js <= 193 kB raw by dynamically importing optional browser engines on demand.
 let deckStoreModulePromise: Promise<typeof import('./engine/deck-store')> | null = null;
 let autoPinnerModulePromise: Promise<typeof import('./engine/auto-pinner')> | null = null;
+let tourControllerModulePromise: Promise<typeof import('./engine/tour-controller')> | null = null;
 
 function loadDeckStoreMod() {
   if (!deckStoreModulePromise) {
@@ -42,6 +44,114 @@ function loadAutoPinnerMod() {
     autoPinnerModulePromise = import('./engine/auto-pinner');
   }
   return autoPinnerModulePromise;
+}
+
+function loadTourControllerMod() {
+  if (!tourControllerModulePromise) {
+    tourControllerModulePromise = import('./engine/tour-controller');
+  }
+  return tourControllerModulePromise;
+}
+
+type LazyTourHandle = import('./engine/tour-controller').TourControllerHandle;
+
+function createLazyTourController(hooks: TourControllerHooks): TourControllerLike {
+  let realCtrl: LazyTourHandle | null = null;
+  let initPromise: Promise<LazyTourHandle | null> | null = null;
+  let latestSteps: readonly TourStep[] = [];
+  let hoverFocusPaused = false;
+  let disposed = false;
+  const progressListeners = new Set<(tick: TourProgressTick) => void>();
+  const idleSnapshot: TourSnapshot = {
+    status: 'idle',
+    pauseReason: null,
+    currentIndex: 0,
+    totalSteps: 0,
+    currentStep: null,
+    stepProgress: 0,
+    overallProgress: 0,
+    awaitingSlgDone: false,
+  };
+
+  const ensureCtrl = (): Promise<LazyTourHandle | null> => {
+    if (disposed) return Promise.resolve(null);
+    if (realCtrl) return Promise.resolve(realCtrl);
+    if (!initPromise) {
+      initPromise = loadTourControllerMod().then((mod) => {
+        if (disposed) return null;
+        const ctrl = mod.createTourController(hooks);
+        realCtrl = ctrl;
+        if (latestSteps.length > 0) ctrl.setSteps(latestSteps);
+        if (hoverFocusPaused) ctrl.setHoverFocusPaused(true);
+        ctrl.subscribeProgress((stepProgress, overallProgress) => {
+          for (const listener of progressListeners) {
+            listener({ stepProgress, overallProgress });
+          }
+        });
+        return ctrl;
+      });
+    }
+    return initPromise;
+  };
+
+  return {
+    setSteps(steps) {
+      latestSteps = steps;
+      realCtrl?.setSteps(steps);
+    },
+    play(startIndex) {
+      if (realCtrl) realCtrl.play(startIndex);
+      else void ensureCtrl().then((c) => c?.play(startIndex));
+    },
+    pause(reason) {
+      realCtrl?.pause(reason);
+    },
+    resume() {
+      if (realCtrl) realCtrl.resume();
+      else void ensureCtrl().then((c) => c?.resume());
+    },
+    toggle() {
+      if (realCtrl) realCtrl.toggle();
+      else void ensureCtrl().then((c) => c?.toggle());
+    },
+    next() {
+      if (realCtrl) realCtrl.next();
+      else void ensureCtrl().then((c) => c?.next());
+    },
+    prev() {
+      if (realCtrl) realCtrl.prev();
+      else void ensureCtrl().then((c) => c?.prev());
+    },
+    jumpTo(index) {
+      if (realCtrl) realCtrl.jumpTo(index);
+      else void ensureCtrl().then((c) => c?.jumpTo(index));
+    },
+    stop() {
+      realCtrl?.stop();
+    },
+    notifySlgRenderDone(status) {
+      realCtrl?.notifySlgRenderDone(status);
+    },
+    setHoverFocusPaused(paused) {
+      hoverFocusPaused = paused;
+      realCtrl?.setHoverFocusPaused(paused);
+    },
+    getSnapshot() {
+      return realCtrl ? realCtrl.getSnapshot() : idleSnapshot;
+    },
+    subscribeProgress(listener) {
+      progressListeners.add(listener);
+      return () => {
+        progressListeners.delete(listener);
+      };
+    },
+    dispose() {
+      disposed = true;
+      progressListeners.clear();
+      realCtrl?.dispose();
+      realCtrl = null;
+    },
+  };
 }
 
 registerV2Engines({
@@ -60,28 +170,7 @@ registerV2Engines({
     const mod = await loadAutoPinnerMod();
     return mod.extractAutoPinsFromCanvas(canvas, title);
   },
-  createTourController: (hooks): TourControllerLike => {
-    const ctrl = createTourController(hooks);
-    return {
-      setSteps: (steps) => ctrl.setSteps(steps),
-      play: (startIndex) => ctrl.play(startIndex),
-      pause: (reason) => ctrl.pause(reason),
-      resume: () => ctrl.resume(),
-      toggle: () => ctrl.toggle(),
-      next: () => ctrl.next(),
-      prev: () => ctrl.prev(),
-      jumpTo: (index) => ctrl.jumpTo(index),
-      stop: () => ctrl.stop(),
-      notifySlgRenderDone: (status) => ctrl.notifySlgRenderDone(status),
-      setHoverFocusPaused: (paused) => ctrl.setHoverFocusPaused(paused),
-      getSnapshot: () => ctrl.getSnapshot(),
-      subscribeProgress: (listener) =>
-        ctrl.subscribeProgress((stepProgress, overallProgress) =>
-          listener({ stepProgress, overallProgress }),
-        ),
-      dispose: () => ctrl.dispose(),
-    };
-  },
+  createTourController: (hooks): TourControllerLike => createLazyTourController(hooks),
   computeAttentionSplitMetrics: (input) => computeAttentionSplitMetrics(input),
   generateInteractiveHtmlBundleAsync: async (payload) => {
     const gen = await loadInteractiveHtmlBundleGenerator();

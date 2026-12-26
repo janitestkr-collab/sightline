@@ -1711,6 +1711,26 @@ dialog.autopin-review-dialog {
   }
 }
 
+@media (min-width: 960px) {
+  .stage-controls-popover[data-tuner-open="true"] {
+    grid-template-columns: minmax(436px, 460px) 268px;
+  }
+
+  .stage-controls-popover[data-tuner-open="true"] .stage-popover-primary-col {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(216px, 1fr));
+    gap: var(--space-xxs);
+  }
+
+  .stage-controls-popover[data-tuner-open="true"] :is(.stage-popover-item, .stage-popover-playback-row) {
+    padding-inline: var(--space-10);
+  }
+
+  .stage-controls-popover[data-tuner-open="true"] :is(.stage-speed-chip, .stage-mirror-chip) {
+    padding: 0 var(--space-6);
+  }
+}
+
 @media (max-height: 760px) and (min-width: 641px) {
   .stage-controls-popover[data-tuner-open="true"] {
     grid-template-columns: minmax(436px, 460px) 268px;
@@ -2262,13 +2282,64 @@ dialog.session-lifecycle-dialog {
   border-top: 1px solid var(--hairline);
 }
 
+/* Lazy Glossary Term Popover (loaded on demand when a glossary chip is opened) */
+.glossary-term-popover {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + var(--space-xs));
+  z-index: 26;
+  width: min(440px, calc(100dvw - var(--space-xl)));
+  max-width: 460px;
+  padding: var(--space-sm) var(--space-md);
+  border-radius: var(--radius-lg);
+  background-color: var(--t2-elevated);
+  box-shadow: var(--matte-ring-active), var(--shadow-float);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+}
+
+.glossary-popover-header { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-xs); }
+.glossary-popover-title-group { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-xs); }
+.glossary-popover-title { font-size: var(--text-control); font-weight: var(--weight-semibold); }
+
+.glossary-gloss-badge {
+  padding: var(--space-2xs) var(--space-xs);
+  border-radius: var(--radius-xs);
+  background-color: var(--sky-tint-bg);
+  color: var(--accent-sky);
+  font-size: var(--text-fine-print);
+  font-weight: var(--weight-semibold);
+  letter-spacing: 0.01em;
+}
+
+.glossary-popover-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: var(--touch-min);
+  min-height: var(--touch-min);
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background-color: var(--t1-surface);
+  box-shadow: var(--matte-ring);
+  color: var(--ink-2);
+  flex-shrink: 0;
+}
+
+.glossary-popover-close:hover { background-color: var(--t3-interactive); color: var(--ink-1); }
+.glossary-popover-def { margin: 0; font-size: var(--text-control); color: var(--ink-2); line-height: 1.44; }
+.glossary-popover-actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-sm); }
+
 /* Lazy Dialog Motion, Reduced Motion & Print Placard */
 @media (prefers-reduced-motion: no-preference) {
   .bidirectional-stage {
     animation: view-stage-enter var(--dur-spatial-fast) var(--spring-spatial-fast) both;
   }
 
-  .exhibit-library-popover {
+  .exhibit-library-popover,
+  .glossary-term-popover {
     animation: popover-enter var(--dur-spatial-fast) var(--spring-spatial-fast) both;
   }
 
@@ -2352,6 +2423,7 @@ dialog.session-lifecycle-dialog {
 
   .bidirectional-stage,
   .exhibit-library-popover,
+  .glossary-term-popover,
   .command-palette-option,
   .study-celebration-card,
   .study-mastery-plate,
@@ -2445,6 +2517,10 @@ dialog.session-lifecycle-dialog {
     top: var(--space-xs);
     right: var(--space-xs);
     padding: var(--space-2xs) var(--space-xs);
+  }
+
+  .glossary-term-popover {
+    width: min(440px, 100%);
   }
 }
 
@@ -2670,6 +2746,7 @@ dialog.session-lifecycle-dialog {
 
 @media (forced-colors: active) {
   .exhibit-library-popover,
+  .glossary-term-popover,
   dialog.apple-dialog,
   dialog.pin-drawer-dialog,
   .kiosk-exit-bar {
