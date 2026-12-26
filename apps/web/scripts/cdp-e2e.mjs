@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Sightline v1.6 Real Headless CDP Browser Regression Suite (40 Checks)
+ * Sightline v1.7 Real Headless CDP Browser Regression Suite (44 Checks)
  *
  * Uses Node 22+ native WebSocket & HTTP fetch directly against local Edge/Chrome
  * DevTools Protocol (zero external Playwright/Puppeteer dependencies).
@@ -161,36 +161,53 @@ function killMarkerBrowsersWin32(profileDir, browserPid = 0) {
   if (marker.length < 10) return;
   const pidClause =
     Number.isInteger(browserPid) && browserPid > 0 ? ` -or ($_.ParentProcessId -eq ${browserPid})` : '';
-  const psCmd = `Get-CimInstance Win32_Process | Where-Object { ($_.Name -match 'chrome|msedge|crashpad') -and (($_.CommandLine -like '*${marker}*')${pidClause}) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`;
+  // Use single-quoted WQL variable so CreateProcess/PowerShell 5.1 never strips double quotes
+  const psCmd =
+    `$f = 'Name=''chrome.exe'' OR Name=''msedge.exe'''; ` +
+    `Get-CimInstance Win32_Process -Filter $f -ErrorAction SilentlyContinue | ` +
+    `Where-Object { ($_.CommandLine -like '*${marker}*')${pidClause} } | ` +
+    `ForEach-Object { ` +
+    `& taskkill /PID $_.ProcessId /T /F 2>$null | Out-Null; ` +
+    `Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue ` +
+    `}`;
   const res = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psCmd], {
     stdio: 'ignore',
     windowsHide: true,
-    timeout: 8000,
+    timeout: 6000,
   });
-  if (res.error) {
-    spawnSync('pwsh', ['-NoProfile', '-Command', psCmd], {
+  if (res.error || res.status !== 0) {
+    spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-Command', psCmd], {
       stdio: 'ignore',
       windowsHide: true,
-      timeout: 8000,
+      timeout: 6000,
     });
   }
 }
 
-async function killProcessTree(proc, { graceMs = 2000, profileDir = '' } = {}) {
-  if (!proc) return;
-  const pid = Number.isInteger(proc.pid) ? proc.pid : 0;
-  const deadline = Date.now() + graceMs;
-  while (proc.exitCode === null && Date.now() < deadline) {
-    await sleep(100);
+async function killProcessTree(proc, { graceMs = 2000, profileDir = '', browserPid = 0 } = {}) {
+  const pid =
+    Number.isInteger(browserPid) && browserPid > 0
+      ? browserPid
+      : Number.isInteger(proc?.pid)
+        ? proc.pid
+        : 0;
+  if (proc) {
+    const deadline = Date.now() + graceMs;
+    while (proc.exitCode === null && Date.now() < deadline) {
+      await sleep(100);
+    }
   }
   if (pid && process.platform === 'win32') {
     spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
       stdio: 'ignore',
       windowsHide: true,
+      timeout: 5000,
     });
   }
-  killMarkerBrowsersWin32(profileDir, pid);
-  if (proc.exitCode !== null) return;
+  if (profileDir) {
+    killMarkerBrowsersWin32(profileDir, pid);
+  }
+  if (!proc || proc.exitCode !== null) return;
   try {
     proc.kill('SIGTERM');
   } catch {
@@ -209,19 +226,34 @@ async function killProcessTree(proc, { graceMs = 2000, profileDir = '' } = {}) {
   }
 }
 
-async function removeDirWithRetries(dirPath, attempts = 36, browserPid = 0) {
+async function removeDirWithRetries(dirPath, attempts = 24, browserPid = 0) {
   if (!dirPath || !fs.existsSync(dirPath)) return true;
   for (let i = 0; i < attempts; i += 1) {
-    if (i === 2 || i === 8 || i === 18) {
+    if (i === 1 || i === 4 || i === 10 || i === 16) {
+      if (process.platform === 'win32' && Number.isInteger(browserPid) && browserPid > 0) {
+        spawnSync('taskkill', ['/PID', String(browserPid), '/T', '/F'], {
+          stdio: 'ignore',
+          windowsHide: true,
+          timeout: 5000,
+        });
+      }
       killMarkerBrowsersWin32(dirPath, browserPid);
     }
     try {
-      fs.rmSync(dirPath, { recursive: true, force: true, maxRetries: 3, retryDelay: 80 });
+      fs.rmSync(dirPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
       if (!fs.existsSync(dirPath)) return true;
     } catch {
       // Retry while OS releases Chromium profile handles
     }
-    await sleep(250);
+    if (process.platform === 'win32' && fs.existsSync(dirPath)) {
+      spawnSync('cmd.exe', ['/d', '/c', 'rmdir', '/s', '/q', dirPath], {
+        stdio: 'ignore',
+        windowsHide: true,
+        timeout: 5000,
+      });
+      if (!fs.existsSync(dirPath)) return true;
+    }
+    await sleep(200);
   }
   return !fs.existsSync(dirPath);
 }
@@ -528,6 +560,8 @@ async function launchBrowserAndConnect(browserBin, profileDir) {
     '--disable-features=OptimizationHints,OptimizationGuideModelDownloading,MediaRouter,InterestFeedContentSuggestions',
     '--no-pings',
     '--disable-crash-reporter',
+    '--no-crash-upload',
+    '--disable-background-mode',
     '--disable-breakpad',
     '--disable-gpu-shader-disk-cache',
     '--disk-cache-size=1',
@@ -573,7 +607,7 @@ async function launchBrowserAndConnect(browserBin, profileDir) {
   }
 
   if (!wsUrl) {
-    await killProcessTree(proc);
+    await killProcessTree(proc, { profileDir, browserPid: proc.pid ?? 0 });
     throw new Error(`Timed out waiting for CDP target at ${listUrl}`);
   }
 
@@ -629,6 +663,7 @@ async function runSuite(opts) {
 
   let previewProc = null;
   let browserProc = null;
+  let browserPid = 0;
   let cdp = null;
   let targetUrl = opts.url;
   let useOfflineApiStub = false;
@@ -930,6 +965,7 @@ async function runSuite(opts) {
 
     const launched = await launchBrowserAndConnect(browserBin, profileDir);
     browserProc = launched.proc;
+    browserPid = launched.proc?.pid ?? 0;
     cdp = launched.cdp;
 
     await cdp.send('Page.enable');
@@ -1595,6 +1631,32 @@ async function runSuite(opts) {
           }
         })()`)
         .catch(() => {});
+      await cdp.setViewport(1440, 900, false).catch(() => {});
+      await sleep(150);
+    }
+
+    // =========================================================================
+    // 3b-3. DESKTOP 1280x680 ZERO OUTER PAGE SCROLLBAR (v1.7 #43)
+    // =========================================================================
+    try {
+      await cdp.setViewport(1280, 680, false);
+      await sleep(180);
+      const scroll1280 = await cdp.eval(`(() => {
+        const scrollHeight = document.documentElement.scrollHeight;
+        const clientHeight = document.documentElement.clientHeight;
+        const innerHeight = window.innerHeight;
+        const overflowY = Math.max(0, scrollHeight - innerHeight);
+        const overflowX = Math.max(0, document.documentElement.scrollWidth - window.innerWidth);
+        return { scrollHeight, clientHeight, innerHeight, overflowY, overflowX };
+      })()`);
+      record(
+        'desktop_1280x680_zero_outer_page_scrollbar',
+        scroll1280.scrollHeight <= 680 && scroll1280.overflowX === 0,
+        JSON.stringify(scroll1280),
+      );
+    } catch (err) {
+      record('desktop_1280x680_zero_outer_page_scrollbar', false, err.message);
+    } finally {
       await cdp.setViewport(1440, 900, false).catch(() => {});
       await sleep(150);
     }
@@ -2614,6 +2676,339 @@ async function runSuite(opts) {
     }
 
     // =========================================================================
+    // 6a-2c. ALPHA MATTE TUNER BALANCED LAYOUT & LIVE WEBGL2 PIXEL DELTA (v1.7 #42)
+    // =========================================================================
+    try {
+      await cdp.setViewport(1440, 900, false);
+      const onNoaaForWebgl = await cdp.eval(`Boolean(document.querySelector('[data-pin-group="noaa-leader"]'))`);
+      if (!onNoaaForWebgl) {
+        await selectDesktopExhibit(
+          'NOAA Physics',
+          `Boolean(document.querySelector('[data-pin-group="noaa-leader"]'))`,
+          'NOAA Physics for live WebGL2 Alpha Tuner check',
+        );
+        await sleep(200);
+      }
+
+      // Start zero-credit Fetch-intercepted local_preview so WebGL2 canvas.avatar-canvas mounts on NOAA
+      const liveBeforeTuner = await cdp.eval(
+        `document.querySelector('button.btn-outline-pill.subnav-desktop-only')?.getAttribute('data-live') === 'true'`,
+      );
+      if (!liveBeforeTuner) {
+        await cdp.eval(`(() => {
+          const btn = document.querySelector('button.btn-outline-pill.subnav-desktop-only');
+          if (!btn) throw new Error('SubNav Start Live / Preview CTA button not found');
+          btn.click();
+        })()`);
+        await cdp.waitFor(
+          `document.querySelector('button.btn-outline-pill.subnav-desktop-only')?.getAttribute('data-live') === 'true'`,
+          { timeoutMs: 5000, label: 'NOAA local_preview active for live WebGL2 check' },
+        );
+      }
+
+      await cdp.waitFor(
+        `(() => {
+          const c = document.querySelector('canvas.avatar-canvas');
+          if (!c) return false;
+          const r = c.getBoundingClientRect();
+          return r.width >= 100 && r.height >= 100;
+        })()`,
+        { timeoutMs: 5000, label: 'live WebGL2 canvas.avatar-canvas mounted on NOAA' },
+      );
+      await sleep(500);
+
+      // Open Avatar popover & Alpha Matte Tuner panel
+      const popOpenForWebgl = await cdp.eval(`Boolean(document.querySelector('#avatar-controls-popover'))`);
+      if (!popOpenForWebgl) {
+        await cdp.eval(`(() => {
+          const btn = document.querySelector('button[aria-controls="avatar-controls-popover"]');
+          if (!btn) throw new Error('Avatar popover trigger not found');
+          btn.click();
+        })()`);
+        await cdp.waitFor(`Boolean(document.querySelector('#avatar-controls-popover'))`, {
+          timeoutMs: 3000,
+          label: '#avatar-controls-popover (v1.7 #42)',
+        });
+      }
+      const tunerOpenForWebgl = await cdp.eval(
+        `Boolean(document.querySelector('[data-testid="alpha-tuner-panel"]'))`,
+      );
+      if (!tunerOpenForWebgl) {
+        await cdp.eval(`(() => {
+          const pop = document.querySelector('#avatar-controls-popover');
+          const toggle = pop?.querySelector('button[aria-controls="alpha-tuner-panel"]')
+            || Array.from(pop?.querySelectorAll('button') ?? []).find((b) => /Alpha Matte Tuner/i.test(b.textContent || ''));
+          if (!toggle) throw new Error('Alpha Matte Tuner toggle not found');
+          toggle.click();
+        })()`);
+        await cdp.waitFor(`Boolean(document.querySelector('[data-testid="alpha-tuner-panel"]'))`, {
+          timeoutMs: 5000,
+          label: '[data-testid="alpha-tuner-panel"] (v1.7 #42)',
+        });
+      }
+      await sleep(220);
+
+      const layoutMetrics = await cdp.eval(`(() => {
+        const pop = document.querySelector('#avatar-controls-popover')
+          || document.querySelector('.stage-controls-popover');
+        const panel = document.querySelector('[data-testid="alpha-tuner-panel"]');
+        const canvas = document.querySelector('canvas.avatar-canvas');
+        if (!pop || !panel || !canvas) return { ok: false, reason: 'missing popover, panel, or canvas' };
+        const pr = pop.getBoundingClientRect();
+        const ar = panel.getBoundingClientRect();
+        const cr = canvas.getBoundingClientRect();
+        const rightColEmptyGap = Math.max(0, Math.round((pr.bottom - ar.bottom) * 10) / 10);
+        const ovW = Math.max(0, Math.min(pr.right, cr.right) - Math.max(pr.left, cr.left));
+        const ovH = Math.max(0, Math.min(pr.bottom, cr.bottom) - Math.max(pr.top, cr.top));
+        return {
+          ok: true,
+          popoverSize: Math.round(pr.width) + 'x' + Math.round(pr.height),
+          panelHeight: Math.round(ar.height * 10) / 10,
+          rightColEmptyGap,
+          popoverOverlapsCanvas: ovW > 0.5 && ovH > 0.5,
+        };
+      })()`);
+
+      const captureLiveCanvasClipHash = async () => {
+        const info = await cdp.eval(`(() => {
+          const c = document.querySelector('canvas.avatar-canvas');
+          if (!c) return null;
+          const r = c.getBoundingClientRect();
+          const frame = document.querySelector('.avatar-frame');
+          return {
+            x: Math.max(0, Math.round(r.left)),
+            y: Math.max(0, Math.round(r.top)),
+            width: Math.round(r.width),
+            height: Math.round(r.height),
+            tier: frame?.getAttribute('data-tier') ?? null,
+            backing: frame?.getAttribute('data-backing') ?? null,
+          };
+        })()`);
+        if (!info || info.width < 40 || info.height < 40) return null;
+        const { data } = await cdp.send('Page.captureScreenshot', {
+          format: 'png',
+          clip: { x: info.x, y: info.y, width: info.width, height: info.height, scale: 1 },
+        });
+        const buf = Buffer.from(data, 'base64');
+        const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+        return { ...info, bytes: buf.byteLength, sha256 };
+      };
+
+      // Reset to Dark Studio baseline first, then capture GPU-composited WebGL2 canvas
+      await cdp.eval(`(() => {
+        const panel = document.querySelector('[data-testid="alpha-tuner-panel"]');
+        const btn = Array.from(panel?.querySelectorAll('button') ?? []).find((b) =>
+          /Dark Studio/i.test(b.textContent || ''),
+        );
+        btn?.click();
+      })()`);
+      await sleep(220);
+      const canvasBefore = await captureLiveCanvasClipHash();
+
+      // Adjust Alpha Low slider to 0.38 via native value setter for React controlled input
+      const sliderUpdate = await cdp.eval(`(() => {
+        const panel = document.querySelector('[data-testid="alpha-tuner-panel"]');
+        const rows = Array.from(panel?.querySelectorAll('.alpha-slider-row') ?? []);
+        const alphaLowRow = rows.find((row) => /Alpha Low/i.test(row.textContent || '')) ?? rows[0];
+        const input = alphaLowRow?.querySelector('input[type="range"]');
+        if (!input) return { ok: false, reason: 'Alpha Low slider not found' };
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+        if (setter) setter.call(input, '0.38');
+        else input.value = '0.38';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+        return { ok: true, value: input.value };
+      })()`);
+      await sleep(260);
+      const alphaLowReadout = await cdp.eval(`(() => {
+        const panel = document.querySelector('[data-testid="alpha-tuner-panel"]');
+        const rows = Array.from(panel?.querySelectorAll('.alpha-slider-row') ?? []);
+        const alphaLowRow = rows.find((row) => /Alpha Low/i.test(row.textContent || '')) ?? rows[0];
+        return (alphaLowRow?.querySelector('.tabular-nums')?.textContent || '').trim();
+      })()`);
+      const canvasAfterSlider = await captureLiveCanvasClipHash();
+
+      // Apply 21:1 Solid preset
+      await cdp.eval(`(() => {
+        const panel = document.querySelector('[data-testid="alpha-tuner-panel"]');
+        const btn = Array.from(panel?.querySelectorAll('button') ?? []).find((b) =>
+          /21:1 Solid/i.test(b.textContent || ''),
+        );
+        if (!btn) throw new Error('21:1 Solid preset button not found');
+        btn.click();
+      })()`);
+      await sleep(260);
+      const solidState = await cdp.eval(`(() => {
+        const panel = document.querySelector('[data-testid="alpha-tuner-panel"]');
+        const btn = Array.from(panel?.querySelectorAll('button') ?? []).find((b) =>
+          /21:1 Solid/i.test(b.textContent || ''),
+        );
+        return {
+          pressed: btn?.getAttribute('aria-pressed') === 'true',
+          backing: document.querySelector('.avatar-frame')?.getAttribute('data-backing') ?? null,
+        };
+      })()`);
+      const canvasAfterSolid = await captureLiveCanvasClipHash();
+
+      const hashesDistinct = Boolean(
+        canvasBefore &&
+          canvasAfterSlider &&
+          canvasAfterSolid &&
+          canvasBefore.sha256 !== canvasAfterSlider.sha256 &&
+          canvasAfterSlider.sha256 !== canvasAfterSolid.sha256 &&
+          canvasBefore.sha256 !== canvasAfterSolid.sha256,
+      );
+
+      record(
+        'desktop_1440_alpha_tuner_live_webgl_and_balanced_layout',
+        Boolean(
+          layoutMetrics.ok &&
+            layoutMetrics.rightColEmptyGap <= 60 &&
+            !layoutMetrics.popoverOverlapsCanvas &&
+            sliderUpdate.ok &&
+            alphaLowReadout === '0.38' &&
+            solidState.pressed &&
+            solidState.backing === 'solid' &&
+            canvasBefore?.tier === 'webgl2' &&
+            hashesDistinct,
+        ),
+        JSON.stringify({
+          ...layoutMetrics,
+          tierBefore: canvasBefore?.tier ?? null,
+          alphaLowReadout,
+          solidState,
+          hashes: {
+            before: canvasBefore?.sha256.slice(0, 12) ?? null,
+            afterSlider: canvasAfterSlider?.sha256.slice(0, 12) ?? null,
+            afterSolid: canvasAfterSolid?.sha256.slice(0, 12) ?? null,
+          },
+          hashesDistinct,
+        }),
+      );
+    } catch (err) {
+      record('desktop_1440_alpha_tuner_live_webgl_and_balanced_layout', false, err.message);
+    } finally {
+      // Restore Dark Studio transparent backing and close Avatar popover cleanly
+      await cdp
+        .eval(`(() => {
+          const panel = document.querySelector('[data-testid="alpha-tuner-panel"]');
+          const btn = Array.from(panel?.querySelectorAll('button') ?? []).find((b) =>
+            /Dark Studio/i.test(b.textContent || ''),
+          );
+          btn?.click();
+        })()`)
+        .catch(() => {});
+      await sleep(120);
+      await cdp.pressShortcut({ key: 'Escape', code: 'Escape', keyCode: 27 }).catch(() => {});
+      await sleep(100);
+      await cdp
+        .eval(`(() => {
+          if (document.querySelector('#avatar-controls-popover')) {
+            document.querySelector('button[aria-controls="avatar-controls-popover"]')?.click();
+          }
+        })()`)
+        .catch(() => {});
+      await sleep(120);
+    }
+
+    // =========================================================================
+    // 6a-2d. LOCAL PREVIEW ON DNA & JWST — NO PEACH BLOB CANVAS (v1.7 #41)
+    // =========================================================================
+    try {
+      await cdp.setViewport(1440, 900, false);
+      const onNoaaNow = await cdp.eval(`Boolean(document.querySelector('[data-pin-group="noaa-leader"]'))`);
+      if (!onNoaaNow) {
+        await selectDesktopExhibit(
+          'NOAA Physics',
+          `Boolean(document.querySelector('[data-pin-group="noaa-leader"]'))`,
+          'NOAA Physics for local_preview switch check',
+        );
+        await sleep(180);
+      }
+
+      // Ensure local_preview is active on NOAA (0 credits, Fetch-intercepted)
+      const isLiveNow = await cdp.eval(
+        `document.querySelector('button.btn-outline-pill.subnav-desktop-only')?.getAttribute('data-live') === 'true'`,
+      );
+      if (!isLiveNow) {
+        await cdp.eval(`document.querySelector('button.btn-outline-pill.subnav-desktop-only')?.click()`);
+        await cdp.waitFor(
+          `document.querySelector('button.btn-outline-pill.subnav-desktop-only')?.getAttribute('data-live') === 'true'`,
+          { timeoutMs: 5000, label: 'NOAA local_preview active before DNA/JWST switch' },
+        );
+        await sleep(260);
+      }
+
+      const noaaLiveCheck = await cdp.eval(`({
+        isLive: document.querySelector('button.btn-outline-pill.subnav-desktop-only')?.getAttribute('data-live') === 'true',
+        avatarCanvasCount: document.querySelectorAll('canvas.avatar-canvas').length,
+      })`);
+
+      const inspectClipLessLocalPreview = async (label, pinSelector) => {
+        await selectDesktopExhibit(
+          label,
+          `Boolean(document.querySelector(${JSON.stringify(pinSelector)}))`,
+          `${label} during local_preview`,
+        );
+        await sleep(280);
+        return cdp.eval(`(() => {
+          const isLive = document.querySelector('button.btn-outline-pill.subnav-desktop-only')?.getAttribute('data-live') === 'true';
+          const card = document.querySelector('.avatar-live-first-card');
+          const cr = card ? card.getBoundingClientRect() : null;
+          const cardVisible = Boolean(cr && cr.width > 100 && cr.height > 100);
+          const avatarCanvasCount = document.querySelectorAll('canvas.avatar-canvas').length;
+          return {
+            isLive,
+            cardVisible,
+            cardSize: cr ? Math.round(cr.width) + 'x' + Math.round(cr.height) : 'none',
+            avatarCanvasCount,
+            pass: isLive && cardVisible && avatarCanvasCount === 0,
+          };
+        })()`);
+      };
+
+      const dnaLocal = await inspectClipLessLocalPreview('DNA Replication', '[data-pin-group="dna-helicase"]');
+      const jwstLocal = await inspectClipLessLocalPreview('JWST Optics', '[data-pin-group="jwst-primary"]');
+
+      record(
+        'desktop_1440_local_preview_dna_jwst_no_peach_blob',
+        Boolean(
+          noaaLiveCheck.isLive &&
+            noaaLiveCheck.avatarCanvasCount === 1 &&
+            dnaLocal.pass &&
+            jwstLocal.pass,
+        ),
+        JSON.stringify({ noaa: noaaLiveCheck, dna: dnaLocal, jwst: jwstLocal }),
+      );
+    } catch (err) {
+      record('desktop_1440_local_preview_dna_jwst_no_peach_blob', false, err.message);
+    } finally {
+      // End local_preview session, close Receipt modal, and restore idle NOAA Physics for downstream checks
+      const stillLive = await cdp
+        .eval(`document.querySelector('button.btn-outline-pill.subnav-desktop-only')?.getAttribute('data-live') === 'true'`)
+        .catch(() => false);
+      if (stillLive) {
+        await cdp.eval(`document.querySelector('button.btn-outline-pill.subnav-desktop-only')?.click()`).catch(() => {});
+        await sleep(240);
+        await cdp.pressShortcut({ key: 'Escape', code: 'Escape', keyCode: 27 }).catch(() => {});
+        await sleep(120);
+        await cdp.eval(`document.querySelector('[data-testid="session-receipt-modal"]')?.close?.()`).catch(() => {});
+        await sleep(120);
+      }
+      const restoredNoaa = await cdp
+        .eval(`Boolean(document.querySelector('[data-pin-group="noaa-leader"]'))`)
+        .catch(() => false);
+      if (!restoredNoaa) {
+        await selectDesktopExhibit(
+          'NOAA Physics',
+          `Boolean(document.querySelector('[data-pin-group="noaa-leader"]'))`,
+          'NOAA Physics restored after local_preview DNA/JWST check',
+        ).catch(() => {});
+        await sleep(200);
+      }
+    }
+
+    // =========================================================================
     // 6a-3. ASK IN ASL -> BIDIRECTIONAL + CONSENT SHEET ROUNDTRIP (v1.5 #29)
     //       & CLEAN SAMPLE POSTER + SINGLE BACK TO STAGE BUTTON (v1.6 #39)
     // =========================================================================
@@ -2711,6 +3106,16 @@ async function runSuite(opts) {
         { timeoutMs: 5000, intervalMs: 80, label: '/plates/consent-emblem.webp loaded' },
       );
       const consentEmblem = consentEmblemWait.value;
+      await cdp.waitFor(
+        `(() => {
+          const dlg = document.querySelector('dialog.apple-dialog[open]');
+          if (!dlg) return false;
+          const opacity = Number(getComputedStyle(dlg).opacity);
+          return Number.isFinite(opacity) && opacity >= 0.99;
+        })()`,
+        { timeoutMs: 2500, intervalMs: 40, label: 'ConsentSheet settled opacity >= 0.99' },
+      );
+      await sleep(50);
       await captureShot('desktop-1440-consent-sheet.png');
 
       // Close ConsentSheet cleanly without invoking getUserMedia
@@ -3243,7 +3648,7 @@ async function runSuite(opts) {
     }
 
     // =========================================================================
-    // 9. ?mode=kiosk (data-kiosk-mode="true", stage >= 72%)
+    // 9. ?mode=kiosk (data-kiosk-mode="true", stage >= 72%, API Ready on --url)
     // =========================================================================
     try {
       await cdp.setViewport(1440, 900, false);
@@ -3252,7 +3657,11 @@ async function runSuite(opts) {
         `document.querySelector('.app-shell')?.getAttribute('data-kiosk-mode') === 'true'`,
         { timeoutMs: 3500, label: 'data-kiosk-mode="true"' },
       );
-      await sleep(200);
+      const kioskApiReady = await waitForApiReadyState({
+        timeoutMs: 4500,
+        requireDesktopCta: false,
+      });
+      await sleep(150);
 
       const kioskMetrics = await cdp.eval(`(() => {
         const shell = document.querySelector('.app-shell');
@@ -3270,13 +3679,19 @@ async function runSuite(opts) {
         };
       })()`);
 
+      const kioskApiReadyOk = !opts.url || /\bAPI Ready\b/i.test(kioskApiReady.badge || '');
       record(
         'desktop_1440_kiosk_mode',
         kioskMetrics.kioskAttr === 'true' &&
           kioskMetrics.stagePct >= 72 &&
           kioskMetrics.exitBarVisible &&
-          kioskMetrics.overflowPx === 0,
-        JSON.stringify(kioskMetrics),
+          kioskMetrics.overflowPx === 0 &&
+          kioskApiReadyOk,
+        JSON.stringify({
+          ...kioskMetrics,
+          badge: kioskApiReady.badge,
+          apiReady: kioskApiReady.badgeReady,
+        }),
       );
       await captureShot('desktop-1440-kiosk.png');
     } catch (err) {
@@ -3611,6 +4026,105 @@ async function runSuite(opts) {
     }
 
     // =========================================================================
+    // 12b-3. MOBILE 360x640 JWST PIN 2 ZERO CUE TRUNCATION & INTERACTIVE GLOSS STEP (v1.7 #44)
+    // =========================================================================
+    try {
+      await cdp.setViewport(360, 640, true);
+      const onJwstMobile = await cdp.eval(
+        `Boolean(document.querySelector('[data-testid="mobile-portrait-pip"] [data-exhibit="jwst-optics"]'))`,
+      );
+      if (!onJwstMobile) {
+        await cdp.eval(`(() => {
+          const sel = document.querySelector('select.mobile-exhibit-select');
+          if (!sel) throw new Error('select.mobile-exhibit-select not found');
+          const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+          if (setter) setter.call(sel, 'jwst-optics');
+          else sel.value = 'jwst-optics';
+          sel.dispatchEvent(new Event('change', { bubbles: true }));
+        })()`);
+        await cdp.waitFor(
+          `Boolean(document.querySelector('[data-testid="mobile-portrait-pip"] [data-exhibit="jwst-optics"]'))`,
+          { timeoutMs: 5000, label: '360x640 JWST Optics selected' },
+        );
+        await sleep(160);
+      }
+
+      // Select JWST Pin 2 (jwst-secondary)
+      await cdp.eval(`(() => {
+        const pills = Array.from(document.querySelectorAll('.tour-chapter-pill'));
+        if (pills[1]) {
+          pills[1].click();
+          return;
+        }
+        const pin = document.querySelector('[data-pin-group="jwst-secondary"]');
+        pin?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      })()`);
+      await cdp.waitFor(
+        `document.querySelector('[data-pin-group="jwst-secondary"]')?.getAttribute('data-active') === 'true'`,
+        { timeoutMs: 3500, label: '360x640 JWST Pin 2 active' },
+      );
+      await sleep(180);
+
+      const readMobileGlossStep = async () =>
+        cdp.eval(`(() => {
+          const cue = document.querySelector('.mobile-gloss-cue');
+          const badge = document.querySelector('.gloss-mobile-badge');
+          if (!cue || !badge) {
+            return { ok: false, reason: 'missing .mobile-gloss-cue or .gloss-mobile-badge' };
+          }
+          const cueRect = cue.getBoundingClientRect();
+          return {
+            ok: true,
+            badgeText: (badge.textContent || '').trim(),
+            badgeTag: badge.tagName.toLowerCase(),
+            cueText: (cue.textContent || '').trim(),
+            cueVisible: cueRect.width > 0 && cueRect.height > 0,
+            cueScrollW: cue.scrollWidth,
+            cueClientW: cue.clientWidth,
+            zeroClip: cue.clientWidth > 0 && cue.scrollWidth <= cue.clientWidth,
+          };
+        })()`);
+
+      const step1 = await readMobileGlossStep();
+      await cdp.eval(`document.querySelector('.gloss-mobile-badge')?.click()`);
+      await sleep(140);
+      const step2 = await readMobileGlossStep();
+      await cdp.eval(`document.querySelector('.gloss-mobile-badge')?.click()`);
+      await sleep(140);
+      const step3 = await readMobileGlossStep();
+
+      const stepsOk =
+        step1.ok &&
+        step2.ok &&
+        step3.ok &&
+        step1.cueVisible &&
+        step1.zeroClip &&
+        step2.zeroClip &&
+        step3.zeroClip &&
+        step1.badgeText === '1/3' &&
+        step2.badgeText === '2/3' &&
+        step3.badgeText === '3/3';
+
+      record(
+        'mobile_360x640_interactive_gloss_step_zero_truncation',
+        stepsOk,
+        JSON.stringify({
+          badges: [step1.badgeText, step2.badgeText, step3.badgeText],
+          badgeTag: step1.badgeTag,
+          zeroClips: [step1.zeroClip, step2.zeroClip, step3.zeroClip],
+          widths: [
+            `${step1.cueScrollW}/${step1.cueClientW}`,
+            `${step2.cueScrollW}/${step2.cueClientW}`,
+            `${step3.cueScrollW}/${step3.cueClientW}`,
+          ],
+          cues: [step1.cueText, step2.cueText, step3.cueText],
+        }),
+      );
+    } catch (err) {
+      record('mobile_360x640_interactive_gloss_step_zero_truncation', false, err.message);
+    }
+
+    // =========================================================================
     // 12c. MOBILE TETHER INSIDE PORTRAIT PIP & COLD PORTRAIT POSTER (v1.5 #31)
     // =========================================================================
     const mobileTetherAllPass =
@@ -3688,13 +4202,14 @@ async function runSuite(opts) {
       clearTimeout(timer);
     }
     pendingDelayTimers.clear();
+    browserPid = browserProc?.pid ?? browserPid;
     if (cdp) {
       await cdp.send('Browser.close', {}, 2000).catch(() => {});
       cdp.close();
     }
-    await killProcessTree(browserProc, { graceMs: 2500, profileDir });
+    await killProcessTree(browserProc, { graceMs: 2500, profileDir, browserPid });
     await killProcessTree(previewProc, { graceMs: 250 });
-    const cleaned = await removeDirWithRetries(profileDir, 36, browserProc?.pid ?? 0);
+    const cleaned = await removeDirWithRetries(profileDir, 24, browserPid);
     if (!cleaned) {
       record('temp_profile_cleanup', false, `Failed to remove temp profile ${profileDir}`);
     }
