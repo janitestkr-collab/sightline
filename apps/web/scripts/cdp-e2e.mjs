@@ -155,32 +155,41 @@ function findBrowserBinary(explicitPath) {
   );
 }
 
+function killMarkerBrowsersWin32(profileDir, browserPid = 0) {
+  if (!profileDir || process.platform !== 'win32') return;
+  const marker = path.basename(profileDir).replace(/[^a-zA-Z0-9_-]/g, '');
+  if (marker.length < 10) return;
+  const pidClause =
+    Number.isInteger(browserPid) && browserPid > 0 ? ` -or ($_.ParentProcessId -eq ${browserPid})` : '';
+  const psCmd = `Get-CimInstance Win32_Process | Where-Object { ($_.Name -match 'chrome|msedge|crashpad') -and (($_.CommandLine -like '*${marker}*')${pidClause}) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`;
+  const res = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psCmd], {
+    stdio: 'ignore',
+    windowsHide: true,
+    timeout: 8000,
+  });
+  if (res.error) {
+    spawnSync('pwsh', ['-NoProfile', '-Command', psCmd], {
+      stdio: 'ignore',
+      windowsHide: true,
+      timeout: 8000,
+    });
+  }
+}
+
 async function killProcessTree(proc, { graceMs = 2000, profileDir = '' } = {}) {
   if (!proc) return;
+  const pid = Number.isInteger(proc.pid) ? proc.pid : 0;
   const deadline = Date.now() + graceMs;
   while (proc.exitCode === null && Date.now() < deadline) {
     await sleep(100);
   }
-  if (proc.pid && process.platform === 'win32') {
-    spawnSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], {
+  if (pid && process.platform === 'win32') {
+    spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
       stdio: 'ignore',
       windowsHide: true,
     });
   }
-  if (profileDir && process.platform === 'win32') {
-    const marker = path.basename(profileDir).replace(/[^a-zA-Z0-9_-]/g, '');
-    if (marker.length >= 10) {
-      spawnSync(
-        'pwsh',
-        [
-          '-NoProfile',
-          '-Command',
-          `Get-CimInstance Win32_Process | Where-Object { ($_.Name -match 'chrome|msedge') -and $_.CommandLine -like '*${marker}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`,
-        ],
-        { stdio: 'ignore', windowsHide: true },
-      );
-    }
-  }
+  killMarkerBrowsersWin32(profileDir, pid);
   if (proc.exitCode !== null) return;
   try {
     proc.kill('SIGTERM');
@@ -200,11 +209,14 @@ async function killProcessTree(proc, { graceMs = 2000, profileDir = '' } = {}) {
   }
 }
 
-async function removeDirWithRetries(dirPath, attempts = 24) {
+async function removeDirWithRetries(dirPath, attempts = 36, browserPid = 0) {
   if (!dirPath || !fs.existsSync(dirPath)) return true;
   for (let i = 0; i < attempts; i += 1) {
+    if (i === 2 || i === 8 || i === 18) {
+      killMarkerBrowsersWin32(dirPath, browserPid);
+    }
     try {
-      fs.rmSync(dirPath, { recursive: true, force: true });
+      fs.rmSync(dirPath, { recursive: true, force: true, maxRetries: 3, retryDelay: 80 });
       if (!fs.existsSync(dirPath)) return true;
     } catch {
       // Retry while OS releases Chromium profile handles
@@ -511,6 +523,10 @@ async function launchBrowserAndConnect(browserBin, profileDir) {
     '--no-default-browser-check',
     '--disable-background-networking',
     '--disable-component-update',
+    '--disable-client-side-phishing-detection',
+    '--disable-domain-reliability',
+    '--disable-features=OptimizationHints,OptimizationGuideModelDownloading,MediaRouter,InterestFeedContentSuggestions',
+    '--no-pings',
     '--disable-crash-reporter',
     '--disable-breakpad',
     '--disable-gpu-shader-disk-cache',
@@ -3676,9 +3692,9 @@ async function runSuite(opts) {
       await cdp.send('Browser.close', {}, 2000).catch(() => {});
       cdp.close();
     }
-    await killProcessTree(browserProc, { graceMs: 2000, profileDir });
+    await killProcessTree(browserProc, { graceMs: 2500, profileDir });
     await killProcessTree(previewProc, { graceMs: 250 });
-    const cleaned = await removeDirWithRetries(profileDir, 24);
+    const cleaned = await removeDirWithRetries(profileDir, 36, browserProc?.pid ?? 0);
     if (!cleaned) {
       record('temp_profile_cleanup', false, `Failed to remove temp profile ${profileDir}`);
     }

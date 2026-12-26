@@ -111,9 +111,29 @@ export function useStudySlice(activeExhibitId: string, studyDialogOpen = false) 
     if (!studyDialogOpen) return;
     let cancelled = false;
     void loadPersistedStudyProgress(activeExhibitId).then((loaded) => {
-      if (!cancelled) {
-        setStudyProgress(loaded);
-      }
+      if (cancelled) return;
+      setStudyProgress((current) => {
+        if (current.exhibitId !== activeExhibitId) return loaded;
+        // Never let an in-flight hydration clobber fresher quiz/flashcard actions
+        const mergedPins = Array.from(new Set([...loaded.masteredPinIds, ...current.masteredPinIds]));
+        const mergedCards = Array.from(new Set([...loaded.masteredCardIds, ...current.masteredCardIds]));
+        const merged: StudyProgressSnapshot = {
+          exhibitId: activeExhibitId,
+          masteredPinIds: mergedPins,
+          masteredCardIds: mergedCards,
+          quizAttempts: Math.max(loaded.quizAttempts, current.quizAttempts),
+          quizCorrect: Math.max(loaded.quizCorrect, current.quizCorrect),
+          bestStreak: Math.max(loaded.bestStreak, current.bestStreak),
+          updatedAtMs: Math.max(loaded.updatedAtMs, current.updatedAtMs),
+        };
+        if (
+          mergedPins.length > loaded.masteredPinIds.length ||
+          mergedCards.length > loaded.masteredCardIds.length
+        ) {
+          void savePersistedStudyProgress(merged);
+        }
+        return merged;
+      });
     });
     return () => {
       cancelled = true;
